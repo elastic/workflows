@@ -371,7 +371,7 @@ steps:
 
                               - name: mutate_only_when_evidence_matches
                                 type: if
-                                condition: "${{ steps.compare_fresh_evidence.output.state == 'unchanged' }}"
+                                condition: "${{ steps.classify_fresh_connector_identity.output.state == 'matched' and steps.compare_fresh_evidence.output.state == 'unchanged' }}"
                                 steps:
                                   - name: delete_login_profile
                                     type: aws.request
@@ -449,9 +449,9 @@ steps:
                                                 Approved: {{ steps.request_approval.output.response.approved }}.
                                                 Responder: {{ steps.request_approval.output.respondedBy }}.
                                                 Notes: {{ steps.request_approval.output.response.notes | default: '(none)' }}.
-                                                Mutation response: {{ steps.delete_login_profile.output.data | default: '(none)' }}.
-                                                Verification response: {{ steps.get_login_profile_after.output.data | default: '(none)' }}.
-                                                Verification error: {{ steps.get_login_profile_after.error | default: '(none)' }}.
+                                                Mutation response: {{ steps.delete_login_profile.output.data | default: '(none)' | json }}.
+                                                Verification response: {{ steps.get_login_profile_after.output.data | default: '(none)' | json }}.
+                                                Verification error: {{ steps.get_login_profile_after.error | default: '(none)' | json }}.
                                                 Containment limitation: deleting the login profile blocks new password-based console sign-ins but does not revoke active sessions, assumed-role access, access keys, or other API credentials.
                                                 Rollback: no automatic rollback is possible; restoring console access requires an authorized process to create a new login profile and password.
                                         else:
@@ -468,8 +468,8 @@ steps:
                                                 Responder: {{ steps.request_approval.output.respondedBy }}.
                                                 Notes: {{ steps.request_approval.output.response.notes | default: '(none)' }}.
                                                 Last verification state: {{ variables.verification_state }}.
-                                                Last verification response: {{ steps.get_login_profile_after.output.data | default: '(none)' }}.
-                                                Last verification error: {{ steps.get_login_profile_after.error | default: '(none)' }}.
+                                                Last verification response: {{ steps.get_login_profile_after.output.data | default: '(none)' | json }}.
+                                                Last verification error: {{ steps.get_login_profile_after.error | default: '(none)' | json }}.
                                                 Rollback guidance: verify the profile directly. If it was deleted, restoring console access requires an authorized process to create a new login profile and password.
                                           - name: fail_verification_exhausted
                                             type: workflow.fail
@@ -492,8 +492,8 @@ steps:
                                             Alert: {{ variables.alert_id }}.
                                             Responder: {{ steps.request_approval.output.respondedBy }}.
                                             Notes: {{ steps.request_approval.output.response.notes | default: '(none)' }}.
-                                            Mutation response: {{ steps.delete_login_profile.output.data | default: '(none)' }}.
-                                            Mutation error: {{ steps.delete_login_profile.error | default: '(none)' }}.
+                                            Mutation response: {{ steps.delete_login_profile.output.data | default: '(none)' | json }}.
+                                            Mutation error: {{ steps.delete_login_profile.error | default: '(none)' | json }}.
                                             Rollback guidance: no successful deletion was attributed; verify the login profile before taking any restoration action.
                                       - name: fail_mutation_error
                                         type: workflow.fail
@@ -564,7 +564,7 @@ steps:
                                     Connector account: {{ steps.parse_connector_account.output.connector_account_id }}.
                                     User: {{ variables.user_name }}.
                                     Alert: {{ variables.alert_id }}.
-                                    Error: {{ steps.get_login_profile_before.error.message | default: steps.get_login_profile_before.error }}.
+                                    Error: {% if steps.get_login_profile_before.error.message != blank %}{{ steps.get_login_profile_before.error.message }}{% else %}{{ steps.get_login_profile_before.error | default: '(none)' | json }}{% endif %}.
                               - name: fail_pre_read_error
                                 type: workflow.fail
                                 with:
@@ -583,7 +583,7 @@ steps:
                             Connector account: {{ steps.parse_connector_account.output.connector_account_id }}.
                             User: {{ variables.user_name }}.
                             Alert: {{ variables.alert_id }}.
-                            Error: {{ steps.get_user_before.error.message | default: steps.get_user_before.error | default: '(missing UserId)' }}.
+                            Error: {% if steps.get_user_before.error.message != blank %}{{ steps.get_user_before.error.message }}{% else %}{{ steps.get_user_before.error | default: '(missing UserId)' | json }}{% endif %}.
                       - name: fail_user_identity_error
                         type: workflow.fail
                         with:
@@ -600,7 +600,7 @@ steps:
                         Expected account: {{ variables.expected_account_id }}.
                         Target alert/manual account: {{ steps.resolve_context.output.target_account_id | default: '(missing)' }}.
                         Connector account: {{ steps.parse_connector_account.output.connector_account_id | default: '(unverified)' }}.
-                        STS error: {{ steps.get_connector_identity.error | default: '(none)' }}.
+                        STS error: {{ steps.get_connector_identity.error | default: '(none)' | json }}.
                   - name: fail_connector_account_mismatch
                     type: workflow.fail
                     with:
