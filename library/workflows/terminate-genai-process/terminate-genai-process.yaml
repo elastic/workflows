@@ -11,12 +11,14 @@ template-metadata:
         (Linux on by default in 9.5; use Defend AI data collection / advanced
         genai_observability on other OS or older policies). Alert or manual.
         Requires process.entity_id — PID-only targets are always refused
-        (PID reuse risk). Audit by default; enable enforce to submit kill,
+        (PID reuse risk).         Audit by default; enable enforce to submit kill,
         poll completion, and verify. Optional host isolate is a separate
         install toggle and runs only after a verified kill. Needs Defend
-        kill_process (and isolate if enabled). Refuses targets without
-        AI-agent attribution. Multi-alert batches are rejected; configure
-        rule actions for per-alert mode.
+        kill_process (and isolate if enabled). Polling kill completion needs
+        Response Actions History privilege; without it the kill may still
+        run but ends outcome=unknown and isolate never runs. Refuses targets
+        without AI-agent attribution. Multi-alert batches are rejected;
+        configure rule actions for per-alert mode.
   solutions: [security]
   categories: [response]
   install:
@@ -48,7 +50,9 @@ description: >-
   process.entity_id — PID-only targets are always refused (PID reuse risk).
   Audit by default; enforce submits Defend kill_process, polls completion, and
   logs verification. Optional isolate runs only after a verified kill. Needs
-  Defend kill_process (and isolate if enabled). Multi-alert batches are
+  Defend kill_process (and isolate if enabled). Polling action completion
+  also needs Response Actions History; without it the kill may still run but
+  ends outcome=unknown and isolate never runs. Multi-alert batches are
   rejected; configure rule actions for per-alert mode. Targets without
   AI-agent attribution are skipped.
 enabled: true
@@ -68,7 +72,6 @@ consts:
   enable_enforce: __install__.enable-enforce
   enable_isolate: __install__.enable-isolate
   kill_descendants: false
-  action_poll_limit: 36
 triggers:
   - type: alert
   - type: manual
@@ -225,7 +228,7 @@ steps:
                       - name: summarize_kill
                         type: console
                         with:
-                          message: "submitted kill_action_id={{ variables.kill_action_id }} completed={{ variables.kill_completed }} wasSuccessful={{ steps.fetch_kill_details.output.data.wasSuccessful }} agent={{ steps.set_context.output.agent_id }} ai_agent={{ steps.set_context.output.ai_agent_name }} is_descendant={{ steps.set_context.output.ai_agent_is_descendant }} entity_id={{ steps.set_context.output.entity_id }} pid={{ steps.set_context.output.process_pid }} outcome={% if variables.kill_action_id == '' %}failed{% elsif variables.kill_completed == 'true' and steps.fetch_kill_details.output.data.wasSuccessful %}verified{% elsif variables.kill_completed == 'true' %}failed{% else %}unknown{% endif %}"
+                          message: "submitted kill_action_id={{ variables.kill_action_id }} completed={{ variables.kill_completed }} wasSuccessful={{ steps.fetch_kill_details.output.data.wasSuccessful }} error={{ steps.kill_process_entity.error }} agent={{ steps.set_context.output.agent_id }} ai_agent={{ steps.set_context.output.ai_agent_name }} is_descendant={{ steps.set_context.output.ai_agent_is_descendant }} entity_id={{ steps.set_context.output.entity_id }} pid={{ steps.set_context.output.process_pid }} outcome={% if variables.kill_action_id == '' %}failed{% elsif variables.kill_completed == 'true' and steps.fetch_kill_details.output.data.wasSuccessful %}verified{% elsif variables.kill_completed == 'true' %}failed{% else %}unknown{% endif %}"
                       - name: isolate_gate
                         type: if
                         condition: 'consts.enable_isolate: true AND variables.kill_completed: "true" AND steps.fetch_kill_details.output.data.wasSuccessful: true'
