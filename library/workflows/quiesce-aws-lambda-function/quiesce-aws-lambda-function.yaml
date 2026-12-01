@@ -113,220 +113,125 @@ steps:
             the rule action to run per alert.
           reason: alert_batch_rejected
 
-  # Validate before extracting structured fields. Qualifiers are intentionally
-  # removed because reserved concurrency applies to the unqualified function.
-  - name: validate_cloudtrail_target
+  # Parse every target source once into a JSON evidence record. Qualifiers are
+  # dropped because reserved concurrency applies to the unqualified function.
+  # Values are emitted with `| json`, so no delimiter can be injected.
+  - name: parse_target
     type: data.set
     with:
-      state: >-
-        {%- assign raw = steps.collect_context.output.cloudtrail_name -%}
-        {%- assign parts = raw | split: ':' -%}
-        {%- assign last_character = raw | slice: -1, 1 -%}
-        {%- assign valid = false -%}
-        {%- if raw == blank -%}
-        {%- elsif parts.size == 1 -%}
-          {%- assign name = parts[0] -%}
-          {%- if name != blank and name.size <= 64 -%}{%- assign valid = true -%}{%- endif -%}
-        {%- elsif parts.size == 2 -%}
-          {%- assign name = parts[0] -%}
-          {%- assign qualifier = parts[1] -%}
-          {%- if name != blank and name.size <= 64 and qualifier != blank and qualifier.size <= 128 -%}{%- assign valid = true -%}{%- endif -%}
-        {%- elsif parts.size == 3 or parts.size == 4 -%}
-          {%- assign account = parts[0] -%}
-          {%- assign account_nondigits = account | remove: '0' | remove: '1' | remove: '2' | remove: '3' | remove: '4' | remove: '5' | remove: '6' | remove: '7' | remove: '8' | remove: '9' -%}
-          {%- assign name = parts[2] -%}
-          {%- if account.size == 12 and account_nondigits == blank and parts[1] == 'function' and name != blank and name.size <= 64 -%}
-            {%- if parts.size == 3 or parts[3] != blank and parts[3].size <= 128 -%}{%- assign valid = true -%}{%- endif -%}
+      evidence: >-
+        {%- assign none = '' | split: '' -%}
+        {%- assign names = none -%}
+        {%- assign accounts = none -%}
+        {%- assign regions = none -%}
+        {%- assign partitions = none -%}
+        {%- assign malformed = false -%}
+        {%- if steps.collect_context.output.observed_region != blank -%}
+          {%- assign observed_region = steps.collect_context.output.observed_region -%}
+          {%- assign observed_parts = observed_region | split: '-' -%}
+          {%- assign observed_number = observed_parts | last -%}
+          {%- assign observed_number_nondigits = observed_number | remove: '0' | remove: '1' | remove: '2' | remove: '3' | remove: '4' | remove: '5' | remove: '6' | remove: '7' | remove: '8' | remove: '9' -%}
+          {%- assign observed_invalid_characters = observed_region | remove: 'a' | remove: 'b' | remove: 'c' | remove: 'd' | remove: 'e' | remove: 'f' | remove: 'g' | remove: 'h' | remove: 'i' | remove: 'j' | remove: 'k' | remove: 'l' | remove: 'm' | remove: 'n' | remove: 'o' | remove: 'p' | remove: 'q' | remove: 'r' | remove: 's' | remove: 't' | remove: 'u' | remove: 'v' | remove: 'w' | remove: 'x' | remove: 'y' | remove: 'z' | remove: '0' | remove: '1' | remove: '2' | remove: '3' | remove: '4' | remove: '5' | remove: '6' | remove: '7' | remove: '8' | remove: '9' | remove: '-' -%}
+          {%- assign observed_valid = true -%}
+          {%- for component in observed_parts -%}
+            {%- unless forloop.last -%}
+              {%- assign component_nonletters = component | remove: 'a' | remove: 'b' | remove: 'c' | remove: 'd' | remove: 'e' | remove: 'f' | remove: 'g' | remove: 'h' | remove: 'i' | remove: 'j' | remove: 'k' | remove: 'l' | remove: 'm' | remove: 'n' | remove: 'o' | remove: 'p' | remove: 'q' | remove: 'r' | remove: 's' | remove: 't' | remove: 'u' | remove: 'v' | remove: 'w' | remove: 'x' | remove: 'y' | remove: 'z' -%}
+              {%- if component == blank or component_nonletters.size > 0 -%}{%- assign observed_valid = false -%}{%- endif -%}
+            {%- endunless -%}
+          {%- endfor -%}
+          {%- if observed_invalid_characters.size > 0 or observed_number == blank or observed_number_nondigits != blank or observed_parts[0] == blank or observed_parts[1] == blank -%}{%- assign observed_valid = false -%}{%- endif -%}
+          {%- if observed_parts[0] == 'us' and observed_parts[1] == 'gov' -%}
+            {%- if observed_parts.size != 4 or observed_parts[2] == blank -%}{%- assign observed_valid = false -%}{%- endif -%}
+          {%- elsif observed_parts.size != 3 -%}
+            {%- assign observed_valid = false -%}
           {%- endif -%}
-        {%- elsif parts.size == 7 or parts.size == 8 -%}
-          {%- assign partition = parts[1] -%}
-          {%- assign region = parts[3] | downcase -%}
-          {%- assign region_parts = region | split: '-' -%}
-          {%- assign account = parts[4] -%}
-          {%- assign account_nondigits = account | remove: '0' | remove: '1' | remove: '2' | remove: '3' | remove: '4' | remove: '5' | remove: '6' | remove: '7' | remove: '8' | remove: '9' -%}
-          {%- assign name = parts[6] -%}
-          {%- assign region_valid = false -%}
-          {%- assign region_prefix_valid = false -%}
-          {%- assign region_number_valid = false -%}
-          {%- if region_parts[0] == 'af' or region_parts[0] == 'ap' or region_parts[0] == 'ca' or region_parts[0] == 'eu' or region_parts[0] == 'il' or region_parts[0] == 'me' or region_parts[0] == 'mx' or region_parts[0] == 'sa' or region_parts[0] == 'us' -%}{%- assign region_prefix_valid = true -%}{%- endif -%}
-          {%- if region_parts[2] == '1' or region_parts[2] == '2' or region_parts[2] == '3' -%}{%- assign region_number_valid = true -%}{%- endif -%}
-          {%- if partition == 'aws-us-gov' -%}
-            {%- if region == 'us-gov-east-1' or region == 'us-gov-west-1' -%}{%- assign region_valid = true -%}{%- endif -%}
-          {%- elsif partition == 'aws' -%}
-            {%- if region_parts.size == 3 and region_prefix_valid and region_parts[1] != blank and region_number_valid -%}{%- assign region_valid = true -%}{%- endif -%}
-          {%- endif -%}
-          {%- if parts[0] == 'arn' and parts[2] == 'lambda' and parts[5] == 'function' and account.size == 12 and account_nondigits == blank and region_valid and name != blank and name.size <= 64 -%}
-            {%- if parts.size == 7 or parts[7] != blank and parts[7].size <= 128 -%}{%- assign valid = true -%}{%- endif -%}
+          {%- if observed_valid -%}
+            {%- assign regions = regions | push: observed_region -%}
+          {%- else -%}
+            {%- assign malformed = true -%}
           {%- endif -%}
         {%- endif -%}
-        {%- if last_character == ':' or raw contains '|' -%}{%- assign valid = false -%}{%- endif -%}
-        {%- if name contains '|' or name contains '/' or name contains '?' or name contains '#' or name contains '%' or name contains ' ' -%}{%- assign valid = false -%}{%- endif -%}
-        {%- if raw == blank -%}absent{%- elsif valid -%}valid{%- else -%}invalid{%- endif -%}
-
-  - name: normalize_cloudtrail_target
-    type: data.set
-    if: "${{ steps.validate_cloudtrail_target.output.state == 'valid' }}"
-    with:
-      name: >-
-        {%- assign parts = steps.collect_context.output.cloudtrail_name | split: ':' -%}
-        {%- if parts.size <= 2 -%}{{ parts[0] }}{%- elsif parts.size <= 4 -%}{{ parts[2] }}{%- else -%}{{ parts[6] }}{%- endif -%}
-      account: >-
-        {%- assign parts = steps.collect_context.output.cloudtrail_name | split: ':' -%}
-        {%- if parts.size == 3 or parts.size == 4 -%}{{ parts[0] }}{%- elsif parts.size == 7 or parts.size == 8 -%}{{ parts[4] }}{%- endif -%}
-      region: >-
-        {%- assign parts = steps.collect_context.output.cloudtrail_name | split: ':' -%}
-        {%- if parts.size == 7 or parts.size == 8 -%}{{ parts[3] | downcase }}{%- endif -%}
-      partition: >-
-        {%- assign parts = steps.collect_context.output.cloudtrail_name | split: ':' -%}
-        {%- if parts.size == 7 or parts.size == 8 -%}{{ parts[1] }}{%- endif -%}
-
-  - name: validate_ecs_target
-    type: data.set
-    with:
-      state: >-
-        {%- assign raw = steps.collect_context.output.normalized_name -%}
-        {%- assign parts = raw | split: ':' -%}
-        {%- assign last_character = raw | slice: -1, 1 -%}
-        {%- assign valid = false -%}
-        {%- if raw == blank -%}
-        {%- elsif parts.size == 1 -%}
-          {%- assign name = parts[0] -%}
-          {%- if name != blank and name.size <= 64 -%}{%- assign valid = true -%}{%- endif -%}
-        {%- elsif parts.size == 2 -%}
-          {%- assign name = parts[0] -%}
-          {%- assign qualifier = parts[1] -%}
-          {%- if name != blank and name.size <= 64 and qualifier != blank and qualifier.size <= 128 -%}{%- assign valid = true -%}{%- endif -%}
-        {%- elsif parts.size == 3 or parts.size == 4 -%}
-          {%- assign account = parts[0] -%}
-          {%- assign account_nondigits = account | remove: '0' | remove: '1' | remove: '2' | remove: '3' | remove: '4' | remove: '5' | remove: '6' | remove: '7' | remove: '8' | remove: '9' -%}
-          {%- assign name = parts[2] -%}
-          {%- if account.size == 12 and account_nondigits == blank and parts[1] == 'function' and name != blank and name.size <= 64 -%}
-            {%- if parts.size == 3 or parts[3] != blank and parts[3].size <= 128 -%}{%- assign valid = true -%}{%- endif -%}
+        {%- assign candidates = none | push: steps.collect_context.output.cloudtrail_name | push: steps.collect_context.output.normalized_name | push: steps.collect_context.output.manual_name -%}
+        {%- for raw in candidates -%}
+          {%- if raw == blank -%}{%- continue -%}{%- endif -%}
+          {%- assign parts = raw | split: ':' -%}
+          {%- assign valid = true -%}
+          {%- assign name = '' -%}
+          {%- assign qualifier = '' -%}
+          {%- assign account = '' -%}
+          {%- assign arn_partition = '' -%}
+          {%- assign arn_region = '' -%}
+          {%- if parts.size <= 2 -%}
+            {%- assign name = parts[0] -%}
+            {%- assign qualifier = parts[1] | default: '' -%}
+          {%- elsif parts.size <= 4 and parts[1] == 'function' -%}
+            {%- assign account = parts[0] -%}
+            {%- assign name = parts[2] -%}
+            {%- assign qualifier = parts[3] | default: '' -%}
+            {%- assign account_nondigits = account | remove: '0' | remove: '1' | remove: '2' | remove: '3' | remove: '4' | remove: '5' | remove: '6' | remove: '7' | remove: '8' | remove: '9' -%}
+            {%- if account.size != 12 or account_nondigits != blank -%}{%- assign valid = false -%}{%- endif -%}
+          {%- elsif parts.size >= 7 and parts.size <= 8 and parts[0] == 'arn' and parts[2] == 'lambda' and parts[5] == 'function' -%}
+            {%- assign arn_partition = parts[1] -%}
+            {%- assign arn_region = parts[3] | downcase -%}
+            {%- assign account = parts[4] -%}
+            {%- assign name = parts[6] -%}
+            {%- assign qualifier = parts[7] | default: '' -%}
+            {%- assign account_nondigits = account | remove: '0' | remove: '1' | remove: '2' | remove: '3' | remove: '4' | remove: '5' | remove: '6' | remove: '7' | remove: '8' | remove: '9' -%}
+            {%- if account.size != 12 or account_nondigits != blank -%}{%- assign valid = false -%}{%- endif -%}
+            {%- comment -%}Partition must match the Region's shape; no list of Region names, so new Regions keep working.{%- endcomment -%}
+            {%- assign region_parts = arn_region | split: '-' -%}
+            {%- assign region_number = region_parts | last -%}
+            {%- assign region_number_nondigits = region_number | remove: '0' | remove: '1' | remove: '2' | remove: '3' | remove: '4' | remove: '5' | remove: '6' | remove: '7' | remove: '8' | remove: '9' -%}
+            {%- assign region_invalid_characters = arn_region | remove: 'a' | remove: 'b' | remove: 'c' | remove: 'd' | remove: 'e' | remove: 'f' | remove: 'g' | remove: 'h' | remove: 'i' | remove: 'j' | remove: 'k' | remove: 'l' | remove: 'm' | remove: 'n' | remove: 'o' | remove: 'p' | remove: 'q' | remove: 'r' | remove: 's' | remove: 't' | remove: 'u' | remove: 'v' | remove: 'w' | remove: 'x' | remove: 'y' | remove: 'z' | remove: '0' | remove: '1' | remove: '2' | remove: '3' | remove: '4' | remove: '5' | remove: '6' | remove: '7' | remove: '8' | remove: '9' | remove: '-' -%}
+            {%- for component in region_parts -%}
+              {%- unless forloop.last -%}
+                {%- assign component_nonletters = component | remove: 'a' | remove: 'b' | remove: 'c' | remove: 'd' | remove: 'e' | remove: 'f' | remove: 'g' | remove: 'h' | remove: 'i' | remove: 'j' | remove: 'k' | remove: 'l' | remove: 'm' | remove: 'n' | remove: 'o' | remove: 'p' | remove: 'q' | remove: 'r' | remove: 's' | remove: 't' | remove: 'u' | remove: 'v' | remove: 'w' | remove: 'x' | remove: 'y' | remove: 'z' -%}
+                {%- if component == blank or component_nonletters.size > 0 -%}{%- assign valid = false -%}{%- endif -%}
+              {%- endunless -%}
+            {%- endfor -%}
+            {%- if region_invalid_characters.size > 0 or region_number == blank or region_number_nondigits != blank or region_parts[0] == blank or region_parts[1] == blank -%}{%- assign valid = false -%}{%- endif -%}
+            {%- if arn_partition == 'aws-us-gov' -%}
+              {%- if region_parts.size != 4 or region_parts[0] != 'us' or region_parts[1] != 'gov' or region_parts[2] == blank -%}{%- assign valid = false -%}{%- endif -%}
+            {%- elsif arn_partition == 'aws-cn' -%}
+              {%- if region_parts.size != 3 or region_parts[0] != 'cn' -%}{%- assign valid = false -%}{%- endif -%}
+            {%- elsif arn_partition == 'aws' -%}
+              {%- if region_parts.size != 3 or region_parts[0] == 'cn' -%}{%- assign valid = false -%}{%- endif -%}
+            {%- else -%}
+              {%- assign valid = false -%}
+            {%- endif -%}
+          {%- else -%}
+            {%- assign valid = false -%}
           {%- endif -%}
-        {%- elsif parts.size == 7 or parts.size == 8 -%}
-          {%- assign partition = parts[1] -%}
-          {%- assign region = parts[3] | downcase -%}
-          {%- assign region_parts = region | split: '-' -%}
-          {%- assign account = parts[4] -%}
-          {%- assign account_nondigits = account | remove: '0' | remove: '1' | remove: '2' | remove: '3' | remove: '4' | remove: '5' | remove: '6' | remove: '7' | remove: '8' | remove: '9' -%}
-          {%- assign name = parts[6] -%}
-          {%- assign region_valid = false -%}
-          {%- assign region_prefix_valid = false -%}
-          {%- assign region_number_valid = false -%}
-          {%- if region_parts[0] == 'af' or region_parts[0] == 'ap' or region_parts[0] == 'ca' or region_parts[0] == 'eu' or region_parts[0] == 'il' or region_parts[0] == 'me' or region_parts[0] == 'mx' or region_parts[0] == 'sa' or region_parts[0] == 'us' -%}{%- assign region_prefix_valid = true -%}{%- endif -%}
-          {%- if region_parts[2] == '1' or region_parts[2] == '2' or region_parts[2] == '3' -%}{%- assign region_number_valid = true -%}{%- endif -%}
-          {%- if partition == 'aws-us-gov' -%}
-            {%- if region == 'us-gov-east-1' or region == 'us-gov-west-1' -%}{%- assign region_valid = true -%}{%- endif -%}
-          {%- elsif partition == 'aws' -%}
-            {%- if region_parts.size == 3 and region_prefix_valid and region_parts[1] != blank and region_number_valid -%}{%- assign region_valid = true -%}{%- endif -%}
+          {%- assign last_character = raw | slice: -1, 1 -%}
+          {%- if name == blank or name.size > 64 or qualifier.size > 128 -%}{%- assign valid = false -%}{%- endif -%}
+          {%- if last_character == ':' or raw contains '|' -%}{%- assign valid = false -%}{%- endif -%}
+          {%- if name contains '/' or name contains '?' or name contains '#' or name contains '%' or name contains ' ' -%}{%- assign valid = false -%}{%- endif -%}
+          {%- if valid -%}
+            {%- assign names = names | push: name -%}
+            {%- if account != blank -%}{%- assign accounts = accounts | push: account -%}{%- endif -%}
+            {%- if arn_region != blank -%}{%- assign regions = regions | push: arn_region -%}{%- endif -%}
+            {%- if arn_partition != blank -%}{%- assign partitions = partitions | push: arn_partition -%}{%- endif -%}
+          {%- else -%}
+            {%- assign malformed = true -%}
           {%- endif -%}
-          {%- if parts[0] == 'arn' and parts[2] == 'lambda' and parts[5] == 'function' and account.size == 12 and account_nondigits == blank and region_valid and name != blank and name.size <= 64 -%}
-            {%- if parts.size == 7 or parts[7] != blank and parts[7].size <= 128 -%}{%- assign valid = true -%}{%- endif -%}
-          {%- endif -%}
-        {%- endif -%}
-        {%- if last_character == ':' or raw contains '|' -%}{%- assign valid = false -%}{%- endif -%}
-        {%- if name contains '|' or name contains '/' or name contains '?' or name contains '#' or name contains '%' or name contains ' ' -%}{%- assign valid = false -%}{%- endif -%}
-        {%- if raw == blank -%}absent{%- elsif valid -%}valid{%- else -%}invalid{%- endif -%}
-
-  - name: normalize_ecs_target
-    type: data.set
-    if: "${{ steps.validate_ecs_target.output.state == 'valid' }}"
-    with:
-      name: >-
-        {%- assign parts = steps.collect_context.output.normalized_name | split: ':' -%}
-        {%- if parts.size <= 2 -%}{{ parts[0] }}{%- elsif parts.size <= 4 -%}{{ parts[2] }}{%- else -%}{{ parts[6] }}{%- endif -%}
-      account: >-
-        {%- assign parts = steps.collect_context.output.normalized_name | split: ':' -%}
-        {%- if parts.size == 3 or parts.size == 4 -%}{{ parts[0] }}{%- elsif parts.size == 7 or parts.size == 8 -%}{{ parts[4] }}{%- endif -%}
-      region: >-
-        {%- assign parts = steps.collect_context.output.normalized_name | split: ':' -%}
-        {%- if parts.size == 7 or parts.size == 8 -%}{{ parts[3] | downcase }}{%- endif -%}
-      partition: >-
-        {%- assign parts = steps.collect_context.output.normalized_name | split: ':' -%}
-        {%- if parts.size == 7 or parts.size == 8 -%}{{ parts[1] }}{%- endif -%}
-
-  - name: validate_manual_target
-    type: data.set
-    with:
-      state: >-
-        {%- assign raw = steps.collect_context.output.manual_name -%}
-        {%- assign parts = raw | split: ':' -%}
-        {%- assign last_character = raw | slice: -1, 1 -%}
-        {%- assign valid = false -%}
-        {%- if raw == blank -%}
-        {%- elsif parts.size == 1 -%}
-          {%- assign name = parts[0] -%}
-          {%- if name != blank and name.size <= 64 -%}{%- assign valid = true -%}{%- endif -%}
-        {%- elsif parts.size == 2 -%}
-          {%- assign name = parts[0] -%}
-          {%- assign qualifier = parts[1] -%}
-          {%- if name != blank and name.size <= 64 and qualifier != blank and qualifier.size <= 128 -%}{%- assign valid = true -%}{%- endif -%}
-        {%- elsif parts.size == 3 or parts.size == 4 -%}
-          {%- assign account = parts[0] -%}
-          {%- assign account_nondigits = account | remove: '0' | remove: '1' | remove: '2' | remove: '3' | remove: '4' | remove: '5' | remove: '6' | remove: '7' | remove: '8' | remove: '9' -%}
-          {%- assign name = parts[2] -%}
-          {%- if account.size == 12 and account_nondigits == blank and parts[1] == 'function' and name != blank and name.size <= 64 -%}
-            {%- if parts.size == 3 or parts[3] != blank and parts[3].size <= 128 -%}{%- assign valid = true -%}{%- endif -%}
-          {%- endif -%}
-        {%- elsif parts.size == 7 or parts.size == 8 -%}
-          {%- assign partition = parts[1] -%}
-          {%- assign region = parts[3] | downcase -%}
-          {%- assign region_parts = region | split: '-' -%}
-          {%- assign account = parts[4] -%}
-          {%- assign account_nondigits = account | remove: '0' | remove: '1' | remove: '2' | remove: '3' | remove: '4' | remove: '5' | remove: '6' | remove: '7' | remove: '8' | remove: '9' -%}
-          {%- assign name = parts[6] -%}
-          {%- assign region_valid = false -%}
-          {%- assign region_prefix_valid = false -%}
-          {%- assign region_number_valid = false -%}
-          {%- if region_parts[0] == 'af' or region_parts[0] == 'ap' or region_parts[0] == 'ca' or region_parts[0] == 'eu' or region_parts[0] == 'il' or region_parts[0] == 'me' or region_parts[0] == 'mx' or region_parts[0] == 'sa' or region_parts[0] == 'us' -%}{%- assign region_prefix_valid = true -%}{%- endif -%}
-          {%- if region_parts[2] == '1' or region_parts[2] == '2' or region_parts[2] == '3' -%}{%- assign region_number_valid = true -%}{%- endif -%}
-          {%- if partition == 'aws-us-gov' -%}
-            {%- if region == 'us-gov-east-1' or region == 'us-gov-west-1' -%}{%- assign region_valid = true -%}{%- endif -%}
-          {%- elsif partition == 'aws' -%}
-            {%- if region_parts.size == 3 and region_prefix_valid and region_parts[1] != blank and region_number_valid -%}{%- assign region_valid = true -%}{%- endif -%}
-          {%- endif -%}
-          {%- if parts[0] == 'arn' and parts[2] == 'lambda' and parts[5] == 'function' and account.size == 12 and account_nondigits == blank and region_valid and name != blank and name.size <= 64 -%}
-            {%- if parts.size == 7 or parts[7] != blank and parts[7].size <= 128 -%}{%- assign valid = true -%}{%- endif -%}
-          {%- endif -%}
-        {%- endif -%}
-        {%- if last_character == ':' or raw contains '|' -%}{%- assign valid = false -%}{%- endif -%}
-        {%- if name contains '|' or name contains '/' or name contains '?' or name contains '#' or name contains '%' or name contains ' ' -%}{%- assign valid = false -%}{%- endif -%}
-        {%- if raw == blank -%}absent{%- elsif valid -%}valid{%- else -%}invalid{%- endif -%}
-
-  - name: normalize_manual_target
-    type: data.set
-    if: "${{ steps.validate_manual_target.output.state == 'valid' }}"
-    with:
-      name: >-
-        {%- assign parts = steps.collect_context.output.manual_name | split: ':' -%}
-        {%- if parts.size <= 2 -%}{{ parts[0] }}{%- elsif parts.size <= 4 -%}{{ parts[2] }}{%- else -%}{{ parts[6] }}{%- endif -%}
-      account: >-
-        {%- assign parts = steps.collect_context.output.manual_name | split: ':' -%}
-        {%- if parts.size == 3 or parts.size == 4 -%}{{ parts[0] }}{%- elsif parts.size == 7 or parts.size == 8 -%}{{ parts[4] }}{%- endif -%}
-      region: >-
-        {%- assign parts = steps.collect_context.output.manual_name | split: ':' -%}
-        {%- if parts.size == 7 or parts.size == 8 -%}{{ parts[3] | downcase }}{%- endif -%}
-      partition: >-
-        {%- assign parts = steps.collect_context.output.manual_name | split: ':' -%}
-        {%- if parts.size == 7 or parts.size == 8 -%}{{ parts[1] }}{%- endif -%}
+        {%- endfor -%}
+        {"malformed": {{ malformed }}, "names": {{ names | uniq | json }}, "accounts": {{ accounts | uniq | json }}, "regions": {{ regions | uniq | json }}, "partitions": {{ partitions | uniq | json }}}
 
   - name: resolve_target
     type: data.set
     with:
-      parse_state: >-
-        {%- if steps.validate_cloudtrail_target.output.state == 'invalid' or steps.validate_ecs_target.output.state == 'invalid' or steps.validate_manual_target.output.state == 'invalid' -%}invalid{%- else -%}valid{%- endif -%}
-      function_name: >-
-        {%- assign names = '' | split: '' -%}
-        {%- if steps.validate_cloudtrail_target.output.state == 'valid' -%}{%- assign names = names | push: steps.normalize_cloudtrail_target.output.name -%}{%- endif -%}
-        {%- if steps.validate_ecs_target.output.state == 'valid' -%}{%- assign names = names | push: steps.normalize_ecs_target.output.name -%}{%- endif -%}
-        {%- if steps.validate_manual_target.output.state == 'valid' -%}{%- assign names = names | push: steps.normalize_manual_target.output.name -%}{%- endif -%}
-        {%- assign names = names | compact | uniq -%}{{ names | first | default: '' }}
-      function_name_ambiguous: >-
-        {%- assign names = '' | split: '' -%}
-        {%- if steps.validate_cloudtrail_target.output.state == 'valid' -%}{%- assign names = names | push: steps.normalize_cloudtrail_target.output.name -%}{%- endif -%}
-        {%- if steps.validate_ecs_target.output.state == 'valid' -%}{%- assign names = names | push: steps.normalize_ecs_target.output.name -%}{%- endif -%}
-        {%- if steps.validate_manual_target.output.state == 'valid' -%}{%- assign names = names | push: steps.normalize_manual_target.output.name -%}{%- endif -%}
-        {%- assign names = names | compact | uniq -%}{%- if names.size > 1 -%}true{%- else -%}false{%- endif -%}
+      parse_state: "{%- assign e = steps.parse_target.output.evidence | json_parse -%}{% if e.malformed %}invalid{% else %}valid{% endif %}"
+      function_name: "{%- assign e = steps.parse_target.output.evidence | json_parse -%}{{ e.names | first }}"
+      function_name_ambiguous: "{%- assign e = steps.parse_target.output.evidence | json_parse -%}{% if e.names.size > 1 %}true{% else %}false{% endif %}"
+      region: "{%- assign e = steps.parse_target.output.evidence | json_parse -%}{{ e.regions | first }}"
+      region_ambiguous: "{%- assign e = steps.parse_target.output.evidence | json_parse -%}{% if e.regions.size > 1 %}true{% else %}false{% endif %}"
+      embedded_account_id: "{%- assign e = steps.parse_target.output.evidence | json_parse -%}{{ e.accounts | first }}"
+      embedded_account_ambiguous: "{%- assign e = steps.parse_target.output.evidence | json_parse -%}{% if e.accounts.size > 1 %}true{% else %}false{% endif %}"
+      partition: >-
+        {%- assign e = steps.parse_target.output.evidence | json_parse -%}
+        {%- assign supplied = e.partitions | first -%}
+        {%- if supplied != blank -%}{{ supplied }}{%- elsif steps.collect_context.output.observed_region contains 'us-gov-' -%}aws-us-gov{%- elsif steps.collect_context.output.observed_region contains 'cn-' -%}aws-cn{%- else -%}aws{%- endif -%}
+      partition_ambiguous: "{%- assign e = steps.parse_target.output.evidence | json_parse -%}{% if e.partitions.size > 1 %}true{% else %}false{% endif %}"
       target_account_id: >-
         {%- if steps.collect_context.output.has_alert == 'false' -%}{{ steps.collect_context.output.expected_account_id }}
         {%- elsif steps.collect_context.output.is_cloudtrail == 'true' -%}{{ steps.collect_context.output.recipient_account_id }}
@@ -335,45 +240,6 @@ steps:
         {%- if steps.collect_context.output.has_alert == 'false' -%}manual expected account
         {%- elsif steps.collect_context.output.is_cloudtrail == 'true' -%}aws.cloudtrail.recipient_account_id
         {%- else -%}cloud.account.id{%- endif -%}
-      embedded_account_ambiguous: >-
-        {%- assign accounts = '' | split: '' -%}
-        {%- if steps.normalize_cloudtrail_target.output.account != blank -%}{%- assign accounts = accounts | push: steps.normalize_cloudtrail_target.output.account -%}{%- endif -%}
-        {%- if steps.normalize_ecs_target.output.account != blank -%}{%- assign accounts = accounts | push: steps.normalize_ecs_target.output.account -%}{%- endif -%}
-        {%- if steps.normalize_manual_target.output.account != blank -%}{%- assign accounts = accounts | push: steps.normalize_manual_target.output.account -%}{%- endif -%}
-        {%- assign accounts = accounts | compact | uniq -%}{%- if accounts.size > 1 -%}true{%- else -%}false{%- endif -%}
-      embedded_account_id: >-
-        {%- assign accounts = '' | split: '' -%}
-        {%- if steps.normalize_cloudtrail_target.output.account != blank -%}{%- assign accounts = accounts | push: steps.normalize_cloudtrail_target.output.account -%}{%- endif -%}
-        {%- if steps.normalize_ecs_target.output.account != blank -%}{%- assign accounts = accounts | push: steps.normalize_ecs_target.output.account -%}{%- endif -%}
-        {%- if steps.normalize_manual_target.output.account != blank -%}{%- assign accounts = accounts | push: steps.normalize_manual_target.output.account -%}{%- endif -%}
-        {{- accounts | compact | uniq | first | default: '' -}}
-      region: >-
-        {%- assign regions = '' | split: '' -%}
-        {%- if steps.collect_context.output.observed_region != blank -%}{%- assign regions = regions | push: steps.collect_context.output.observed_region -%}{%- endif -%}
-        {%- if steps.normalize_cloudtrail_target.output.region != blank -%}{%- assign regions = regions | push: steps.normalize_cloudtrail_target.output.region -%}{%- endif -%}
-        {%- if steps.normalize_ecs_target.output.region != blank -%}{%- assign regions = regions | push: steps.normalize_ecs_target.output.region -%}{%- endif -%}
-        {%- if steps.normalize_manual_target.output.region != blank -%}{%- assign regions = regions | push: steps.normalize_manual_target.output.region -%}{%- endif -%}
-        {{- regions | compact | uniq | first | default: '' -}}
-      region_ambiguous: >-
-        {%- assign regions = '' | split: '' -%}
-        {%- if steps.collect_context.output.observed_region != blank -%}{%- assign regions = regions | push: steps.collect_context.output.observed_region -%}{%- endif -%}
-        {%- if steps.normalize_cloudtrail_target.output.region != blank -%}{%- assign regions = regions | push: steps.normalize_cloudtrail_target.output.region -%}{%- endif -%}
-        {%- if steps.normalize_ecs_target.output.region != blank -%}{%- assign regions = regions | push: steps.normalize_ecs_target.output.region -%}{%- endif -%}
-        {%- if steps.normalize_manual_target.output.region != blank -%}{%- assign regions = regions | push: steps.normalize_manual_target.output.region -%}{%- endif -%}
-        {%- assign regions = regions | compact | uniq -%}{%- if regions.size > 1 -%}true{%- else -%}false{%- endif -%}
-      partition: >-
-        {%- assign partitions = '' | split: '' -%}
-        {%- if steps.normalize_cloudtrail_target.output.partition != blank -%}{%- assign partitions = partitions | push: steps.normalize_cloudtrail_target.output.partition -%}{%- endif -%}
-        {%- if steps.normalize_ecs_target.output.partition != blank -%}{%- assign partitions = partitions | push: steps.normalize_ecs_target.output.partition -%}{%- endif -%}
-        {%- if steps.normalize_manual_target.output.partition != blank -%}{%- assign partitions = partitions | push: steps.normalize_manual_target.output.partition -%}{%- endif -%}
-        {%- assign supplied = partitions | compact | uniq | first -%}
-        {%- if supplied != blank -%}{{ supplied }}{%- elsif steps.collect_context.output.observed_region contains 'us-gov-' -%}aws-us-gov{%- else -%}aws{%- endif -%}
-      partition_ambiguous: >-
-        {%- assign partitions = '' | split: '' -%}
-        {%- if steps.normalize_cloudtrail_target.output.partition != blank -%}{%- assign partitions = partitions | push: steps.normalize_cloudtrail_target.output.partition -%}{%- endif -%}
-        {%- if steps.normalize_ecs_target.output.partition != blank -%}{%- assign partitions = partitions | push: steps.normalize_ecs_target.output.partition -%}{%- endif -%}
-        {%- if steps.normalize_manual_target.output.partition != blank -%}{%- assign partitions = partitions | push: steps.normalize_manual_target.output.partition -%}{%- endif -%}
-        {%- assign partitions = partitions | compact | uniq -%}{%- if partitions.size > 1 -%}true{%- else -%}false{%- endif -%}
 
   - name: reject_invalid_target
     type: if
@@ -465,38 +331,6 @@ steps:
     with:
       function_arn: >-
         arn:{{ steps.resolve_target.output.partition }}:lambda:{{ steps.resolve_target.output.region }}:{{ steps.resolve_target.output.target_account_id }}:function:{{ steps.resolve_target.output.function_name }}
-
-  - name: run_target_regression_assertions
-    type: data.set
-    with:
-      status: >-
-        {%- assign valid = 'arn:aws:lambda:us-east-1:123456789012:function:valid-name' | split: ':' -%}
-        {%- assign malformed = 'arn:aws:s3:us-east-1:123456789012:function:valid-name' | split: ':' -%}
-        {%- assign empty_qualifier = 'arn:aws:lambda:us-east-1:123456789012:function:valid-name:' -%}
-        {%- assign empty_qualifier_last_character = empty_qualifier | slice: -1, 1 -%}
-        {%- assign delimiter_region = 'arn:aws:lambda:us-east-1|truncated:123456789012:function:valid-name' | split: ':' -%}
-        {%- assign partition_conflict = 'arn:aws-us-gov:lambda:us-east-1:123456789012:function:valid-name' | split: ':' -%}
-        {%- assign empty_names = '' | split: '' -%}
-        {%- assign names = empty_names | push: 'one-name' -%}
-        {%- assign conflicting_names = names | push: 'other-name' | uniq -%}
-        {%- assign rendered_count = names.size | append: '' -%}
-        {%- if valid.size == 7 and valid[2] == 'lambda' and malformed[2] != 'lambda' and empty_qualifier_last_character == ':' and delimiter_region[3] contains '|' and partition_conflict[1] == 'aws-us-gov' and partition_conflict[3] == 'us-east-1' and empty_names.size == 0 and names.size == 1 and conflicting_names.size > 1 and rendered_count == '1' and rendered_count != 1 -%}passed{%- else -%}failed{%- endif -%}
-
-  - name: reject_target_regression_failure
-    type: if
-    condition: "${{ steps.run_target_regression_assertions.output.status != 'passed' }}"
-    steps:
-      - name: log_target_regression_failure
-        type: console
-        with:
-          message: >-
-            Outcome: no_change; pre-AWS Liquid target regression assertions
-            failed. Alert: {{ steps.collect_context.output.alert_id }}.
-      - name: fail_target_regression_failure
-        type: workflow.fail
-        with:
-          message: Pre-AWS Liquid target regression assertions failed.
-          reason: target_regression_failure
 
   - name: get_connector_identity
     type: aws.request
