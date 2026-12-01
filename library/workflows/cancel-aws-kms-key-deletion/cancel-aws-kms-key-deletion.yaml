@@ -58,6 +58,55 @@ triggers:
         required: true
         default: ""
 
+settings:
+  concurrency:
+    key: >-
+      {%- assign none = '' | split: '' -%}
+      {%- assign candidates = none -%}
+      {%- assign region = inputs.region | default: '' | strip | downcase -%}
+      {%- if event.alerts[0] != nil -%}
+        {%- assign region = event.alerts[0].cloud.region | default: '' | strip | downcase -%}
+        {%- assign direct_key_id = event.alerts[0].aws.cloudtrail.flattened.request_parameters.keyId | default: '' | strip -%}
+        {%- if direct_key_id != blank -%}
+          {%- assign candidates = candidates | push: direct_key_id -%}
+        {%- else -%}
+          {%- for resource in event.alerts[0].aws.cloudtrail.resources -%}
+            {%- assign resource_type = resource.type | default: '' | strip -%}
+            {%- assign resource_arn = resource.arn | default: '' | strip -%}
+            {%- if resource_type == 'AWS::KMS::Key' and resource_arn != blank -%}
+              {%- assign candidates = candidates | push: resource_arn -%}
+            {%- endif -%}
+          {%- endfor -%}
+        {%- endif -%}
+      {%- else -%}
+        {%- assign manual_key_id = inputs.key_id | default: '' | strip -%}
+        {%- if manual_key_id != blank -%}
+          {%- assign candidates = candidates | push: manual_key_id -%}
+        {%- endif -%}
+      {%- endif -%}
+      {%- assign normalized_key_ids = none -%}
+      {%- assign unique_candidates = candidates | uniq -%}
+      {%- for candidate in unique_candidates -%}
+        {%- assign key_id = candidate | strip -%}
+        {%- assign arn_parts = key_id | split: ':' -%}
+        {%- if arn_parts.size == 6 and arn_parts[0] == 'arn' and arn_parts[2] == 'kms' -%}
+          {%- assign resource = arn_parts[5] | strip -%}
+          {%- assign resource_parts = resource | split: '/' -%}
+          {%- if resource_parts.size == 2 and resource_parts[0] == 'key' -%}
+            {%- assign key_id = resource_parts[1] | strip -%}
+          {%- else -%}
+            {%- assign key_id = resource -%}
+          {%- endif -%}
+        {%- endif -%}
+        {%- if key_id != blank -%}
+          {%- assign normalized_key_ids = normalized_key_ids | push: key_id -%}
+        {%- endif -%}
+      {%- endfor -%}
+      {%- assign normalized_key_ids = normalized_key_ids | uniq | sort -%}
+      {{- workflow.id -}}-{{- region -}}:{{- normalized_key_ids | join: ',' -}}
+    strategy: queue
+    max: 1
+
 steps:
   - name: classify_invocation
     type: data.set
