@@ -1,0 +1,401 @@
+template-metadata:
+  slug: delete-github-repository-webhook
+  version: "1.0.0"
+  availability: ">=9.7.0"
+  name: "Delete GitHub Repository Webhook"
+  description: >-
+    Permanently delete one GitHub repository webhook by immutable hook ID.
+    Validates the owner, repository, and hook ID as safe path components,
+    binds approval to GitHub's immutable numeric repository ID, revalidates
+    that identity after approval, and sends exactly one webhook DELETE with no
+    retry. It never reads or lists webhooks because those responses include
+    config.url and workflow step outputs are retained. Because the workflow
+    cannot safely confirm webhook metadata, the approver must verify the hook ID
+    in GitHub immediately before approval. The GitHub App requires repository
+    Webhooks: write permission.
+  solutions: [security]
+  categories: [response]
+  install:
+    form:
+      - name: github-api-connector
+        label: "GitHub API HTTP connector"
+        description: >-
+          HTTP connector with base URL https://api.github.com, authenticated
+          with a GitHub App installation access token (not an App JWT) whose
+          installation has repository Webhooks: write permission for every
+          repository this workflow may modify. Installation access tokens
+          normally expire after one hour; mint and save a fresh token in the
+          connector immediately before approving the deletion.
+        inputType: connector
+        connectorType: .http
+        required: true
+
+name: Delete GitHub Repository Webhook
+description: |
+  Manually approve and permanently delete exactly one repository webhook.
+  Before approval, the workflow safely reads repository metadata and binds the
+  request to GitHub's immutable numeric repository ID. After approval, it reads
+  repository metadata again and fails closed unless the ID is unchanged. It
+  never reads or lists webhooks: GitHub includes the complete config.url in
+  those responses, and HTTP step outputs are retained in execution history.
+  Consequently, it cannot confirm that the supplied hook ID identifies the
+  intended webhook; the approver must verify that ID in GitHub immediately
+  before approval.
+  The workflow sends one webhook DELETE without retry and reports the exact API
+  outcome. HTTP 204 confirms deletion; no independent webhook verification read
+  is attempted, so it does not claim separately verified absence.
+
+triggers:
+  - type: manual
+    inputs:
+      - name: owner
+        type: string
+        description: GitHub user or organization that owns the repository.
+        required: true
+        default: ""
+      - name: repository
+        type: string
+        description: GitHub repository containing the webhook.
+        required: true
+        default: ""
+      - name: hook_id
+        type: string
+        description: >-
+          Immutable positive decimal GitHub repository webhook ID used in the
+          approval prompt and the single DELETE request.
+        required: true
+        default: ""
+
+steps:
+  # Apply conservative GitHub identifier bounds and character allowlists before
+  # interpolating any user-controlled value into an HTTP path.
+  - name: validate_target
+    type: data.set
+    with:
+      owner: "{{ inputs.owner | strip }}"
+      repository: "{{ inputs.repository | strip }}"
+      hook_id: "{{ inputs.hook_id | strip }}"
+      valid: >-
+        {%- assign owner_allowed = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-" -%}
+        {%- assign repository_allowed = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-" -%}
+        {%- assign digits = "0123456789" -%}
+        {%- assign canonical_owner = inputs.owner | strip -%}
+        {%- assign canonical_repository = inputs.repository | strip -%}
+        {%- assign canonical_hook_id = inputs.hook_id | strip -%}
+        {%- assign owner_valid = true -%}
+        {%- assign repository_valid = true -%}
+        {%- assign hook_id_valid = true -%}
+        {%- if canonical_owner == blank or canonical_owner.size > 39 or canonical_owner == "." or canonical_owner == ".." or canonical_owner contains "--" -%}
+          {%- assign owner_valid = false -%}
+        {%- endif -%}
+        {%- if owner_valid -%}
+          {%- assign owner_first = canonical_owner | slice: 0, 1 -%}
+          {%- assign owner_last = canonical_owner | slice: -1, 1 -%}
+          {%- if owner_first == "-" or owner_last == "-" -%}
+            {%- assign owner_valid = false -%}
+          {%- endif -%}
+          {%- assign owner_last_index = canonical_owner.size | minus: 1 -%}
+          {%- for index in (0..owner_last_index) -%}
+            {%- assign character = canonical_owner | slice: index, 1 -%}
+            {%- unless owner_allowed contains character -%}
+              {%- assign owner_valid = false -%}
+            {%- endunless -%}
+          {%- endfor -%}
+        {%- endif -%}
+        {%- if canonical_repository == blank or canonical_repository.size > 100 or canonical_repository == "." or canonical_repository == ".." -%}
+          {%- assign repository_valid = false -%}
+        {%- endif -%}
+        {%- if repository_valid -%}
+          {%- assign repository_last_index = canonical_repository.size | minus: 1 -%}
+          {%- for index in (0..repository_last_index) -%}
+            {%- assign character = canonical_repository | slice: index, 1 -%}
+            {%- unless repository_allowed contains character -%}
+              {%- assign repository_valid = false -%}
+            {%- endunless -%}
+          {%- endfor -%}
+        {%- endif -%}
+        {%- if canonical_hook_id == blank or canonical_hook_id.size > 20 -%}
+          {%- assign hook_id_valid = false -%}
+        {%- endif -%}
+        {%- if hook_id_valid -%}
+          {%- assign hook_id_first = canonical_hook_id | slice: 0, 1 -%}
+          {%- if hook_id_first == "0" -%}
+            {%- assign hook_id_valid = false -%}
+          {%- endif -%}
+          {%- assign hook_id_last_index = canonical_hook_id.size | minus: 1 -%}
+          {%- for index in (0..hook_id_last_index) -%}
+            {%- assign character = canonical_hook_id | slice: index, 1 -%}
+            {%- unless digits contains character -%}
+              {%- assign hook_id_valid = false -%}
+            {%- endunless -%}
+          {%- endfor -%}
+        {%- endif -%}
+        {%- if owner_valid and repository_valid and hook_id_valid -%}true{%- else -%}false{%- endif -%}
+
+  - name: continue_only_with_safe_target
+    type: if
+    condition: "${{ steps.validate_target.output.valid == 'true' }}"
+    steps:
+      # Repository metadata does not contain webhook config.url. Bind approval
+      # to the repository's immutable numeric ID before any webhook request.
+      - name: get_repository_for_approval
+        type: http
+        connector-id: __install__.github-api-connector
+        on-failure:
+          continue: true
+        with:
+          path: "/repos/{{ steps.validate_target.output.owner }}/{{ steps.validate_target.output.repository }}"
+          method: GET
+          headers:
+            Accept: "application/vnd.github+json"
+            X-GitHub-Api-Version: "2022-11-28"
+            User-Agent: "elastic-security-response-workflow"
+
+      - name: classify_repository_for_approval
+        type: data.set
+        with:
+          repository_id: "{{ steps.get_repository_for_approval.output.data.id | append: '' }}"
+          state: >-
+            {%- assign error_prefix = steps.get_repository_for_approval.error.message | default: "" | slice: 0, 5 -%}
+            {%- assign error_class = error_prefix | slice: 0, 2 -%}
+            {%- assign response_status = steps.get_repository_for_approval.output.status | plus: 0 -%}
+            {%- assign returned_id = steps.get_repository_for_approval.output.data.id | append: "" -%}
+            {%- assign digits = "0123456789" -%}
+            {%- assign id_valid = true -%}
+            {%- if returned_id == blank or returned_id.size > 20 -%}
+              {%- assign id_valid = false -%}
+            {%- endif -%}
+            {%- if id_valid -%}
+              {%- assign id_first = returned_id | slice: 0, 1 -%}
+              {%- if id_first == "0" -%}
+                {%- assign id_valid = false -%}
+              {%- endif -%}
+              {%- assign id_last_index = returned_id.size | minus: 1 -%}
+              {%- for index in (0..id_last_index) -%}
+                {%- assign character = returned_id | slice: index, 1 -%}
+                {%- unless digits contains character -%}
+                  {%- assign id_valid = false -%}
+                {%- endunless -%}
+              {%- endfor -%}
+            {%- endif -%}
+            {%- if steps.get_repository_for_approval.error != blank -%}
+              {%- if error_prefix == "[401]" -%}authentication_failed
+              {%- elsif error_prefix == "[403]" -%}forbidden_or_rate_limited
+              {%- elsif error_prefix == "[404]" -%}not_found
+              {%- elsif error_prefix == "[429]" -%}rate_limited
+              {%- elsif error_class == "[5" -%}github_server_error
+              {%- else -%}read_failed{%- endif -%}
+            {%- elsif response_status != 200 -%}unexpected_success_status
+            {%- elsif id_valid == false -%}invalid_repository_id
+            {%- else -%}found{%- endif -%}
+
+      - name: stop_if_repository_identity_was_not_captured
+        type: if
+        condition: "${{ steps.classify_repository_for_approval.output.state != 'found' }}"
+        steps:
+          - name: log_repository_identity_read_failure
+            type: console
+            with:
+              message: |-
+                Outcome: failed_closed; no approval was requested and no webhook request or DELETE was made because the repository metadata read classification was {{ steps.classify_repository_for_approval.output.state }}.
+                Target path: {{ steps.validate_target.output.owner }}/{{ steps.validate_target.output.repository }}.
+          - name: fail_repository_identity_read
+            type: workflow.fail
+            with:
+              message: >-
+                GitHub webhook deletion stopped because the repository identity
+                could not be safely captured before approval.
+              reason: github_repository_identity_read_failed
+
+      - name: request_approval
+        type: waitForInput
+        timeout: 1h
+        with:
+          message: |-
+            Approve permanent deletion of GitHub repository webhook
+            {{ steps.validate_target.output.hook_id }} from {{ steps.validate_target.output.owner }}/{{ steps.validate_target.output.repository }}?
+
+            Repository identity:
+            - Immutable repository ID: {{ steps.classify_repository_for_approval.output.repository_id }}
+
+            TARGET CONFIRMATION REQUIRED:
+            - This workflow cannot safely read webhook metadata because GitHub's
+              response includes config.url and workflow HTTP outputs are retained.
+            - Before approving, independently verify in GitHub that webhook ID
+              {{ steps.validate_target.output.hook_id }} is the intended webhook
+              in this repository. A valid but mistyped ID can target a different
+              webhook.
+            - To find the numeric ID, open the repository's Settings > Webhooks,
+              select the intended webhook, and compare the number at the end of
+              its edit-page URL (`.../settings/hooks/<hook_id>`) with the ID
+              shown above.
+
+            IRREVERSIBLE BLAST RADIUS:
+            - The webhook configuration will be permanently deleted.
+            - Future event deliveries from this repository to the webhook will stop.
+            - Integrations that depend on those deliveries can stop functioning.
+            - The webhook secret cannot be recovered by this workflow; restoration
+              requires manually recreating and reconfiguring the webhook.
+
+            Security note: only repository metadata was read. No webhook GET or
+            list request is performed because GitHub returns config.url in webhook
+            responses and workflow HTTP outputs are retained.
+
+            Credential note: before approving, save a fresh GitHub App installation
+            access token in the connector. Do not use an App JWT. Installation
+            access tokens normally expire after one hour.
+          schema:
+            type: object
+            properties:
+              approved:
+                type: boolean
+                title: Permanently delete this repository webhook
+                default: false
+              notes:
+                type: string
+                title: Analyst notes
+            required:
+              - approved
+
+      - name: delete_when_approved
+        type: if
+        condition: "${{ steps.request_approval.output.response.approved == true }}"
+        steps:
+          # Re-read only repository metadata and require the immutable repository
+          # ID approved above. No webhook response is fetched or persisted.
+          - name: get_repository_fresh
+            type: http
+            connector-id: __install__.github-api-connector
+            on-failure:
+              continue: true
+            with:
+              path: "/repos/{{ steps.validate_target.output.owner }}/{{ steps.validate_target.output.repository }}"
+              method: GET
+              headers:
+                Accept: "application/vnd.github+json"
+                X-GitHub-Api-Version: "2022-11-28"
+                User-Agent: "elastic-security-response-workflow"
+
+          - name: classify_repository_fresh
+            type: data.set
+            with:
+              state: >-
+                {%- assign returned_id = steps.get_repository_fresh.output.data.id | append: "" -%}
+                {%- assign digits = "0123456789" -%}
+                {%- assign id_valid = true -%}
+                {%- if steps.get_repository_fresh.error != blank or
+                steps.get_repository_fresh.output.status != 200 or
+                returned_id == blank or returned_id.size > 20 -%}
+                  {%- assign id_valid = false -%}
+                {%- endif -%}
+                {%- if id_valid -%}
+                  {%- assign id_first = returned_id | slice: 0, 1 -%}
+                  {%- if id_first == "0" -%}{%- assign id_valid = false -%}{%- endif -%}
+                  {%- assign id_last_index = returned_id.size | minus: 1 -%}
+                  {%- for index in (0..id_last_index) -%}
+                    {%- assign character = returned_id | slice: index, 1 -%}
+                    {%- unless digits contains character -%}{%- assign id_valid = false -%}{%- endunless -%}
+                  {%- endfor -%}
+                {%- endif -%}
+                {%- if id_valid == false -%}unreadable
+                {%- elsif returned_id == steps.classify_repository_for_approval.output.repository_id -%}same
+                {%- else -%}changed{%- endif -%}
+
+          # This is the workflow's only webhook request. It is issued exactly
+          # once and only when the repository identity remains unchanged.
+          - name: delete_webhook_once
+            type: http
+            connector-id: __install__.github-api-connector
+            if: "${{ steps.classify_repository_fresh.output.state == 'same' }}"
+            on-failure:
+              continue: true
+            with:
+              path: "/repos/{{ steps.validate_target.output.owner }}/{{ steps.validate_target.output.repository }}/hooks/{{ steps.validate_target.output.hook_id }}"
+              method: DELETE
+              headers:
+                Accept: "application/vnd.github+json"
+                X-GitHub-Api-Version: "2022-11-28"
+                User-Agent: "elastic-security-response-workflow"
+
+          - name: classify_delete_request
+            type: data.set
+            with:
+              state: >-
+                {%- assign error_prefix = steps.delete_webhook_once.error.message | default: "" | slice: 0, 5 -%}
+                {%- assign error_class = error_prefix | slice: 0, 2 -%}
+                {%- assign response_status = steps.delete_webhook_once.output.status | plus: 0 -%}
+                {%- if steps.classify_repository_fresh.output.state != 'same' -%}repository_identity_unconfirmed
+                {%- elsif steps.delete_webhook_once.error == blank and response_status == 204 -%}deleted
+                {%- elsif steps.delete_webhook_once.error == blank -%}unexpected_success_status
+                {%- elsif error_prefix == "[401]" -%}authentication_failed
+                {%- elsif error_prefix == "[403]" -%}forbidden_or_rate_limited
+                {%- elsif error_prefix == "[404]" -%}not_found
+                {%- elsif error_prefix == "[429]" -%}rate_limited
+                {%- elsif error_class == "[5" -%}github_server_error
+                {%- else -%}request_outcome_unknown{%- endif -%}
+
+          - name: finish_only_after_exact_delete_response
+            type: if
+            condition: "${{ steps.classify_delete_request.output.state == 'deleted' }}"
+            steps:
+              - name: log_completed_deletion
+                type: console
+                with:
+                  message: |-
+                    Outcome: deleted; GitHub returned the documented HTTP 204 response to the single DELETE request for webhook {{ steps.validate_target.output.hook_id }} in {{ steps.validate_target.output.owner }}/{{ steps.validate_target.output.repository }}.
+                    Independent absence verification: not attempted, because a successful GET would retain the webhook config.url in execution history.
+                    Approved: {{ steps.request_approval.output.response.approved }}.
+                    Responder: {{ steps.request_approval.output.respondedBy }}.
+                    Notes: {{ steps.request_approval.output.response.notes | default: '(none)' }}.
+            else:
+              - name: log_incomplete_deletion
+                type: console
+                with:
+                  message: |-
+                    {% if steps.classify_delete_request.output.state == 'repository_identity_unconfirmed' %}
+                    Outcome: failed_closed; no webhook DELETE request was sent because the repository identity changed or could not be revalidated after approval.
+                    {% else %}
+                    Outcome: not_confirmed; DELETE classification was {{ steps.classify_delete_request.output.state }} for webhook {{ steps.validate_target.output.hook_id }} in {{ steps.validate_target.output.owner }}/{{ steps.validate_target.output.repository }}.
+                    {% endif %}
+                    Target: webhook ID {{ steps.validate_target.output.hook_id }} in {{ steps.validate_target.output.owner }}/{{ steps.validate_target.output.repository }}.
+                    Fresh repository identity: {{ steps.classify_repository_fresh.output.state }}.
+                    {% unless steps.classify_delete_request.output.state == 'repository_identity_unconfirmed' %}
+                    The workflow did not receive GitHub's documented HTTP 204 success response. For request_outcome_unknown or github_server_error, the mutation may have occurred; inspect GitHub before retrying.
+                    {% endunless %}
+                    A 403 can mean either insufficient permission or rate limiting because the connector does not expose failed-response headers.
+                    No retry or verification GET was attempted.
+              - name: fail_incomplete_deletion
+                type: workflow.fail
+                with:
+                  message: >-
+                    {% if steps.classify_delete_request.output.state ==
+                    'repository_identity_unconfirmed' %}GitHub webhook deletion
+                    stopped before DELETE because the repository identity
+                    changed or could not be revalidated.{% else %}GitHub webhook
+                    deletion was not confirmed by the documented HTTP 204
+                    response. Inspect GitHub before retrying.{% endif %}
+                  reason: github_webhook_deletion_not_confirmed
+        else:
+          - name: log_rejected_deletion
+            type: console
+            with:
+              message: |-
+                Outcome: no_change; repository metadata was read before approval, but no webhook DELETE request was made because deletion of webhook {{ steps.validate_target.output.hook_id }} from {{ steps.validate_target.output.owner }}/{{ steps.validate_target.output.repository }} was rejected.
+                Approved: {{ steps.request_approval.output.response.approved }}.
+                Responder: {{ steps.request_approval.output.respondedBy }}.
+                Notes: {{ steps.request_approval.output.response.notes | default: '(none)' }}.
+    else:
+      - name: log_invalid_target
+        type: console
+        with:
+          message: >-
+            Outcome: failed_closed; no GitHub API request was made because
+            owner, repository, or immutable hook_id was not a safe canonical
+            path component.
+      - name: fail_invalid_target
+        type: workflow.fail
+        with:
+          message: >-
+            GitHub webhook deletion requires a safe owner and repository path
+            segment and a canonical positive decimal hook ID.
+          reason: invalid_github_webhook_target
