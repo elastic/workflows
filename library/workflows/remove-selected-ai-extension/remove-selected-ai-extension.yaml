@@ -32,9 +32,11 @@ description: >-
   missing field skips). Requires Elastic Defend on the host, the execute
   response action (Enterprise license), and Execute Operations privilege for
   the workflow identity. Enforce uses Defend execute as SYSTEM/root and must
-  receive the target user home (input or alert user.home / user.name) so the
-  editor CLI runs with --extensions-dir and --user-data-dir against that
-  profile. Audit by default; enforce pauses for analyst approval.
+  receive the target user home (manual user_home input or alert user.home) so
+  the editor CLI runs with --extensions-dir and --user-data-dir against that
+  profile; home is never guessed from username. Uninstall uses trusted
+  system/editor install binaries only (not user-writable paths). Audit by
+  default; enforce pauses for analyst approval.
 enabled: true
 tags:
   - security
@@ -43,7 +45,8 @@ tags:
   - response
   - genai
 settings:
-  timeout: 15m
+  # Cover waitForApproval (1h) plus Defend execute.
+  timeout: 75m
   concurrency:
     key: |-
       {%- assign eid = inputs.extension_id | default: event.alerts[0].gen_ai.extension.id | default: '' | strip | downcase | truncate: 256, '' -%}
@@ -67,7 +70,13 @@ settings:
       {%- assign prof = 'default' -%}
       {%- endif -%}
       {%- assign aid = inputs.agent_id | default: event.alerts[0].agent.id | default: event.alerts[0].elastic.agent.id | default: 'none' | strip | truncate: 128, '' -%}
-      {{ workflow.id }}-ext-{{ eid | base64_encode }}|{{ ed | base64_encode }}|{{ prof | base64_encode }}|{{ aid | base64_encode }}
+      {%- assign home = '' -%}
+      {%- if inputs.user_home != '' and inputs.user_home != null -%}
+      {%- assign home = inputs.user_home | strip | truncate: 512, '' -%}
+      {%- elsif event.alerts[0].user.home != '' and event.alerts[0].user.home != null -%}
+      {%- assign home = event.alerts[0].user.home | strip | truncate: 512, '' -%}
+      {%- endif -%}
+      {{ workflow.id }}-ext-{{ eid | base64_encode }}|{{ ed | base64_encode }}|{{ prof | base64_encode }}|{{ aid | base64_encode }}|{{ home | base64_encode }}
     strategy: drop
     max: 1
 consts:
@@ -101,14 +110,7 @@ triggers:
         default: ""
         description: >-
           Absolute home/profile root for the target user (required for enforce).
-          Prefer this over deriving from user_name.
-      - name: user_name
-        type: string
-        required: false
-        default: ""
-        description: >-
-          Account name used to derive home when user_home is empty
-          (/home/NAME, /Users/NAME, or C:\Users\NAME).
+          Alert runs may use event.alerts[0].user.home; never guessed from username.
       - name: install_source
         type: string
         required: false
@@ -144,35 +146,12 @@ steps:
         {%- else -%}
         default
         {%- endif -%}
-      user_name: "{% if inputs.user_name != '' and inputs.user_name != null %}{{ inputs.user_name }}{% elsif event.alerts[0].user.name != '' and event.alerts[0].user.name != null %}{{ event.alerts[0].user.name }}{% else %}{% endif %}"
       user_home: |-
         {%- assign home = '' -%}
         {%- if inputs.user_home != '' and inputs.user_home != null -%}
         {%- assign home = inputs.user_home | strip -%}
         {%- elsif event.alerts[0].user.home != '' and event.alerts[0].user.home != null -%}
         {%- assign home = event.alerts[0].user.home | strip -%}
-        {%- else -%}
-        {%- assign uname = '' -%}
-        {%- if inputs.user_name != '' and inputs.user_name != null -%}
-        {%- assign uname = inputs.user_name | strip -%}
-        {%- elsif event.alerts[0].user.name != '' and event.alerts[0].user.name != null -%}
-        {%- assign uname = event.alerts[0].user.name | strip -%}
-        {%- endif -%}
-        {%- if uname != '' -%}
-        {%- if uname contains '/' -%}{%- assign uname = uname | split: '/' | last -%}{%- endif -%}
-        {%- assign uname_parts = uname | split: '\' -%}
-        {%- if uname_parts.size > 1 -%}{%- assign uname = uname_parts | last -%}{%- endif -%}
-        {%- assign os = '' -%}
-        {%- if event.alerts[0].host.os.type != '' and event.alerts[0].host.os.type != null -%}
-        {%- assign os = event.alerts[0].host.os.type | downcase -%}
-        {%- elsif inputs.os_type != '' and inputs.os_type != null -%}
-        {%- assign os = inputs.os_type | downcase -%}
-        {%- endif -%}
-        {%- if os == 'windows' -%}{%- assign home = 'C:/Users/' | append: uname -%}
-        {%- elsif os == 'macos' -%}{%- assign home = '/Users/' | append: uname -%}
-        {%- elsif os == 'linux' -%}{%- assign home = '/home/' | append: uname -%}
-        {%- endif -%}
-        {%- endif -%}
         {%- endif -%}
         {{ home }}
       # Alert runs require install_source on the alert; do not default missing to user.
@@ -249,10 +228,11 @@ steps:
               {%- unless p contains '..' or p contains '*' or p contains '?' or p contains ';' or p contains pipe or p contains '&' -%}
                 {%- assign os = steps.set_context.output.os_type -%}
                 {%- if os == 'windows' -%}
+                  {%- assign bs = '\' -%}
                   {%- assign c1 = p | slice: 1, 1 -%}
                   {%- assign c2 = p | slice: 2, 1 -%}
                   {%- if c1 == ':' and c2 == '/' -%}{%- assign ok = true -%}
-                  {%- elsif c1 == ':' -%}{%- assign ok = true -%}
+                  {%- elsif c1 == ':' and c2 == bs -%}{%- assign ok = true -%}
                   {%- endif -%}
                 {%- else -%}
                   {%- assign c0 = p | slice: 0, 1 -%}
@@ -276,16 +256,16 @@ steps:
         else:
           - name: validate
             type: if
-            condition: 'not steps.check_profile.output.profile_ok: "true" OR not steps.check_user_home.output.user_home_ok: "true" OR steps.set_context.output.agent_id: "" OR steps.set_context.output.extension_id: "" OR steps.set_context.output.os_type: "" OR not steps.set_context.output.install_source: "user" OR (not steps.set_context.output.editor: "vscode" AND not steps.set_context.output.editor: "cursor")'
+            condition: 'not steps.check_profile.output.profile_ok: "true" OR steps.set_context.output.agent_id: "" OR steps.set_context.output.extension_id: "" OR steps.set_context.output.os_type: "" OR not steps.set_context.output.install_source: "user" OR (not steps.set_context.output.editor: "vscode" AND not steps.set_context.output.editor: "cursor")'
             steps:
               - name: log_skip
                 type: console
                 with:
-                  message: "skipped - need agent_id, os_type, editor vscode|cursor, extension_id, install_source=user (alert field required on alert runs), absolute user_home (or derivable user.name), and a safe non-blank profile. outcome=skipped"
+                  message: "skipped - need agent_id, os_type, editor vscode|cursor, extension_id, install_source=user (alert field required on alert runs), and a safe non-blank profile. outcome=skipped"
               - name: fail_skip
                 type: workflow.fail
                 with:
-                  message: "Missing required fields for extension removal (agent/os/editor/extension/install_source=user/user_home/profile)."
+                  message: "Missing required fields for extension removal (agent/os/editor/extension/install_source=user/profile)."
             else:
               - name: decide_enforce
                 type: data.set
@@ -300,100 +280,113 @@ steps:
                     with:
                       message: "audited - would remove editor={{ steps.set_context.output.editor }} extension={{ steps.set_context.output.extension_id }} profile={{ steps.set_context.output.profile }} user_home={{ steps.set_context.output.user_home }} agent={{ steps.set_context.output.agent_id }} host={{ steps.set_context.output.host_name }} outcome=audited"
                 else:
-                  - name: approve_remove
-                    type: waitForApproval
-                    timeout: 1h
-                    with:
-                      message: >-
-                        Remove {{ steps.set_context.output.editor }} extension
-                        {{ steps.set_context.output.extension_id }}
-                        (profile={{ steps.set_context.output.profile }})
-                        from agent={{ steps.set_context.output.agent_id }}
-                        host={{ steps.set_context.output.host_name }}
-                        user_home={{ steps.set_context.output.user_home }}?
-                      approveLabel: Remove extension
-                      rejectLabel: Hold
-                  - name: after_approval
+                  - name: require_user_home
                     type: if
-                    condition: 'steps.approve_remove.output.response.approved: true'
+                    condition: 'not steps.check_user_home.output.user_home_ok: "true"'
                     steps:
-                      - name: set_cmd
-                        type: data.set
-                        with:
-                          command: |-
-                            {%- assign ed = steps.set_context.output.editor -%}
-                            {%- assign eid = steps.set_context.output.extension_id -%}
-                            {%- assign home = steps.set_context.output.user_home -%}
-                            {%- assign prof = steps.set_context.output.profile -%}
-                            {%- if steps.set_context.output.os_type == 'windows' -%}
-                            powershell.exe -NoProfile -NonInteractive -Command "$ErrorActionPreference='Stop'; $homePath=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{{ home | base64_encode }}')); if([string]::IsNullOrWhiteSpace($homePath)){exit 42}; if($homePath -match '^[A-Za-z]:/'){ $homePath=$homePath.Substring(0,1)+':\'+$homePath.Substring(3).Replace('/','\') }; if($homePath -notmatch '^[A-Za-z]:\\' -or $homePath.Contains('..') -or $homePath.Contains('*') -or $homePath.Contains('?') -or $homePath.Contains(';') -or $homePath.Contains('|') -or $homePath.Contains('&')){exit 42}; $eid=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{{ eid | base64_encode }}')); if($eid -notmatch '^[A-Za-z0-9][A-Za-z0-9_.-]*\.[A-Za-z0-9][A-Za-z0-9_.-]*$'){exit 42}; $prof=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{{ prof | base64_encode }}')); if($prof -and $prof.ToLowerInvariant() -ne 'default'){ if($prof -notmatch '^[A-Za-z0-9_. -]{1,128}$'){exit 42} }; $localApp=Join-Path $homePath 'AppData\Local'; $roaming=Join-Path $homePath 'AppData\Roaming'; {% if ed == 'cursor' %}$extDir=Join-Path $homePath '.cursor\extensions'; $userData=Join-Path $roaming 'Cursor'; $bins=@((Join-Path $localApp 'Programs\cursor\resources\app\bin\cursor.cmd'),(Join-Path $localApp 'Programs\Cursor\resources\app\bin\cursor.cmd')){% else %}$extDir=Join-Path $homePath '.vscode\extensions'; $userData=Join-Path $roaming 'Code'; $bins=@((Join-Path $localApp 'Programs\Microsoft VS Code\bin\code.cmd'),(Join-Path ${env:ProgramFiles} 'Microsoft VS Code\bin\code.cmd')){% endif %}; $bin=$bins | Where-Object { Test-Path $_ } | Select-Object -First 1; if(-not $bin){exit 47}; $args=@('--extensions-dir',$extDir,'--user-data-dir',$userData,'--uninstall-extension',$eid,'--force'); if($prof -and $prof.ToLowerInvariant() -ne 'default'){ $args+='--profile'; $args+=$prof }; & $bin @args; if($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; Write-Output ('removed:'+$eid)"
-                            {%- else -%}
-                            home='{{ home | replace: "'", "'\\''" }}'; case "$home" in /*) ;; *) exit 42 ;; esac; case "$home" in *..*|*\;*|*\|*|*\&*|*\`*|*\$*|*\**) exit 42 ;; esac; eid='{{ eid | replace: "'", "'\\''" }}'; case "$eid" in *[!A-Za-z0-9_.-]*) exit 42 ;; esac; case "$eid" in *.*) ;; *) exit 42 ;; esac; prof='{{ prof | replace: "'", "'\\''" }}'; case "$prof" in *[!A-Za-z0-9_.\ -]*) exit 42 ;; esac; prof_lc=$(printf '%s' "$prof" | tr '[:upper:]' '[:lower:]'); {% if ed == 'cursor' %}ext_dir="$home/.cursor/extensions"; if [ "$(uname -s)" = Darwin ]; then user_data="$home/Library/Application Support/Cursor"; else user_data="$home/.config/Cursor"; fi; bin=""; for c in "$home/.local/bin/cursor" /usr/local/bin/cursor /usr/bin/cursor "/Applications/Cursor.app/Contents/Resources/app/bin/cursor"; do if [ -x "$c" ]; then bin=$c; break; fi; done{% else %}ext_dir="$home/.vscode/extensions"; if [ "$(uname -s)" = Darwin ]; then user_data="$home/Library/Application Support/Code"; else user_data="$home/.config/Code"; fi; bin=""; for c in "$home/.local/bin/code" /usr/local/bin/code /usr/bin/code "/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code"; do if [ -x "$c" ]; then bin=$c; break; fi; done{% endif %}; [ -n "$bin" ] || exit 47; if [ -n "$prof" ] && [ "$prof_lc" != "default" ]; then "$bin" --extensions-dir "$ext_dir" --user-data-dir "$user_data" --uninstall-extension "$eid" --force --profile "$prof"; else "$bin" --extensions-dir "$ext_dir" --user-data-dir "$user_data" --uninstall-extension "$eid" --force; fi; ec=$?; [ $ec -eq 0 ] || exit $ec; printf 'removed:%s\n' "$eid"
-                            {%- endif -%}
-                      - name: execute_remove
-                        type: kibana.request
-                        with:
-                          method: POST
-                          path: /api/endpoint/action/execute
-                          headers:
-                            kbn-xsrf: "true"
-                          body:
-                            agent_type: endpoint
-                            endpoint_ids:
-                              - "{{ steps.set_context.output.agent_id }}"
-                            comment: "remove-selected-ai-extension {{ steps.set_context.output.extension_id }}"
-                            parameters:
-                              command: "{{ steps.set_cmd.output.command }}"
-                              timeout: 120
-                      - name: remember
-                        type: data.set
-                        with:
-                          action_id: "{{ steps.execute_remove.output.data.id | default: steps.execute_remove.output.id | default: '' }}"
-                          completed: false
-                      - name: poll
-                        type: while
-                        condition: 'variables.action_id: * and not variables.action_id: "" and not variables.completed: true'
-                        max-iterations:
-                          limit: 36
-                          on-limit: continue
-                        steps:
-                          - name: wait_poll
-                            type: wait
-                            with:
-                              duration: 5s
-                          - name: fetch
-                            type: kibana.request
-                            on-failure:
-                              continue: true
-                            with:
-                              method: GET
-                              path: /api/endpoint/action/{{ variables.action_id | url_encode }}
-                          - name: mark
-                            type: data.set
-                            with:
-                              completed: "{%- assign d = steps.fetch.output.data -%}{%- if variables.action_id != '' and d.id == variables.action_id and d.isCompleted -%}true{%- else -%}false{%- endif -%}"
-                      - name: set_outcome
-                        type: data.set
-                        with:
-                          outcome: "{% if variables.completed == 'true' and steps.fetch.output.data.wasSuccessful and steps.fetch.output.data.outputs[steps.set_context.output.agent_id].content.shell_code == 0 %}verified{% elsif variables.completed == 'true' %}failed{% else %}unknown{% endif %}"
-                      - name: summarize
+                      - name: log_missing_home
                         type: console
                         with:
-                          message: "extension-remove action_id={{ variables.action_id }} completed={{ variables.completed }} wasSuccessful={{ steps.fetch.output.data.wasSuccessful }} shell_code={{ steps.fetch.output.data.outputs[steps.set_context.output.agent_id].content.shell_code }} user_home={{ steps.set_context.output.user_home }} outcome={{ steps.set_outcome.output.outcome }}"
-                      - name: fail_unverified
-                        type: if
-                        condition: 'not steps.set_outcome.output.outcome: "verified"'
-                        steps:
-                          - name: fail_remove
-                            type: workflow.fail
-                            with:
-                              message: "Extension removal did not verify for {{ steps.set_context.output.extension_id }} (outcome={{ steps.set_outcome.output.outcome }})."
-                    else:
-                      - name: log_approval_rejected
-                        type: console
-                        with:
-                          message: "rejected - analyst declined extension removal for {{ steps.set_context.output.extension_id }} outcome=rejected"
-                      - name: fail_approval_rejected
+                          message: "skipped - enforce requires absolute user_home (manual input or alert user.home; never guessed from username). outcome=skipped"
+                      - name: fail_missing_home
                         type: workflow.fail
                         with:
-                          message: "Analyst declined removal of {{ steps.set_context.output.extension_id }}."
+                          message: "Enforce requires absolute user_home (input or alert user.home)."
+                    else:
+                      - name: approve_remove
+                        type: waitForApproval
+                        timeout: 1h
+                        with:
+                          message: >-
+                            Remove {{ steps.set_context.output.editor }} extension
+                            {{ steps.set_context.output.extension_id }}
+                            (profile={{ steps.set_context.output.profile }})
+                            from agent={{ steps.set_context.output.agent_id }}
+                            host={{ steps.set_context.output.host_name }}
+                            user_home={{ steps.set_context.output.user_home }}?
+                          approveLabel: Remove extension
+                          rejectLabel: Hold
+                      - name: after_approval
+                        type: if
+                        condition: 'steps.approve_remove.output.response.approved: true'
+                        steps:
+                          - name: set_cmd
+                            type: data.set
+                            with:
+                              command: |-
+                                {%- assign ed = steps.set_context.output.editor -%}
+                                {%- assign eid = steps.set_context.output.extension_id -%}
+                                {%- assign home = steps.set_context.output.user_home -%}
+                                {%- assign prof = steps.set_context.output.profile -%}
+                                {%- if steps.set_context.output.os_type == 'windows' -%}
+                                powershell.exe -NoProfile -NonInteractive -Command "$ErrorActionPreference='Stop'; $homePath=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{{ home | base64_encode }}')); if([string]::IsNullOrWhiteSpace($homePath)){exit 42}; if($homePath -match '^[A-Za-z]:/'){ $homePath=$homePath.Substring(0,1)+':\'+$homePath.Substring(3).Replace('/','\') }; if($homePath -notmatch '^[A-Za-z]:\\' -or $homePath.Contains('..') -or $homePath.Contains('*') -or $homePath.Contains('?') -or $homePath.Contains(';') -or $homePath.Contains('|') -or $homePath.Contains('&')){exit 42}; $eid=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{{ eid | base64_encode }}')); if($eid -notmatch '^[A-Za-z0-9][A-Za-z0-9_.-]*\.[A-Za-z0-9][A-Za-z0-9_.-]*$'){exit 42}; $prof=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{{ prof | base64_encode }}')); if($prof -and $prof.ToLowerInvariant() -ne 'default'){ if($prof -notmatch '^[A-Za-z0-9_. -]{1,128}$'){exit 42} }; $roaming=Join-Path $homePath 'AppData\Roaming'; {% if ed == 'cursor' %}$extDir=Join-Path $homePath '.cursor\extensions'; $userData=Join-Path $roaming 'Cursor'; $bins=@((Join-Path ${env:ProgramFiles} 'Cursor\resources\app\bin\cursor.cmd'),(Join-Path ${env:ProgramFiles} 'cursor\resources\app\bin\cursor.cmd'),(Join-Path ${env:ProgramFiles(x86)} 'Cursor\resources\app\bin\cursor.cmd')){% else %}$extDir=Join-Path $homePath '.vscode\extensions'; $userData=Join-Path $roaming 'Code'; $bins=@((Join-Path ${env:ProgramFiles} 'Microsoft VS Code\bin\code.cmd'),(Join-Path ${env:ProgramFiles(x86)} 'Microsoft VS Code\bin\code.cmd')){% endif %}; $bin=$bins | Where-Object { Test-Path $_ } | Select-Object -First 1; if(-not $bin){exit 47}; $args=@('--extensions-dir',$extDir,'--user-data-dir',$userData,'--uninstall-extension',$eid,'--force'); if($prof -and $prof.ToLowerInvariant() -ne 'default'){ $args+='--profile'; $args+=$prof }; & $bin @args; if($LASTEXITCODE -ne 0){exit $LASTEXITCODE}; Write-Output ('removed:'+$eid)"
+                                {%- else -%}
+                                home='{{ home | replace: "'", "'\\''" }}'; case "$home" in /*) ;; *) exit 42 ;; esac; case "$home" in *..*|*\;*|*\|*|*\&*|*\`*|*\$*|*\**) exit 42 ;; esac; eid='{{ eid | replace: "'", "'\\''" }}'; case "$eid" in *[!A-Za-z0-9_.-]*) exit 42 ;; esac; case "$eid" in *.*) ;; *) exit 42 ;; esac; prof='{{ prof | replace: "'", "'\\''" }}'; case "$prof" in *[!A-Za-z0-9_.\ -]*) exit 42 ;; esac; prof_lc=$(printf '%s' "$prof" | tr '[:upper:]' '[:lower:]'); {% if ed == 'cursor' %}ext_dir="$home/.cursor/extensions"; if [ "$(uname -s)" = Darwin ]; then user_data="$home/Library/Application Support/Cursor"; else user_data="$home/.config/Cursor"; fi; bin=""; for c in /usr/local/bin/cursor /usr/bin/cursor "/Applications/Cursor.app/Contents/Resources/app/bin/cursor"; do if [ -x "$c" ]; then bin=$c; break; fi; done{% else %}ext_dir="$home/.vscode/extensions"; if [ "$(uname -s)" = Darwin ]; then user_data="$home/Library/Application Support/Code"; else user_data="$home/.config/Code"; fi; bin=""; for c in /usr/local/bin/code /usr/bin/code "/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code"; do if [ -x "$c" ]; then bin=$c; break; fi; done{% endif %}; [ -n "$bin" ] || exit 47; if [ -n "$prof" ] && [ "$prof_lc" != "default" ]; then "$bin" --extensions-dir "$ext_dir" --user-data-dir "$user_data" --uninstall-extension "$eid" --force --profile "$prof"; else "$bin" --extensions-dir "$ext_dir" --user-data-dir "$user_data" --uninstall-extension "$eid" --force; fi; ec=$?; [ $ec -eq 0 ] || exit $ec; printf 'removed:%s\n' "$eid"
+                                {%- endif -%}
+                          - name: execute_remove
+                            type: kibana.request
+                            with:
+                              method: POST
+                              path: /api/endpoint/action/execute
+                              headers:
+                                kbn-xsrf: "true"
+                              body:
+                                agent_type: endpoint
+                                endpoint_ids:
+                                  - "{{ steps.set_context.output.agent_id }}"
+                                comment: "remove-selected-ai-extension {{ steps.set_context.output.extension_id }}"
+                                parameters:
+                                  command: "{{ steps.set_cmd.output.command }}"
+                                  timeout: 120
+                          - name: remember
+                            type: data.set
+                            with:
+                              action_id: "{{ steps.execute_remove.output.data.id | default: steps.execute_remove.output.id | default: '' }}"
+                              completed: false
+                          - name: poll
+                            type: while
+                            condition: 'variables.action_id: * and not variables.action_id: "" and not variables.completed: true'
+                            max-iterations:
+                              limit: 36
+                              on-limit: continue
+                            steps:
+                              - name: wait_poll
+                                type: wait
+                                with:
+                                  duration: 5s
+                              - name: fetch
+                                type: kibana.request
+                                on-failure:
+                                  continue: true
+                                with:
+                                  method: GET
+                                  path: /api/endpoint/action/{{ variables.action_id | url_encode }}
+                              - name: mark
+                                type: data.set
+                                with:
+                                  completed: "{%- assign d = steps.fetch.output.data -%}{%- if variables.action_id != '' and d.id == variables.action_id and d.isCompleted -%}true{%- else -%}false{%- endif -%}"
+                          - name: set_outcome
+                            type: data.set
+                            with:
+                              outcome: "{% if variables.completed == 'true' and steps.fetch.output.data.wasSuccessful and steps.fetch.output.data.outputs[steps.set_context.output.agent_id].content.shell_code == 0 %}verified{% elsif variables.completed == 'true' %}failed{% else %}unknown{% endif %}"
+                          - name: summarize
+                            type: console
+                            with:
+                              message: "extension-remove action_id={{ variables.action_id }} completed={{ variables.completed }} wasSuccessful={{ steps.fetch.output.data.wasSuccessful }} shell_code={{ steps.fetch.output.data.outputs[steps.set_context.output.agent_id].content.shell_code }} user_home={{ steps.set_context.output.user_home }} outcome={{ steps.set_outcome.output.outcome }}"
+                          - name: fail_unverified
+                            type: if
+                            condition: 'not steps.set_outcome.output.outcome: "verified"'
+                            steps:
+                              - name: fail_remove
+                                type: workflow.fail
+                                with:
+                                  message: "Extension removal did not verify for {{ steps.set_context.output.extension_id }} (outcome={{ steps.set_outcome.output.outcome }})."
+                        else:
+                          - name: log_approval_rejected
+                            type: console
+                            with:
+                              message: "rejected - analyst declined extension removal for {{ steps.set_context.output.extension_id }} outcome=rejected"
+                          - name: fail_approval_rejected
+                            type: workflow.fail
+                            with:
+                              message: "Analyst declined removal of {{ steps.set_context.output.extension_id }}."
