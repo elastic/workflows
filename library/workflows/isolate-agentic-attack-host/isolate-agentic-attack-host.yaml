@@ -16,17 +16,6 @@ template-metadata:
     That rule uses these patterns, a 1-hour lookback, and a 5-minute interval.
   solutions: [security]
   categories: [response, case-management]
-  install:
-    form:
-      - name: enable-isolate
-        label: "Isolate the host"
-        description: >-
-          When true, submit an Elastic Defend isolate for each matching
-          agent.id. Isolate cuts that host off the network. Set this to false
-          to open the case only.
-        inputType: boolean
-        required: true
-        default: true
 
 name: Isolate Host on Agentic Attack Alerts
 description: >
@@ -58,7 +47,7 @@ settings:
     max: 1
 
 consts:
-  enable_isolate: __install__.enable-isolate
+  enable_isolate: true
   lookback: 1 hour
   max_hosts: 25
 
@@ -447,9 +436,11 @@ steps:
                     type: if
                     condition: "not steps.open_case.error: * and steps.open_case.output.case.id: *"
                     steps:
+                      # The scheduled hunt has no SIEM alert id. An empty id still matches *,
+                      # and addAlerts then sends an index with no attachment id.
                       - name: when_alert_known
                         type: if
-                        condition: "steps.set_host.output.alert_id: * and steps.set_host.output.alert_index: *"
+                        condition: 'steps.set_host.output.source: "alert" AND steps.set_host.output.alert_id: * AND not steps.set_host.output.alert_id: "" AND steps.set_host.output.alert_index: * AND not steps.set_host.output.alert_index: ""'
                         steps:
                           - name: attach_alert
                             type: cases.addAlerts
