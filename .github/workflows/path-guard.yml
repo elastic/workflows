@@ -12,7 +12,9 @@ name: Path guard
 
 on:
   pull_request_target:
-    types: [opened, synchronize, reopened, ready_for_review]
+    # `edited` covers a PR retargeted to `main` after passing against another
+    # branch, which doesn't emit `synchronize`.
+    types: [opened, synchronize, reopened, ready_for_review, edited]
 
 permissions: {}
 
@@ -37,10 +39,26 @@ jobs:
             // GitHub lists at most 3000 files of a PR, so a longer PR can't be checked.
             const maxListedFiles = 3000;
             const maxShownFiles = 50;
+            // Keeps 50 paths well within GitHub's 65,536-character comment limit.
+            const maxShownPathLength = 200;
             const marker = '<!-- path-guard -->';
 
             const { owner, repo } = context.repo;
             const { number, head, user } = context.payload.pull_request;
+
+            // The file list is always the PR's current one, so a run for an older
+            // head (a re-run, or a push that landed meanwhile) must not set its status.
+            const isStale = async () => {
+              const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: number });
+              if (pr.head.sha === head.sha) {
+                return false;
+              }
+              core.info(`#${number} moved past ${head.sha}; the run for its new head checks it.`);
+              return true;
+            };
+            if (await isStale()) {
+              return;
+            }
 
             const files = await github.paginate(github.rest.pulls.listFiles, {
               owner,
@@ -63,6 +81,9 @@ jobs:
             const trusted = author.permission === 'admin' || trustedBots.includes(user.login);
             const blocked = !trusted && (outside.length > 0 || truncated);
 
+            if (await isStale()) {
+              return;
+            }
             await github.rest.repos.createCommitStatus({
               owner,
               repo,
@@ -76,9 +97,11 @@ jobs:
 
             // File names come from the PR author: keep them inside code spans so
             // they can't add mentions, links or extra list items to the comment.
-            const shown = outside
-              .slice(0, maxShownFiles)
-              .map((path) => `- \`${path.replace(/[`\r\n]/g, '?')}\``);
+            const showPath = (path) => {
+              const safe = path.replace(/[`\r\n]/g, '?');
+              return safe.length > maxShownPathLength ? `${safe.slice(0, maxShownPathLength)}…` : safe;
+            };
+            const shown = outside.slice(0, maxShownFiles).map((path) => `- \`${showPath(path)}\``);
             if (outside.length > maxShownFiles) {
               shown.push(`- …and ${outside.length - maxShownFiles} more`);
             }
@@ -108,9 +131,10 @@ jobs:
             if (body && comments.length === 1 && comments[0].body === body) {
               return;
             }
-            for (const comment of comments) {
-              await github.rest.issues.deleteComment({ owner, repo, comment_id: comment.id });
-            }
+            // Post before deleting, so a failed post never leaves the PR without its warning.
             if (body) {
               await github.rest.issues.createComment({ ...issue, body });
+            }
+            for (const comment of comments) {
+              await github.rest.issues.deleteComment({ owner, repo, comment_id: comment.id });
             }
