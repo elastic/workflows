@@ -31,9 +31,20 @@ template-metadata:
           How long after the first credential-access alert on a host to keep
           looking for a staged archive and outbound activity. The workflow
           stops watching early as soon as both are seen.
-        inputType: number
+        inputType: select
+        options:
+          - value: "5"
+            label: "5 minutes"
+          - value: "15"
+            label: "15 minutes"
+          - value: "30"
+            label: "30 minutes"
+          - value: "60"
+            label: "1 hour"
+          - value: "120"
+            label: "2 hours"
         required: true
-        default: 15
+        default: "15"
 
 name: macOS Infostealer Triage
 description: >
@@ -359,8 +370,10 @@ steps:
       - name: watch_for_follow_ups
         type: while
         condition: 'variables.keep_polling: "yes"'
+        # Must cover the longest correlation window option at
+        # consts.poll_seconds, plus the first check.
         max-iterations:
-          limit: 120
+          limit: 130
           on-limit: continue
         steps:
           # The window starts at the first alert on the tree, which can come
@@ -537,7 +550,7 @@ steps:
                 | EVAL action = MV_CONCAT(event.action, " ")
                 | WHERE action LIKE "*fork*" OR action LIKE "*exec*" OR action LIKE "*connection_attempted*" OR action LIKE "*lookup_result*"
                 | EVAL command = COALESCE(process.command_line, MV_CONCAT(process.args, " ")),
-                    after_alert = @timestamp >= TO_DATETIME(?2)
+                    after_alert = @timestamp >= TO_DATETIME(?2) - {{ consts.alert_lag_seconds }} seconds
                 | EVAL in_tree = COALESCE(process.entity_id IN ({{ root_refs }}) OR process.parent.entity_id IN ({{ root_refs }}){% for root in roots %} OR MV_CONTAINS(process.Ext.ancestry, ?{{ forloop.index | plus: 2 }}){% endfor %}, false),
                     is_lookup = after_alert AND action LIKE "*lookup_result*",
                     is_connection = after_alert AND action LIKE "*connection_attempted*" AND network.direction == "egress" AND NOT CIDR_MATCH(destination.ip, "127.0.0.0/8", "::1/128"),
@@ -584,7 +597,7 @@ steps:
               connections: "{% assign total = 0 %}{% for row in steps.query_process_tree.output.values %}{% assign total = total | plus: row[6] %}{% endfor %}{{ total }}"
               # The last check decides, because every check searches the
               # whole window.
-              search_failed: "{% if steps.find_recent_ancestors.error or steps.query_archives.error or steps.query_process_tree.error %}yes{% else %}no{% endif %}"
+              search_failed: "{% if steps.find_recent_ancestors.error or steps.find_tree_alerts.error or steps.query_archives.error or steps.query_process_tree.error %}yes{% else %}no{% endif %}"
 
           - name: assess
             type: data.set
