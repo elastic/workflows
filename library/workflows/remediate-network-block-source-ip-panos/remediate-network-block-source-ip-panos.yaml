@@ -1,0 +1,353 @@
+template-metadata:
+  slug: remediate-network-block-source-ip-panos
+  version: "1.0.0"
+  availability: ">=9.5.0"
+  name: "Remediate Network - Block Attacker Source IP (PAN-OS)"
+  description: >-
+    Alert-triggered perimeter block for inbound network attacks. Reads the
+    attacker's source.ip from a network detection alert (SMB / RPC / VNC from
+    the Internet, Redis / React2Shell / NetScaler / cPanel exploitation,
+    database RCE, SonicWall brute force, and similar), runs a containment
+    gate (private and allowlisted ranges are never blocked, AbuseIPDB
+    whitelist is honored, blast radius is measured from the alerts index),
+    optionally waits for analyst approval, then registers the IP with a tag on
+    a Palo Alto Networks firewall via the User-ID XML API. A pre-built
+    security policy that denies the matching dynamic address group enforces
+    the block, and the tag expires automatically after the configured TTL.
+    Every action is recorded in a Security case with the IP as an observable.
+  solutions: [security]
+  categories: [response, case-management]
+  install:
+    form:
+      - name: panos-connector
+        label: "PAN-OS HTTP connector"
+        description: >-
+          HTTP connector pointing at the firewall (not Panorama) that owns the
+          dynamic address group, e.g. https://fw.example.com. Authenticate with
+          a custom header X-PAN-KEY set to an API key for a role that is
+          allowed the User-ID API (type=user-id) and nothing else. The
+          firewall's TLS certificate must be trusted by Kibana, or the
+          connector configured to accept it.
+        inputType: connector
+        connectorType: .http
+        required: true
+      - name: abuseipdb-connector
+        label: "AbuseIPDB connector"
+        description: >-
+          Used as a safety signal before blocking: IPs on the AbuseIPDB
+          whitelist (major CDNs, search engines, public resolvers) are skipped,
+          and the abuse confidence score is recorded in the case. A free API
+          key is sufficient (https://www.abuseipdb.com/account/api).
+        inputType: connector
+        connectorType: .abuseipdb
+        required: true
+      - name: block-tag
+        label: "Block tag"
+        description: >-
+          Tag registered against the attacker IP on the firewall. Create a
+          dynamic address group whose match criteria is this tag and a
+          security policy (placed above your allow rules) that denies traffic
+          from that group.
+        inputType: text
+        required: true
+        default: elastic-block
+      - name: block-ttl-seconds
+        label: "Block TTL (seconds)"
+        description: >-
+          How long the tag stays registered before the firewall removes it
+          automatically (1 to 2592000). The default of 86400 blocks for one
+          day. Set 0 for a persistent registration that an analyst must
+          unregister manually.
+        inputType: number
+        required: true
+        default: 86400
+      - name: allowlist-prefixes
+        label: "Never-block prefixes"
+        description: >-
+          Comma-separated IP prefixes that must never be blocked, in addition
+          to private and loopback ranges which are always skipped. Entries are
+          exact IPs or /8, /16, /24 prefixes written with a trailing dot
+          (e.g. "203.0.113., 198.51.100.7, 198."). Put your public egress IPs, partner
+          VPN peers, and external scanners you own here.
+        inputType: text
+        required: false
+        default: ""
+      - name: require-approval
+        label: "Require analyst approval before blocking"
+        description: >-
+          When enabled the workflow pauses for up to 4 hours and waits for an
+          analyst to approve the block from the workflow execution. Leave
+          disabled for fully automated containment on high-severity rules.
+        inputType: boolean
+        required: true
+        default: false
+
+name: Remediate Network - Block Attacker Source IP (PAN-OS)
+description: |
+  On alert, read the attacker's source.ip, skip private / allowlisted /
+  AbuseIPDB-whitelisted addresses, measure blast radius from the alerts index,
+  optionally wait for approval, then register the IP with the block tag on the
+  PAN-OS firewall (User-ID XML API, with TTL) and record everything in a case.
+
+  Attach as a rule action on inbound network rules where the attacker is
+  source.ip. Set alert suppression on source.ip so one alert reaches the
+  workflow per attacker; only the first alert in the trigger event is handled.
+
+triggers:
+  - type: alert
+  - type: manual
+    inputs:
+      - name: source_ip
+        type: string
+        description: Attacker IP to block (e.g. 203.0.113.42). Used when testing without an alert trigger.
+        required: true
+        default: ""
+      - name: destination_ip
+        type: string
+        description: Optional targeted internal IP, for the case description.
+        default: ""
+      - name: rule_name
+        type: string
+        description: Optional rule name, for the case description.
+        default: ""
+
+consts:
+  block_tag: __install__.block-tag
+  block_ttl_seconds: __install__.block-ttl-seconds
+  allowlist_prefixes: "__install__.allowlist-prefixes"
+  require_approval: __install__.require-approval
+  # How far back the blast-radius query looks in the alerts index.
+  lookback: "24 hours"
+
+steps:
+  # Reads from the triggering alert; the manual-run inputs backfill when there
+  # is no alert. For these rules the attacker is always source.ip.
+  - name: set_alert_context
+    type: data.set
+    with:
+      source_ip: "{% if event.alerts[0].source.ip != '' and event.alerts[0].source.ip != null %}{{ event.alerts[0].source.ip }}{% else %}{{ inputs.source_ip }}{% endif %}"
+      destination_ip: "{% if event.alerts[0].destination.ip != '' and event.alerts[0].destination.ip != null %}{{ event.alerts[0].destination.ip }}{% else %}{{ inputs.destination_ip }}{% endif %}"
+      destination_port: "{{ event.alerts[0].destination.port }}"
+      host_name: "{{ event.alerts[0].host.name }}"
+      alert_id: "{% if event.alerts[0]._id != '' and event.alerts[0]._id != null %}{{ event.alerts[0]._id }}{% else %}manual{% endif %}"
+      rule_name: "{% if event.alerts[0].kibana.alert.rule.name != '' and event.alerts[0].kibana.alert.rule.name != null %}{{ event.alerts[0].kibana.alert.rule.name }}{% elsif inputs.rule_name != '' and inputs.rule_name != null %}{{ inputs.rule_name }}{% else %}manual{% endif %}"
+      rule_id: "{{ event.alerts[0].kibana.alert.rule.rule_id }}"
+      severity: "{{ event.alerts[0].kibana.alert.severity }}"
+
+  - name: log_alert_context
+    type: console
+    with:
+      message: "Network block (PAN-OS) — rule {{ steps.set_alert_context.output.rule_name }}, attacker {{ steps.set_alert_context.output.source_ip }} -> {{ steps.set_alert_context.output.destination_ip }}:{{ steps.set_alert_context.output.destination_port }}, alert {{ steps.set_alert_context.output.alert_id }}."
+
+  - name: validate_source_ip
+    type: if
+    condition: 'not steps.set_alert_context.output.source_ip: *'
+    steps:
+      - name: log_skip_empty_ip
+        type: console
+        with:
+          message: "Skipping block — source.ip is missing from the alert."
+    else:
+      # Containment gate, part 1: never block private, loopback, link-local,
+      # CGNAT, or operator-allowlisted addresses (exact IP, or a /8, /16, /24
+      # prefix written with a trailing dot). A perimeter NAT can present an
+      # internal address as source.ip, so this guard is not optional.
+      - name: classify_ip
+        type: data.set
+        with:
+          is_private: "{% assign ip = steps.set_alert_context.output.source_ip | downcase %}{% assign octets = ip | split: '.' %}{% assign p = false %}{% if octets.size == 4 %}{% assign o1 = octets[0] | plus: 0 %}{% assign o2 = octets[1] | plus: 0 %}{% if o1 == 0 or o1 == 10 or o1 == 127 %}{% assign p = true %}{% elsif o1 == 192 and o2 == 168 %}{% assign p = true %}{% elsif o1 == 172 and o2 >= 16 and o2 <= 31 %}{% assign p = true %}{% elsif o1 == 169 and o2 == 254 %}{% assign p = true %}{% elsif o1 == 100 and o2 >= 64 and o2 <= 127 %}{% assign p = true %}{% endif %}{% else %}{% assign pre4 = ip | slice: 0, 4 %}{% assign pre2 = ip | slice: 0, 2 %}{% if ip == '::1' or ip == '::' or pre4 == 'fe80' or pre2 == 'fc' or pre2 == 'fd' %}{% assign p = true %}{% endif %}{% endif %}{{ p }}"
+          is_allowlisted: "{% assign ip = steps.set_alert_context.output.source_ip %}{% assign entries = consts.allowlist_prefixes | remove: ' ' | split: ',' %}{% assign octets = ip | split: '.' %}{% assign p8 = octets[0] | append: '.' %}{% assign p16 = p8 | append: octets[1] | append: '.' %}{% assign p24 = p16 | append: octets[2] | append: '.' %}{% if entries contains ip or entries contains p24 or entries contains p16 or entries contains p8 %}true{% else %}false{% endif %}"
+
+      - name: gate_private_or_allowlisted
+        type: if
+        condition: 'steps.classify_ip.output.is_private: "true" or steps.classify_ip.output.is_allowlisted: "true"'
+        steps:
+          - name: log_skip_protected_ip
+            type: console
+            with:
+              message: "Skipping block — {{ steps.set_alert_context.output.source_ip }} is private/reserved ({{ steps.classify_ip.output.is_private }}) or allowlisted ({{ steps.classify_ip.output.is_allowlisted }})."
+        else:
+          # Containment gate, part 2: external reputation. Fails open (the
+          # block still proceeds if AbuseIPDB is unreachable) but a whitelisted
+          # IP is never blocked.
+          - name: check_reputation
+            type: abuseipdb.checkIp
+            connector-id: __install__.abuseipdb-connector
+            with:
+              ipAddress: "{{ steps.set_alert_context.output.source_ip }}"
+              maxAgeInDays: 90
+            on-failure:
+              retry:
+                max-attempts: 2
+                delay: 3s
+              continue: true
+
+          # Containment gate, part 3: blast radius. How many alerts, rules and
+          # internal targets this attacker has hit in the lookback window.
+          - name: measure_blast_radius
+            type: elasticsearch.esql.query
+            with:
+              query: |
+                FROM .alerts-security.alerts-*
+                | WHERE @timestamp > NOW() - {{ consts.lookback }}
+                  AND source.ip == "{{ steps.set_alert_context.output.source_ip }}"
+                | STATS alert_count = COUNT(*),
+                        rules = VALUES(kibana.alert.rule.name),
+                        target_count = COUNT_DISTINCT(destination.ip),
+                        targets = VALUES(destination.ip)
+                | KEEP alert_count, rules, target_count, targets
+            on-failure:
+              continue: true
+
+          - name: summarize_gate
+            type: data.set
+            with:
+              is_whitelisted: "{% if steps.check_reputation.output.data.isWhitelisted == true %}true{% else %}false{% endif %}"
+              abuse_score: "{% if steps.check_reputation.output.data.abuseConfidenceScore != null %}{{ steps.check_reputation.output.data.abuseConfidenceScore }}{% else %}unknown{% endif %}"
+              abuse_reports: "{% if steps.check_reputation.output.data.totalReports != null %}{{ steps.check_reputation.output.data.totalReports }}{% else %}unknown{% endif %}"
+              country: "{{ steps.check_reputation.output.data.countryCode }}"
+              isp: "{{ steps.check_reputation.output.data.isp }}"
+              alert_count: "{% if steps.measure_blast_radius.output.values.size > 0 %}{{ steps.measure_blast_radius.output.values[0][0] }}{% else %}unknown{% endif %}"
+              rules_hit: "{% if steps.measure_blast_radius.output.values.size > 0 %}{{ steps.measure_blast_radius.output.values[0][1] }}{% else %}unknown{% endif %}"
+              target_count: "{% if steps.measure_blast_radius.output.values.size > 0 %}{{ steps.measure_blast_radius.output.values[0][2] }}{% else %}unknown{% endif %}"
+              targets: "{% if steps.measure_blast_radius.output.values.size > 0 %}{{ steps.measure_blast_radius.output.values[0][3] }}{% else %}unknown{% endif %}"
+
+          - name: gate_whitelisted
+            type: if
+            condition: 'steps.summarize_gate.output.is_whitelisted: "true"'
+            steps:
+              - name: log_skip_whitelisted
+                type: console
+                with:
+                  message: "Skipping block — {{ steps.set_alert_context.output.source_ip }} is on the AbuseIPDB whitelist ({{ steps.summarize_gate.output.isp }}). Review manually."
+            else:
+              # Reuse an open containment case for this IP when one exists so
+              # repeated alerts from the same attacker land in one place.
+              - name: find_existing_case
+                type: cases.findCases
+                with:
+                  searchFields: ["title"]
+                  search: "{{ steps.set_alert_context.output.source_ip }}"
+                  tags: ["network-containment"]
+                  status: open
+                on-failure:
+                  continue: true
+
+              - name: decide_case
+                type: data.set
+                with:
+                  has_case: "{% if steps.find_existing_case.output.total > 0 %}true{% else %}false{% endif %}"
+                  existing_case_id: "{% if steps.find_existing_case.output.total > 0 %}{{ steps.find_existing_case.output.cases[0].id }}{% endif %}"
+
+              - name: create_case_if_missing
+                type: if
+                condition: 'steps.decide_case.output.has_case: "false"'
+                steps:
+                  - name: create_case
+                    type: cases.createCase
+                    with:
+                      title: "Network containment: {{ steps.set_alert_context.output.source_ip }}"
+                      description: |
+                        Inbound network attack from {{ steps.set_alert_context.output.source_ip }}.
+
+                        Trigger:
+                        - Rule: {{ steps.set_alert_context.output.rule_name }} ({{ steps.set_alert_context.output.rule_id }}), severity {{ steps.set_alert_context.output.severity }}
+                        - Target: {{ steps.set_alert_context.output.destination_ip }}:{{ steps.set_alert_context.output.destination_port }} {{ steps.set_alert_context.output.host_name }}
+                        - Alert: {{ steps.set_alert_context.output.alert_id }}
+
+                        Reputation (AbuseIPDB): score {{ steps.summarize_gate.output.abuse_score }}%, {{ steps.summarize_gate.output.abuse_reports }} reports, {{ steps.summarize_gate.output.country }} / {{ steps.summarize_gate.output.isp }}
+                        Blast radius (last {{ consts.lookback }}): {{ steps.summarize_gate.output.alert_count }} alerts across {{ steps.summarize_gate.output.rules_hit }}, {{ steps.summarize_gate.output.target_count }} internal target(s): {{ steps.summarize_gate.output.targets }}
+
+                        Planned action: register tag "{{ consts.block_tag }}" on the PAN-OS firewall for {{ consts.block_ttl_seconds }}s (0 = persistent).
+                      tags: ["network-containment", "perimeter-block", "panos"]
+                      owner: "securitySolution"
+                      severity: "high"
+                      settings:
+                        syncAlerts: true
+                        extractObservables: true
+
+                  - name: add_ip_observable
+                    type: cases.addObservables
+                    with:
+                      case_id: "{{ steps.create_case.output.case.id }}"
+                      observables:
+                        - typeKey: "observable-type-ipv4"
+                          value: "{{ steps.set_alert_context.output.source_ip }}"
+                          description: "Attacker source IP (blocked at perimeter)"
+                    on-failure:
+                      continue: true
+
+              - name: resolve_case_id
+                type: data.set
+                with:
+                  case_id: "{% if steps.decide_case.output.has_case == 'true' %}{{ steps.decide_case.output.existing_case_id }}{% else %}{{ steps.create_case.output.case.id }}{% endif %}"
+
+              # Optional human gate. Rejecting stops the run; the case keeps the
+              # evidence gathered so far.
+              - name: approval_required
+                type: if
+                condition: 'consts.require_approval: true'
+                steps:
+                  - name: approve_block
+                    type: waitForApproval
+                    timeout: 4h
+                    with:
+                      message: |
+                        Block {{ steps.set_alert_context.output.source_ip }} at the PAN-OS perimeter for {{ consts.block_ttl_seconds }}s?
+                        Rule: {{ steps.set_alert_context.output.rule_name }}. AbuseIPDB score {{ steps.summarize_gate.output.abuse_score }}% ({{ steps.summarize_gate.output.isp }}).
+                        {{ steps.summarize_gate.output.alert_count }} alert(s) against {{ steps.summarize_gate.output.target_count }} internal target(s) in the last {{ consts.lookback }}.
+                      approveLabel: "Block at perimeter"
+                      rejectLabel: "Do not block"
+
+              # Enforcement. User-ID XML API register call (type and cmd travel as
+              # URL-encoded query parameters); the firewall adds the
+              # IP to every dynamic address group whose criteria match the tag,
+              # and the deny policy referencing that group takes effect without
+              # a commit. timeout (seconds) auto-unregisters the mapping.
+              - name: register_block_tag
+                type: http
+                connector-id: __install__.panos-connector
+                with:
+                  path: "/api/"
+                  method: POST
+                  query:
+                    type: user-id
+                    cmd: '<uid-message><type>update</type><payload><register><entry ip="{{ steps.set_alert_context.output.source_ip }}" persistent="1"><tag><member{% if consts.block_ttl_seconds > 0 %} timeout="{{ consts.block_ttl_seconds }}"{% endif %}>{{ consts.block_tag }}</member></tag></entry></register></payload></uid-message>'
+                on-failure:
+                  retry:
+                    max-attempts: 2
+                    delay: 5s
+                  continue: true
+
+              # PAN-OS answers with application/xml, which the http step returns as
+              # base64, so decode before reading the status.
+              - name: evaluate_result
+                type: data.set
+                with:
+                  block_ok: "{% if steps.register_block_tag.error %}false{% else %}{% assign body = steps.register_block_tag.output.data | base64_decode %}{% if body contains 'status=\"success\"' %}true{% else %}false{% endif %}{% endif %}"
+                  block_detail: "{% if steps.register_block_tag.error %}{{ steps.register_block_tag.error }}{% else %}{{ steps.register_block_tag.output.data | base64_decode }}{% endif %}"
+
+              - name: log_block_result
+                type: console
+                with:
+                  message: "{% if steps.evaluate_result.output.block_ok == 'true' %}Registered {{ steps.set_alert_context.output.source_ip }} with tag {{ consts.block_tag }} on PAN-OS (TTL {{ consts.block_ttl_seconds }}s).{% else %}PAN-OS registration FAILED for {{ steps.set_alert_context.output.source_ip }}: {{ steps.evaluate_result.output.block_detail }}{% endif %}"
+
+              - name: record_outcome
+                type: cases.addComment
+                with:
+                  case_id: "{{ steps.resolve_case_id.output.case_id }}"
+                  comment: |
+                    Perimeter block {% if steps.evaluate_result.output.block_ok == 'true' %}APPLIED{% else %}FAILED{% endif %} for {{ steps.set_alert_context.output.source_ip }}.
+                    - Firewall: PAN-OS User-ID register, tag "{{ consts.block_tag }}", TTL {{ consts.block_ttl_seconds }}s
+                    - Trigger: {{ steps.set_alert_context.output.rule_name }}, alert {{ steps.set_alert_context.output.alert_id }}
+                    - Response: {{ steps.evaluate_result.output.block_detail }}
+
+                    To lift the block early, unregister the tag:
+                    <uid-message><type>update</type><payload><unregister><entry ip="{{ steps.set_alert_context.output.source_ip }}"><tag><member>{{ consts.block_tag }}</member></tag></entry></unregister></payload></uid-message>
+                on-failure:
+                  continue: true
+
+  - name: log_summary
+    type: console
+    with:
+      message: "Network block workflow finished for {{ steps.set_alert_context.output.source_ip }}. Check the network-containment case and the firewall's registered-ip table (show object registered-ip all)."
