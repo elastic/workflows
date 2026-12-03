@@ -1,6 +1,6 @@
 template-metadata:
   slug: remediate-genai-file-artifact
-  version: "1.0.1"
+  version: "1.0.2"
   availability: ">=9.5.0"
   name: "Remediate GenAI File Artifact"
   description: >-
@@ -8,7 +8,7 @@ template-metadata:
         (or optionally delete) after confirming collection succeeded. Alert or
         manual. One absolute path only — no wildcards, relative paths, or
         directory traversal. get-file follows symlinks, so collected evidence
-        is the link target; enforce later refuses symlinks (shell_code 43).
+        is the link target; enforce refuses symlinks/reparse points on linux/macos/windows (shell_code 43).
         Audit by default. Multi-alert batches are rejected; configure rule
         actions for per-alert mode.
   solutions: [security]
@@ -38,7 +38,7 @@ description: >-
   outside normal load paths when enforce is enabled. Absolute path only — no
   wildcards, relative paths, or directory traversal. get-file follows
   symlinks, so collected evidence is the link target; enforce refuses
-  symlinks (shell_code 43). Audit by default. Multi-alert batches are
+  symlinks/reparse points on linux/macos/windows (shell_code 43). Audit by default. Multi-alert batches are
   rejected; configure rule actions for per-alert mode.
 enabled: true
 tags:
@@ -216,13 +216,13 @@ steps:
                             {%- assign q = steps.decide_enforce.output.qdir -%}
                             {%- if consts.enable_delete -%}
                             {%- if steps.set_context.output.os_type == 'windows' -%}
-                            powershell.exe -NoProfile -NonInteractive -Command "$ErrorActionPreference='Stop'; $p=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{{ p | base64_encode }}')); if($p -notmatch '^[A-Za-z]:\\' -or $p.Contains('..')){exit 42}; if(-not (Test-Path -LiteralPath $p)){exit 43}; Remove-Item -LiteralPath $p -Force; Write-Output ('deleted:'+$p)"
+                            powershell.exe -NoProfile -NonInteractive -Command "$ErrorActionPreference='Stop'; $p=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{{ p | base64_encode }}')); if($p -notmatch '^[A-Za-z]:\\' -or $p.Contains('..')){exit 42}; if(-not (Test-Path -LiteralPath $p)){exit 43}; $f=Get-Item -LiteralPath $p -Force; if($f.PSIsContainer -or ($f.Attributes -band [IO.FileAttributes]::ReparsePoint)){exit 43}; Remove-Item -LiteralPath $p -Force; Write-Output ('deleted:'+$p)"
                             {%- else -%}
                             p='{{ p | replace: "'", "'\\''" }}'; case "$p" in /*) ;; *) exit 42 ;; esac; case "$p" in *..*) exit 42 ;; esac; [ -f "$p" ] && [ ! -L "$p" ] || exit 43; rm -f -- "$p" || exit 44; printf 'deleted:%s\n' "$p"
                             {%- endif -%}
                             {%- else -%}
                             {%- if steps.set_context.output.os_type == 'windows' -%}
-                            powershell.exe -NoProfile -NonInteractive -Command "$ErrorActionPreference='Stop'; $p=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{{ p | base64_encode }}')); $q=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{{ q | base64_encode }}')); if($p -notmatch '^[A-Za-z]:\\' -or $p.Contains('..')){exit 42}; New-Item -ItemType Directory -Force -Path $q | Out-Null; $acl=Get-Acl $q; $acl.SetAccessRuleProtection($true,$false); $rule=New-Object Security.AccessControl.FileSystemAccessRule('SYSTEM','FullControl','Allow'); $acl.SetAccessRule($rule); Set-Acl $q $acl; $dest=Join-Path $q ([IO.Path]::GetFileName($p)+'.'+[guid]::NewGuid().ToString('N')); Move-Item -LiteralPath $p -Destination $dest -Force; Write-Output $dest"
+                            powershell.exe -NoProfile -NonInteractive -Command "$ErrorActionPreference='Stop'; $p=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{{ p | base64_encode }}')); $q=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{{ q | base64_encode }}')); if($p -notmatch '^[A-Za-z]:\\' -or $p.Contains('..')){exit 42}; if(-not (Test-Path -LiteralPath $p)){exit 43}; $f=Get-Item -LiteralPath $p -Force; if($f.PSIsContainer -or ($f.Attributes -band [IO.FileAttributes]::ReparsePoint)){exit 43}; New-Item -ItemType Directory -Force -Path $q | Out-Null; $acl=Get-Acl $q; $acl.SetAccessRuleProtection($true,$false); $rule=New-Object Security.AccessControl.FileSystemAccessRule('SYSTEM','FullControl','Allow'); $acl.SetAccessRule($rule); Set-Acl $q $acl; $dest=Join-Path $q ([IO.Path]::GetFileName($p)+'.'+[guid]::NewGuid().ToString('N')); Move-Item -LiteralPath $p -Destination $dest -Force; Write-Output $dest"
                             {%- else -%}
                             p='{{ p | replace: "'", "'\\''" }}'; q='{{ q | replace: "'", "'\\''" }}'; case "$p" in /*) ;; *) exit 42 ;; esac; case "$p" in *..*) exit 42 ;; esac; [ -f "$p" ] && [ ! -L "$p" ] || exit 43; install -d -m 700 "$q" || exit 43; dest="$q/$(basename "$p").$(date +%s).$$"; mv -- "$p" "$dest" || exit 44; if [ "$(stat -c %h "$dest" 2>/dev/null || stat -f %l "$dest")" = 1 ]; then chmod 600 "$dest"; fi; printf '%s\n' "$dest"
                             {%- endif -%}
