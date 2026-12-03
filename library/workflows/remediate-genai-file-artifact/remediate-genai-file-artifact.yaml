@@ -1,14 +1,16 @@
 template-metadata:
   slug: remediate-genai-file-artifact
-  version: "1.0.0"
+  version: "1.0.1"
   availability: ">=9.5.0"
   name: "Remediate GenAI File Artifact"
   description: >-
         Collect one GenAI-related file with Defend get-file, then quarantine
         (or optionally delete) after confirming collection succeeded. Alert or
         manual. One absolute path only — no wildcards, relative paths, or
-        directory traversal. Audit by default. Multi-alert batches are
-        rejected; configure rule actions for per-alert mode.
+        directory traversal. get-file follows symlinks, so collected evidence
+        is the link target; enforce later refuses symlinks (shell_code 43).
+        Audit by default. Multi-alert batches are rejected; configure rule
+        actions for per-alert mode.
   solutions: [security]
   categories: [response]
   install:
@@ -34,8 +36,10 @@ name: Remediate GenAI File Artifact
 description: >-
   Collect one GenAI/persistence file via Defend get-file, then quarantine it
   outside normal load paths when enforce is enabled. Absolute path only — no
-  wildcards, relative paths, or directory traversal. Audit by default.
-  Multi-alert batches are rejected; configure rule actions for per-alert mode.
+  wildcards, relative paths, or directory traversal. get-file follows
+  symlinks, so collected evidence is the link target; enforce refuses
+  symlinks (shell_code 43). Audit by default. Multi-alert batches are
+  rejected; configure rule actions for per-alert mode.
 enabled: true
 tags:
   - security
@@ -55,7 +59,6 @@ consts:
   quarantine_dir_linux: /var/lib/elastic-genai-quarantine
   quarantine_dir_macos: /var/lib/elastic-genai-quarantine
   quarantine_dir_windows: C:\ProgramData\Elastic\GenAIQuarantine
-  action_poll_limit: 36
 triggers:
   - type: alert
   - type: manual
@@ -272,4 +275,6 @@ steps:
                       - name: log_q
                         type: console
                         with:
-                          message: "{% if consts.enable_delete %}delete{% else %}quarantine{% endif %} action_id={{ variables.q_action_id }} completed={{ variables.q_completed }} wasSuccessful={{ steps.fetch_q.output.data.wasSuccessful }} shell_code={{ steps.fetch_q.output.data.outputs[steps.set_context.output.agent_id].content.shell_code }} stdout={{ steps.fetch_q.output.data.outputs[steps.set_context.output.agent_id].content.stdout }} path={{ steps.set_context.output.file_path }} outcome={% if variables.q_completed == 'true' and steps.fetch_q.output.data.wasSuccessful and steps.fetch_q.output.data.outputs[steps.set_context.output.agent_id].content.shell_code == 0 %}verified{% elsif variables.q_completed == 'true' %}failed{% else %}unknown{% endif %}"
+                          message: |-
+                            {%- assign sc = steps.fetch_q.output.data.outputs[steps.set_context.output.agent_id].content.shell_code -%}
+                            {%- if consts.enable_delete -%}delete{%- else -%}quarantine{%- endif %} action_id={{ variables.q_action_id }} completed={{ variables.q_completed }} wasSuccessful={{ steps.fetch_q.output.data.wasSuccessful }} shell_code={{ sc }} reason={% case sc %}{% when 42 %}path_refused{% when 43 %}not_regular_file_or_symlink{% when 44 %}move_or_delete_failed{% when 0 %}ok{% else %}{{ sc }}{% endcase %} stdout={{ steps.fetch_q.output.data.outputs[steps.set_context.output.agent_id].content.stdout }} path={{ steps.set_context.output.file_path }} outcome={% if variables.q_completed == 'true' and steps.fetch_q.output.data.wasSuccessful and sc == 0 %}verified{% elsif variables.q_completed == 'true' %}failed{% else %}unknown{% endif %}
