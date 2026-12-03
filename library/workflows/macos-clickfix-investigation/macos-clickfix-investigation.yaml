@@ -1877,9 +1877,9 @@ steps:
                 steps:
                   # Waits for the block workflow to finish. It ends with a
                   # workflow.output step whose result is submitted, rejected,
-                  # no_targets, or not_approved. A block run that fails, is
-                  # dropped because another block run is in progress, or
-                  # cannot be found is reported as an error here.
+                  # no_targets, or not_approved. A block run that fails or
+                  # cannot be found is reported as an error here. target
+                  # holds the domain or the IP address; one of them is empty.
                   - name: run_block_workflow
                     type: workflow.execute
                     on-failure:
@@ -1887,8 +1887,8 @@ steps:
                     with:
                       workflow-id: "{{ steps.plan_block.output.workflow_id }}"
                       inputs:
-                        domain: "{{ steps.plan_block.output.domain }}"
-                        destination_ip: "{{ steps.plan_block.output.destination_ip }}"
+                        action: block
+                        target: "{{ steps.plan_block.output.domain }}{{ steps.plan_block.output.destination_ip }}"
                         agent_ids: "{{ steps.plan_block.output.agent_ids }}"
                         duration_hours: "{{ steps.plan_block.output.duration_hours }}"
 
@@ -1911,7 +1911,7 @@ steps:
                         {%- assign failed = true -%}
                         {%- capture problem -%}the block failed on {{ r.failed }} Mac(s){%- endcapture -%}
                       {%- endif -%}
-                      {%- capture comment -%}## Block on affected Macs{{ nl }}{{ nl }}Approved by {{ steps.approve_block.output.respondedBy | default: 'an analyst' }}. `{{ ind.indicator }}` was sent to the block workflow `{{ steps.plan_block.output.workflow_id }}` for {{ steps.plan_block.output.target_count }} Mac(s): {{ steps.plan_block.output.target_names | join: ", " | replace: "|", "/" }}.{{ nl }}{{ nl }}{% if steps.run_block_workflow.error %}**The block workflow did not complete:** {{ problem | truncate: 500 }}. Check its run in Workflows; nothing may have changed on the hosts.{% elsif r.result != "submitted" %}**Not blocked:** {{ problem | truncate: 500 }}.{% else %}| Field | Value |{{ nl }}|---|---|{{ nl }}| **Response action** | `{{ r.action_id }}` |{{ nl }}| **Macs** | {{ r.target_count }} sent: {{ r.succeeded }} blocked, {{ r.failed }} failed, {{ r.pending }} pending |{{ nl }}| **Method** | {% if ind.kind == "domain" %}{{ r.domain_block_method }}{% else %}pf{% endif %} |{{ nl }}| **Duration** | {% if r.duration_hours == "0" %}until removed by hand{% else %}{{ r.duration_hours }} hour(s){% endif %} |{% if r.failed_hosts != blank %}{{ nl }}| **Failed** | {{ r.failed_hosts | replace: "|", "/" | truncate: 1500 }} |{% endif %}{% if r.pending_hosts != blank %}{{ nl }}| **Pending** | {{ r.pending_hosts | replace: "|", "/" | truncate: 1500 }} |{% endif %}{{ nl }}{{ nl }}Pending Macs are offline or still running the action, and apply the block when they check in unless it has expired. The action is listed in Security → Endpoints → Response actions history. On a Mac, `sh /etc/pf.anchors/{{ r.pf_name | default: 'elastic_block' }}.sh status` lists blocks and their expiry, and `sudo sh /etc/pf.anchors/{{ r.pf_name | default: 'elastic_block' }}.sh unblock {{ ind.indicator }}` removes this one.{% endif %}{{ nl }}{{ nl }}Also block `{{ ind.indicator }}` at DNS or the proxy: an endpoint block does not cover hosts without Elastic Defend.{%- endcapture -%}
+                      {%- capture comment -%}## Block on affected Macs{{ nl }}{{ nl }}Approved by {{ steps.approve_block.output.respondedBy | default: 'an analyst' }}. `{{ ind.indicator }}` was sent to the block workflow `{{ steps.plan_block.output.workflow_id }}` for {{ steps.plan_block.output.target_count }} Mac(s): {{ steps.plan_block.output.target_names | join: ", " | replace: "|", "/" }}.{{ nl }}{{ nl }}{% if steps.run_block_workflow.error %}**The block workflow did not complete:** {{ problem | truncate: 500 }}. Check its run in Workflows; nothing may have changed on the hosts.{% elsif r.result != "submitted" %}**Not blocked:** {{ problem | truncate: 500 }}.{% else %}| Field | Value |{{ nl }}|---|---|{{ nl }}| **Response action** | `{{ r.action_id }}` |{{ nl }}| **Macs** | {{ r.target_count }} sent: {{ r.succeeded }} blocked, {{ r.unchanged | default: 0 }} unchanged, {{ r.failed }} failed, {{ r.pending }} pending |{{ nl }}| **Method** | {% if ind.kind == "domain" %}{{ r.domain_block_method }}{% else %}pf{% endif %} |{{ nl }}| **Duration** | {% if r.duration_hours == "0" %}until removed by hand{% else %}{{ r.duration_hours }} hour(s){% endif %} |{% if r.failed_hosts != blank %}{{ nl }}| **Failed** | {{ r.failed_hosts | replace: "|", "/" | truncate: 1500 }} |{% endif %}{% if r.pending_hosts != blank %}{{ nl }}| **Pending** | {{ r.pending_hosts | replace: "|", "/" | truncate: 1500 }} |{% endif %}{{ nl }}{{ nl }}Pending Macs are offline or still running the action, and apply the block when they check in unless it has expired. The action is listed in Security → Endpoints → Response actions history. On a Mac, `sh /etc/pf.anchors/{{ r.pf_name | default: 'elastic_block' }}.sh status` lists blocks and their expiry, and `sudo sh /etc/pf.anchors/{{ r.pf_name | default: 'elastic_block' }}.sh unblock {{ ind.indicator }}` removes this one.{% endif %}{{ nl }}{{ nl }}Also block `{{ ind.indicator }}` at DNS or the proxy: an endpoint block does not cover hosts without Elastic Defend.{%- endcapture -%}
                       {"failed":{{ failed }},"problem":{{ problem | json }},"comment":{{ comment | slice: 0, 29000 | json }}}
 
                   - name: record_block_errors
