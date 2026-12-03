@@ -21,7 +21,8 @@ template-metadata:
           your Fleet Server, Elasticsearch, Kibana, DNS, proxy, and MDM
           addresses. A Mac that blocks its Fleet Server or Elasticsearch
           address loses contact with Elastic, and the block can then only be
-          removed on the Mac itself.
+          removed on the Mac itself. A domain that resolves to one of these
+          addresses is not blocked either.
         inputType: text
         required: false
         default: ""
@@ -39,7 +40,8 @@ description: >
   macOS endpoint and waits for approval. Blocks last until unblocked, or
   for duration_hours when it is above 0, are reloaded at boot, and are
   never applied to private,
-  loopback, link-local, multicast, or consts.protected_ips addresses. Run
+  loopback, link-local, multicast, or consts.protected_ips addresses, or
+  to a domain that resolves to a consts.protected_ips address. Run
   sh /etc/pf.anchors/<consts.pf_name>.sh status on a Mac to list its blocks.
   Another workflow can run this one with workflow.execute and read the
   workflow.output result.
@@ -128,9 +130,10 @@ consts:
   execute_timeout_seconds: 120
   # Exact addresses that must never be blocked: Fleet Server, Elasticsearch,
   # DNS, proxies, MDM. Comma-separated. A Mac that blocks its Fleet Server or
-  # Elasticsearch address can no longer receive an unblock. Private, shared,
-  # loopback, link-local, and multicast ranges are refused even when this
-  # list is empty.
+  # Elasticsearch address can no longer receive an unblock. A domain that
+  # resolves to one of these addresses is refused with every
+  # domain_block_method. Private, shared, loopback, link-local, and
+  # multicast ranges are refused even when this list is empty.
   protected_ips: "__install__.protected-ips"
   # How a domain is blocked; the domain's www. name is always included.
   # hosts (default): 0.0.0.0 and :: entries in /etc/hosts (not other
@@ -241,8 +244,13 @@ steps:
         {%- assign o1 = octets[1] | plus: 0 -%}
         {%- assign o2 = octets[2] | plus: 0 -%}
         {%- assign o3 = octets[3] | plus: 0 -%}
+        {%- assign v4_lead_zero = false -%}
+        {%- for o in octets -%}
+        {%- assign o_head = o | slice: 0, 1 -%}
+        {%- if o.size > 1 and o_head == '0' -%}{%- assign v4_lead_zero = true -%}{%- endif -%}
+        {%- endfor -%}
         {%- assign ipv4 = false -%}
-        {%- if ip != '' and steps.normalize_inputs.output.ip_non_digits == '' and octets.size == 4 and octets[0] != blank and octets[1] != blank and octets[2] != blank and octets[3] != blank and o0 >= 0 and o0 <= 255 and o1 >= 0 and o1 <= 255 and o2 >= 0 and o2 <= 255 and o3 >= 0 and o3 <= 255 -%}
+        {%- if ip != '' and steps.normalize_inputs.output.ip_non_digits == '' and v4_lead_zero == false and octets.size == 4 and octets[0] != blank and octets[1] != blank and octets[2] != blank and octets[3] != blank and o0 >= 0 and o0 <= 255 and o1 >= 0 and o1 <= 255 and o2 >= 0 and o2 <= 255 and o3 >= 0 and o3 <= 255 -%}
         {%- assign ipv4 = true -%}
         {%- endif -%}
         {%- assign ip_has_colon = false -%}
@@ -443,12 +451,20 @@ steps:
   #          shared CDN address blocks other sites too.
   #   both   hosts and ip.
   #   log    only resolve and log the addresses; nothing changes.
-  # Every address is also parsed with pfctl -n before it is saved, so a
-  # malformed one cannot stop the table from loading.
+  # A domain that resolves to a consts.protected_ips address is refused with
+  # every method, so a Fleet Server or Elasticsearch hostname is never
+  # sinkholed. Addresses are expanded to one canonical spelling before the
+  # private-range and consts.protected_ips checks, so 2001:db8:0:0::1 and
+  # 2001:db8::1 are the same address. Every address is also parsed with
+  # pfctl -n before it is saved, so a malformed one cannot stop the table
+  # from loading.
   # Everything lives under /etc/pf.anchors, named after consts.pf_name:
-  #   <pf_name>.expiry   "address expiry [domain]" per pf block (expiry: Unix
-  #                      time, 0 never expires; domain: the name the address
-  #                      was resolved from, so unblocking it removes it too)
+  #   <pf_name>.expiry   "address expiry [domain]", one line per address and
+  #                      owner (expiry: Unix time, 0 never expires; domain:
+  #                      the name the address was resolved from, empty for a
+  #                      direct IP block). An address stays blocked while any
+  #                      of its lines remain, so unblocking one domain keeps
+  #                      an address another domain or a direct block shares
   #   <pf_name>.domains  "domain expiry" per /etc/hosts block
   #   <pf_name>.list     pf table file, rebuilt from .expiry
   #   <pf_name>.conf     anchor rules: drop traffic to and from the table
@@ -495,8 +511,8 @@ steps:
         [ -f "$S" ] || { echo "NOT_BLOCKED $T, this Mac has no blocks"; exit 0; };
         U=$(echo "$T" | sed 's/^www\.//'); cat "/etc/pf.anchors/$N.expiry" "/etc/pf.anchors/$N.domains" 2>/dev/null | awk -v t="$T" -v u="$U" '$1==t || $1==u || $1=="www."u || $3==t || $3==u {f=1} END {exit !f}' || { echo "NOT_BLOCKED $T is not blocked on this Mac"; exit 0; };
         /bin/sh "$S" unblock "$T" || { echo "UNBLOCK_FAILED $T"; exit 3; };
-        if [ "$K" = ip ]; then if pfctl -a "$P" -t "$N" -T test "$T" >/dev/null 2>&1; then echo "UNBLOCK_FAILED $T is still in pf"; exit 3; fi; echo "UNBLOCKED_IP $T";
-        else if grep -q " $T # $N\$" /etc/hosts; then echo "UNBLOCK_FAILED $T is still in /etc/hosts"; exit 8; fi; echo "UNBLOCKED_DOMAIN $T with and without www., and the addresses blocked for it"; fi;
+        if [ "$K" = ip ]; then if pfctl -a "$P" -t "$N" -T test "$T" 2>&1 | grep -q '^1/1 addresses match'; then echo "UNBLOCK_FAILED $T is still in pf"; exit 3; fi; echo "UNBLOCKED_IP $T";
+        else if grep -q " $T # $N\$" /etc/hosts; then echo "UNBLOCK_FAILED $T is still in /etc/hosts"; exit 8; fi; echo "UNBLOCKED_DOMAIN $T with and without www., and the addresses blocked only for it"; fi;
         echo "DONE See the remaining blocks with: sh $S status"
         {%- else -%}
         {%- assign hours = steps.normalize_inputs.output.duration_hours | plus: 0 -%}
@@ -508,17 +524,20 @@ steps:
         {%- assign check_seconds = consts.expiry_check_seconds | plus: 0 -%}
         {%- if check_seconds < 60 -%}{%- assign check_seconds = 60 -%}{%- endif -%}
         PATH=/usr/bin:/bin:/usr/sbin:/sbin; export PATH; [ "$(id -u)" = 0 ] || { echo "NOT_ROOT uid=$(id -u)"; exit 7; };
-        N={{ pf_name }}; P=com.apple/$N; D=/etc/pf.anchors; R=$D/$N.conf; L=$D/$N.list; E=$D/$N.expiry; HF=$D/$N.domains; S=$D/$N.sh; LK=$D/$N.lock; J=/Library/LaunchDaemons/co.elastic.workflows.pf.$N.plist; K={{ kind }}; T={{ target }}; M={{ method }}; G=,{{ protected }},; H={{ hours }}; X={{ expires_at }};
-        pub() { case "$1" in ''|*[!0-9a-f.:]*|0.*|10.*|127.*|169.254.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*|100.6[4-9].*|100.[7-9][0-9].*|100.1[01][0-9].*|100.12[0-7].*|22[4-9].*|23[0-9].*|24[0-9].*|25[0-5].*|::|::1|0:0:0:0:0:0:0:1|fe[89ab]*|f[cdf]*|::ffff:*) return 1;; esac; case "$G" in *",$1,"*) return 1;; esac; return 0; };
+        N={{ pf_name }}; P=com.apple/$N; D=/etc/pf.anchors; R=$D/$N.conf; L=$D/$N.list; E=$D/$N.expiry; HF=$D/$N.domains; S=$D/$N.sh; LK=$D/$N.lock; J=/Library/LaunchDaemons/co.elastic.workflows.pf.$N.plist; K={{ kind }}; T={{ target }}; M={{ method }}; H={{ hours }}; X={{ expires_at }};
+        cn() { printf '%s\n' "$1" | awk '{ s = tolower($0) } s !~ /:/ { if (split(s, o, ".") != 4) exit; for (i = 1; i <= 4; i++) if (o[i] !~ /^(0|[1-9][0-9]?[0-9]?)$/ || o[i] + 0 > 255) exit; print s; exit } { if (s ~ /[^0-9a-f:]/) exit; d = index(s, "::"); l = s; r = ""; if (d) { if (index(substr(s, d + 1), "::")) exit; l = substr(s, 1, d - 1); r = substr(s, d + 2) } nl = 0; nr = 0; if (l != "") nl = split(l, a, ":"); if (r != "") nr = split(r, b, ":"); if ((d && nl + nr > 7) || (!d && nl != 8)) exit; out = ""; for (i = 1; i <= 8; i++) { g = "0"; if (i <= nl) g = a[i]; else if (i > 8 - nr) g = b[i - 8 + nr]; if (g !~ /^[0-9a-f][0-9a-f]?[0-9a-f]?[0-9a-f]?$/) exit; out = out (i > 1 ? ":" : "") substr("000" g, length(g)) } print out }'; };
+        G=,$(for p in $(echo "{{ protected }}" | tr , ' '); do cn "$p"; done | tr '\n' ,);
+        prot() { c=$(cn "$1"); case "$G" in *",$c,"*) [ -n "$c" ] && return 0;; esac; return 1; };
+        pub() { c=$(cn "$1"); case "$c" in ''|0.*|10.*|127.*|169.254.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*|100.6[4-9].*|100.[7-9][0-9].*|100.1[01][0-9].*|100.12[0-7].*|22[4-9].*|23[0-9].*|24[0-9].*|25[0-5].*|0000:0000:0000:0000:0000:0000:*|0000:0000:0000:0000:0000:ffff:*|fe[89ab]*|f[cdf]*) return 1;; esac; prot "$1" && return 1; return 0; };
         pfok() { printf 'table <c> { %s }\n' "$1" | pfctl -nf - >/dev/null 2>&1; };
         ts() { if [ "$1" = 0 ]; then echo never; else date -u -r "$1" +%Y-%m-%dT%H:%M:%SZ; fi; };
-        upd() { old=$(awk -v k="$2" '$1==k {print $2; exit}' "$1"); os=$(awk -v k="$2" '$1==k {print $3; exit}' "$1"); nx=$X; if [ "$old" = 0 ]; then nx=0; elif [ "$X" != 0 ] && [ -n "$old" ] && [ "$old" -gt "$X" ] 2>/dev/null; then nx=$old; fi; src=$3; if [ -n "$old" ] && [ -z "$os" ]; then src=''; fi; awk -v k="$2" '$1!=k' "$1" > "$1.new"; echo "$2 $nx${src:+ $src}" >> "$1.new"; mv "$1.new" "$1"; };
-        get() { awk -v k="$2" '$1==k {print $2; exit}' "$1"; };
+        upd() { old=$(awk -v k="$2" -v o="$3" '$1==k && $3==o {print $2; exit}' "$1"); nx=$X; if [ "$old" = 0 ]; then nx=0; elif [ "$X" != 0 ] && [ -n "$old" ] && [ "$old" -gt "$X" ] 2>/dev/null; then nx=$old; fi; awk -v k="$2" -v o="$3" '!($1==k && $3==o)' "$1" > "$1.new"; echo "$2 $nx${3:+ $3}" >> "$1.new"; mv "$1.new" "$1"; };
+        get() { awk -v k="$2" '$1==k { f = 1; if ($2 == 0) z = 1; else if ($2 + 0 > m + 0) m = $2 } END { if (f) print (z ? 0 : m) }' "$1"; };
         if [ "$H" = 0 ]; then X=0; elif ! [ "$X" -gt 0 ] 2>/dev/null; then X=$(( $(date +%s) + H * 3600 )); fi;
         if [ "$X" != 0 ] && [ "$X" -le "$(date +%s)" ]; then echo "EXPIRED_BEFORE_APPLIED $(ts "$X")"; exit 0; fi;
         umask 022; mkdir -p "$D"; find "$LK" -maxdepth 0 -mmin +10 -exec rmdir {} \; 2>/dev/null; i=0; until mkdir "$LK" 2>/dev/null; do i=$((i+1)); [ "$i" -lt 60 ] || { echo LOCK_BUSY; exit 9; }; sleep 1; done; trap 'rmdir "$LK" 2>/dev/null' EXIT;
-        NEW=''; DOM=''; A='';
-        if [ "$K" = domain ]; then A=$(echo "$T" | sed 's/^www\.//'); case "$A" in *.*) ;; *) A=$T;; esac; if [ "$A" != "$T" ]; then NAMES="$T $A"; else NAMES="$T www.$T"; fi; IPS=''; for n in $NAMES; do RR=$( { dig +short +time=3 +tries=1 A "$n"; dig +short +time=3 +tries=1 AAAA "$n"; } 2>/dev/null | awk '/^[0-9a-fA-F:.]+$/ && !/\.$/ {print tolower($1)}'); [ -n "$RR" ] || RR=$(dscacheutil -q host -a name "$n" | awk '/^ip(v6)?_address:/ {print tolower($2)}'); IPS="$IPS $RR"; done; IPS=$(for i in $IPS; do echo "$i"; done | sort -u); for ip in $IPS; do if ! pub "$ip"; then echo "SKIPPED_PROTECTED $ip"; continue; fi; if ! pfok "$ip"; then echo "INVALID_ADDRESS $ip"; continue; fi; case "$M" in ip|both) NEW="$NEW $ip";; *) echo "RESOLVED $ip";; esac; done; case "$M" in hosts|both) DOM=$NAMES;; esac; if [ "$M" = log ]; then echo RESOLVED_ONLY; exit 0; fi; if [ "$M" = ip ] && [ -z "$NEW" ]; then echo NO_PUBLIC_ADDRESSES; exit 4; fi; else pub "$T" || { echo "SKIPPED_PROTECTED $T"; exit 4; }; pfok "$T" || { echo "INVALID_ADDRESS $T"; exit 4; }; NEW=$T; fi;
+        NEW=''; DOM=''; A=''; PROT='';
+        if [ "$K" = domain ]; then A=$(echo "$T" | sed 's/^www\.//'); case "$A" in *.*) ;; *) A=$T;; esac; if [ "$A" != "$T" ]; then NAMES="$T $A"; else NAMES="$T www.$T"; fi; IPS=''; for n in $NAMES; do RR=$( { dig +short +time=3 +tries=1 A "$n"; dig +short +time=3 +tries=1 AAAA "$n"; } 2>/dev/null | awk '/^[0-9a-fA-F:.]+$/ && !/\.$/ {print tolower($1)}'); [ -n "$RR" ] || RR=$(dscacheutil -q host -a name "$n" | awk '/^ip(v6)?_address:/ {print tolower($2)}'); IPS="$IPS $RR"; done; IPS=$(for i in $IPS; do echo "$i"; done | sort -u); for ip in $IPS; do if prot "$ip"; then echo "PROTECTED $ip"; PROT="$PROT $ip"; continue; fi; if ! pub "$ip"; then echo "SKIPPED_RESERVED $ip"; continue; fi; if ! pfok "$ip"; then echo "INVALID_ADDRESS $ip"; continue; fi; case "$M" in ip|both) NEW="$NEW $ip";; *) echo "RESOLVED $ip";; esac; done; if [ "$M" = log ]; then echo RESOLVED_ONLY; exit 0; fi; if [ -n "$PROT" ]; then echo "SKIPPED_PROTECTED $T resolves to protected address(es):$PROT"; exit 4; fi; case "$M" in hosts|both) DOM=$NAMES;; esac; if [ "$M" = ip ] && [ -z "$NEW" ]; then echo NO_PUBLIC_ADDRESSES; exit 4; fi; else pub "$T" || { echo "SKIPPED_PROTECTED $T"; exit 4; }; pfok "$T" || { echo "INVALID_ADDRESS $T"; exit 4; }; NEW=$T; fi;
         if [ -n "$NEW" ]; then PE=''; pfctl -s info 2>/dev/null | grep -q 'Status: Enabled' || PE=$(pfctl -E 2>&1); pfctl -s info 2>/dev/null | grep -q 'Status: Enabled' || PE="$PE $(pfctl -e 2>&1)"; pfctl -s info 2>/dev/null | grep -q 'Status: Enabled' || { echo "PF_NOT_ENABLED" $PE; exit 5; }; pfctl -s rules 2>/dev/null | grep -q 'anchor "com.apple/\*"' || { echo ANCHOR_NOT_REFERENCED; exit 6; }; fi;
         touch "$E" "$HF"; for ip in $NEW; do upd "$E" "$ip" "$A"; done; for d in $DOM; do upd "$HF" "$d"; done;
         if [ -n "$NEW" ]; then printf '%s\n' "table <$N> persist file \"$L\"" "block drop quick from <$N> to any" "block drop quick from any to <$N>" > "$R"; fi;
@@ -527,14 +546,14 @@ steps:
         'if [ -z "$LOCKED" ]; then find "$LK" -maxdepth 0 -mmin +10 -exec rmdir {} \; 2>/dev/null; i=0; until mkdir "$LK" 2>/dev/null; do i=$((i+1)); [ "$i" -lt 60 ] || { echo LOCK_BUSY; exit 9; }; sleep 1; done; trap "rmdir $LK 2>/dev/null" EXIT; fi'
         'touch "$E" "$HF"; if [ "$1" = unblock ] && [ -n "$2" ]; then u=$(echo "$2" | sed "s/^www\\.//"); for f in "$E" "$HF"; do while read k exp src; do [ "$k" = "$2" ] || [ "$k" = "$u" ] || [ "$k" = "www.$u" ] || [ "$src" = "$u" ] || [ "$src" = "$2" ] || echo "$k $exp${src:+ $src}"; done < "$f" > "$f.u"; mv "$f.u" "$f"; done; fi'
         'for f in "$E" "$HF"; do W="$f.tmp.$$"; : > "$W"; while read k exp src; do if [ "$exp" = 0 ] || [ "$exp" -gt "$now" ] 2>/dev/null; then echo "$k $exp${src:+ $src}" >> "$W"; fi; done < "$f"; mv "$W" "$f"; done'
-        'cut -d " " -f 1 "$E" > "$L"; if [ -f "$R" ]; then pfctl -s info 2>/dev/null | grep -q "Status: Enabled" || pfctl -E >/dev/null 2>&1; pfctl -a "$P" -f "$R" >/dev/null 2>&1; fi'
+        'cut -d " " -f 1 "$E" | sort -u > "$L"; if [ -f "$R" ]; then pfctl -s info 2>/dev/null | grep -q "Status: Enabled" || pfctl -E >/dev/null 2>&1; pfctl -a "$P" -f "$R" >/dev/null 2>&1; fi'
         'C=no; W="/etc/hosts.$N.$$"; grep -v " # $N\$" /etc/hosts > "$W"; while read k exp src; do [ -n "$k" ] && printf "0.0.0.0 %s # %s\n:: %s # %s\n" "$k" "$N" "$k" "$N" >> "$W"; done < "$HF"; if cmp -s "$W" /etc/hosts; then rm -f "$W"; else cat "$W" > /etc/hosts; rm -f "$W"; C=yes; fi'
         'if [ "$C" = yes ]; then dscacheutil -flushcache; killall -HUP mDNSResponder >/dev/null 2>&1; fi' > "$S"; chmod 755 "$S";
         printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' '<plist version="1.0"><dict><key>Label</key><string>co.elastic.workflows.pf.'"$N"'</string><key>ProgramArguments</key><array><string>/bin/sh</string><string>'"$S"'</string></array><key>RunAtLoad</key><true/><key>StartInterval</key><integer>{{ check_seconds }}</integer></dict></plist>' > "$J"; chown root:wheel "$J"; chmod 644 "$J";
         LOCKED=1 /bin/sh "$S"; launchctl bootout system/co.elastic.workflows.pf.$N >/dev/null 2>&1; launchctl bootstrap system "$J" >/dev/null 2>&1 || echo LAUNCHDAEMON_NOT_LOADED;
-        for ip in $NEW; do pfctl -a "$P" -t "$N" -T test "$ip" >/dev/null 2>&1 || { echo "ANCHOR_LOAD_FAILED $ip"; exit 3; }; pfctl -k "$ip" >/dev/null 2>&1; pfctl -k 0.0.0.0/0 -k "$ip" >/dev/null 2>&1; pfctl -k ::/0 -k "$ip" >/dev/null 2>&1; echo "BLOCKED_IP $ip until=$(ts "$(get "$E" "$ip")")"; done;
+        for ip in $NEW; do pfctl -a "$P" -t "$N" -T test "$ip" 2>&1 | grep -q '^1/1 addresses match' || { echo "ANCHOR_LOAD_FAILED $ip"; exit 3; }; pfctl -k "$ip" >/dev/null 2>&1; pfctl -k 0.0.0.0/0 -k "$ip" >/dev/null 2>&1; pfctl -k ::/0 -k "$ip" >/dev/null 2>&1; echo "BLOCKED_IP $ip until=$(ts "$(get "$E" "$ip")")"; done;
         for d in $DOM; do grep -q "^0.0.0.0 $d # $N\$" /etc/hosts || { echo "HOSTS_UPDATE_FAILED $d"; exit 8; }; echo "BLOCKED_DOMAIN $d until=$(ts "$(get "$HF" "$d")")"; done;
-        echo "DONE $(wc -l < "$E" | tr -d ' ') address(es) and $(wc -l < "$HF" | tr -d ' ') domain name(s) blocked on this Mac. See them with: sh $S status"
+        echo "DONE $(wc -l < "$L" | tr -d ' ') address(es) and $(wc -l < "$HF" | tr -d ' ') domain name(s) blocked on this Mac. See them with: sh $S status"
         {%- endif -%}
         {%- endif -%}
 
@@ -774,7 +793,9 @@ steps:
               # unchanged (it ran but had nothing to do: the block expired
               # before the queued action ran, there was nothing to unblock,
               # or consts.domain_block_method is log), failed, or pending
-              # (offline or still running).
+              # (offline or still running). wasSuccessful only means the
+              # action ran, so succeeded and unchanged also need the script
+              # to exit 0 (content.shell_code).
               - name: summarize_action
                 type: data.parseJson
                 source: |
@@ -792,19 +813,24 @@ steps:
                   {%- assign st = d.agentState[eid] -%}
                   {%- assign stdout = d.outputs[eid].content.stdout | default: '' | append: '' -%}
                   {%- assign out = stdout | append: ' ' | append: d.outputs[eid].content.stderr | strip | truncate: 300 -%}
+                  {%- assign code = d.outputs[eid].content.shell_code | append: '' | strip -%}
+                  {%- assign ran_ok = false -%}
+                  {%- if st.isCompleted and st.wasSuccessful and code == '0' -%}{%- assign ran_ok = true -%}{%- endif -%}
                   {%- assign noop = '' -%}
                   {%- if stdout contains 'EXPIRED_BEFORE_APPLIED' -%}{%- assign noop = 'expired before the action ran' -%}
                   {%- elsif stdout contains 'NOT_BLOCKED' -%}{%- assign noop = 'nothing to unblock' -%}
                   {%- elsif stdout contains 'RESOLVED_ONLY' -%}{%- assign noop = 'only logged' -%}{%- endif -%}
-                  {%- if st.isCompleted and st.wasSuccessful and noop != '' -%}
+                  {%- if ran_ok and noop != '' -%}
                   {%- assign unchanged = unchanged | plus: 1 -%}
                   {%- if unchanged <= 20 -%}{%- assign unchanged_names = unchanged_names | append: t.host_name | append: ' (' | append: noop | append: '), ' -%}{%- endif -%}
-                  {%- elsif st.isCompleted and st.wasSuccessful -%}
+                  {%- elsif ran_ok -%}
                   {%- assign ok = ok | plus: 1 -%}
                   {%- if first_out == '' -%}{%- assign first_out = out -%}{%- endif -%}
                   {%- elsif st.isCompleted -%}
                   {%- assign failed_count = failed_count | plus: 1 -%}
-                  {%- if failed_count <= 20 -%}{%- assign failed = failed | append: t.host_name | append: ' [' | append: out | append: ']; ' -%}{%- endif -%}
+                  {%- assign code_label = '' -%}
+                  {%- if code != '' -%}{%- assign code_label = 'exit ' | append: code | append: ': ' -%}{%- endif -%}
+                  {%- if failed_count <= 20 -%}{%- assign failed = failed | append: t.host_name | append: ' [' | append: code_label | append: out | append: ']; ' -%}{%- endif -%}
                   {%- else -%}
                   {%- assign pending = pending | plus: 1 -%}
                   {%- if pending <= 50 -%}{%- assign pending_names = pending_names | append: t.host_name | append: ', ' -%}{%- endif -%}
