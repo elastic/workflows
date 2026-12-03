@@ -1,6 +1,6 @@
 template-metadata:
   slug: isolate-agentic-attack-host
-  version: "1.0.0"
+  version: "1.1.0"
   availability: ">=9.5.0"
   name: "Isolate Host on Agentic Attack Alerts"
   description: >-
@@ -155,35 +155,32 @@ steps:
             {%- if consts.endpoint_namespace != "*" -%}
             | where data_stream.namespace == "{{ consts.endpoint_namespace }}"
             {%- endif -%}
+            // Fields are lowercased before RLIKE so Windows paths and mixed-case banners match.
             // Lucene RLIKE is a whole-string match and has no lookaround.
-            // id_match (Arms 1-3):
+            // id_match (Arms 1-3), one pattern per field:
             //   Arm 1: i + 4-7 digits + letter/_ + at most 15 token chars (e.g. i42693_logon.txt).
             //          Must be preceded by start or a delimiter (space / \ = " ' : ; ( ), never - . _ or alnum,
             //          so mkdtemp names like apt-dpkg-install-i9939n do not match.
             //   Arm 2: anchored bare IDs (e.g. probe_i21481, artex-i42463).
-            //   Arm 3: bare ID directory directly under a scratch dir (e.g. /tmp/i21481/, Temp\i44184\).
+            //   Arm 3: bare ID directory under a scratch or web root
+            //          (temp, tmp, programdata, var, opt, shm, run, html, www), e.g. /var/www/html/i21481/.
             //          Profile dirs (Users\i802668, /home/i802668) intentionally do not match.
-            // banner_echo (Arm 4): three or more echo "===section===" banners, each ending in ;.
+            // banner_echo: three or more echo "===section===" banners, each ending in ;.
             //          Banner shape alone is common in benign agent sysadmin sessions, so this arm needs
             //          at least one banner event AND 3+ distinct rules among matched rows in the same host/hour bucket.
             // Thresholds are evaluated per host per 1h bucket (clock-aligned).
+            | eval cmd = to_lower(process.command_line),
+                   parent_cmd = to_lower(process.parent.command_line),
+                   exe = to_lower(process.executable),
+                   parent_exe = to_lower(process.parent.executable),
+                   fpath = to_lower(file.path)
             | eval Esql.id_match =
-                    process.command_line rlike "(.*[ /\\\\=\"':;(])?i[0-9]{4,7}[A-Za-z_][A-Za-z0-9_]{0,15}([^A-Za-z0-9_].*)?"
-                    or process.command_line rlike ".*(artex|pentest|probe|canary)[-_]?i[0-9]{4,7}([^A-Za-z0-9].*)?"
-                    or process.command_line rlike ".*(Temp|temp|TEMP|tmp|ProgramData|var|opt|shm)[/\\\\]i[0-9]{4,7}([/\\\\].*)?"
-                    or process.parent.command_line rlike "(.*[ /\\\\=\"':;(])?i[0-9]{4,7}[A-Za-z_][A-Za-z0-9_]{0,15}([^A-Za-z0-9_].*)?"
-                    or process.parent.command_line rlike ".*(artex|pentest|probe|canary)[-_]?i[0-9]{4,7}([^A-Za-z0-9].*)?"
-                    or process.parent.command_line rlike ".*(Temp|temp|TEMP|tmp|ProgramData|var|opt|shm)[/\\\\]i[0-9]{4,7}([/\\\\].*)?"
-                    or process.executable rlike "(.*[ /\\\\=\"':;(])?i[0-9]{4,7}[A-Za-z_][A-Za-z0-9_]{0,15}([^A-Za-z0-9_].*)?"
-                    or process.executable rlike ".*(artex|pentest|probe|canary)[-_]?i[0-9]{4,7}([^A-Za-z0-9].*)?"
-                    or process.executable rlike ".*(Temp|temp|TEMP|tmp|ProgramData|var|opt|shm)[/\\\\]i[0-9]{4,7}([/\\\\].*)?"
-                    or process.parent.executable rlike "(.*[ /\\\\=\"':;(])?i[0-9]{4,7}[A-Za-z_][A-Za-z0-9_]{0,15}([^A-Za-z0-9_].*)?"
-                    or process.parent.executable rlike ".*(artex|pentest|probe|canary)[-_]?i[0-9]{4,7}([^A-Za-z0-9].*)?"
-                    or process.parent.executable rlike ".*(Temp|temp|TEMP|tmp|ProgramData|var|opt|shm)[/\\\\]i[0-9]{4,7}([/\\\\].*)?"
-                    or file.path rlike "(.*[ /\\\\=\"':;(])?i[0-9]{4,7}[A-Za-z_][A-Za-z0-9_]{0,15}([^A-Za-z0-9_].*)?"
-                    or file.path rlike ".*(artex|pentest|probe|canary)[-_]?i[0-9]{4,7}([^A-Za-z0-9].*)?"
-                    or file.path rlike ".*(Temp|temp|TEMP|tmp|ProgramData|var|opt|shm)[/\\\\]i[0-9]{4,7}([/\\\\].*)?"
-            | eval Esql.banner_echo = process.command_line rlike "((.|\n|\r)*echo[^A-Za-z0-9\n\r]{0,3}={3}[^=\n\r]{1,80}={3}[^A-Za-z0-9\n\r;]{0,3};(.|\n|\r)*){3}"
+                    cmd rlike "(.*[ /\\\\=\"':;(])?i[0-9]{4,7}[a-z_][a-z0-9_]{0,15}([^a-z0-9_].*)?|.*(artex|pentest|probe|canary)[-_]?i[0-9]{4,7}([^a-z0-9].*)?|.*(temp|tmp|programdata|var|opt|shm|run|html|www)[/\\\\]i[0-9]{4,7}([/\\\\].*)?"
+                    or parent_cmd rlike "(.*[ /\\\\=\"':;(])?i[0-9]{4,7}[a-z_][a-z0-9_]{0,15}([^a-z0-9_].*)?|.*(artex|pentest|probe|canary)[-_]?i[0-9]{4,7}([^a-z0-9].*)?|.*(temp|tmp|programdata|var|opt|shm|run|html|www)[/\\\\]i[0-9]{4,7}([/\\\\].*)?"
+                    or exe rlike "(.*[ /\\\\=\"':;(])?i[0-9]{4,7}[a-z_][a-z0-9_]{0,15}([^a-z0-9_].*)?|.*(artex|pentest|probe|canary)[-_]?i[0-9]{4,7}([^a-z0-9].*)?|.*(temp|tmp|programdata|var|opt|shm|run|html|www)[/\\\\]i[0-9]{4,7}([/\\\\].*)?"
+                    or parent_exe rlike "(.*[ /\\\\=\"':;(])?i[0-9]{4,7}[a-z_][a-z0-9_]{0,15}([^a-z0-9_].*)?|.*(artex|pentest|probe|canary)[-_]?i[0-9]{4,7}([^a-z0-9].*)?|.*(temp|tmp|programdata|var|opt|shm|run|html|www)[/\\\\]i[0-9]{4,7}([/\\\\].*)?"
+                    or fpath rlike "(.*[ /\\\\=\"':;(])?i[0-9]{4,7}[a-z_][a-z0-9_]{0,15}([^a-z0-9_].*)?|.*(artex|pentest|probe|canary)[-_]?i[0-9]{4,7}([^a-z0-9].*)?|.*(temp|tmp|programdata|var|opt|shm|run|html|www)[/\\\\]i[0-9]{4,7}([/\\\\].*)?"
+            | eval Esql.banner_echo = cmd rlike "(.*echo[^a-z0-9\r\n]{0,3}={3}[^=\r\n]{1,80}={3}[^a-z0-9\r\n;]{0,3};.*){3}"
             | where Esql.id_match or Esql.banner_echo
             | stats Esql.alert_count = count(*),
                     Esql.first_seen = min(@timestamp),
@@ -344,7 +341,7 @@ steps:
                       settings:
                         syncAlerts: false
                       description: |
-                        Elastic Defend behavior alerts in this clock hour match an agentic-attack intent id, or the command line prints three or more `echo "===section===";` banners. Intent ids match at 10 alerts or 2 Defend rules. Banners match when the hour has at least one banner command and 3 or more distinct Defend rules among the matched alerts. Names such as `apt-dpkg-install-i9939n` and profile directories do not count as intent ids.
+                        Elastic Defend behavior alerts in this clock hour match an agentic-attack intent id, or the command line prints three or more `echo "===section===";` banners. Intent ids match at 10 alerts or 2 Defend rules. Banners match when the hour has at least one banner command and 3 or more distinct Defend rules among the matched alerts. Matching is case-insensitive. Scratch and web roots (temp, tmp, programdata, var, opt, shm, run, html, www) count. Names such as `apt-dpkg-install-i9939n` and profile directories do not count as intent ids.
 
                         To release this host, open its endpoint response console and run `release`. You can also find the host under Endpoints and choose Take action, then Unisolate. The Host Isolation privilege is required.
 
