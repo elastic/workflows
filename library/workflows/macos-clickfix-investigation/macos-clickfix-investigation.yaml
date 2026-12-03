@@ -334,7 +334,9 @@ steps:
   # as with a URL built at run time. macOS network events often carry no
   # process.Ext.ancestry, so the root and alerting processes and their direct
   # children always match; deeper descendants match only through ancestry.
-  # Columns: [0] host.id [1] destination [2] first seen
+  # tree_keys holds the root and alerting entity ids the event matched, so
+  # each destination is credited only to the alerts whose tree reached it.
+  # Columns: [0] host.id [1] destination [2] first seen [3] tree keys
   - name: find_trigger_contacts
     type: elasticsearch.esql.query
     if: "steps.plan_trigger.output.count > 0"
@@ -343,18 +345,19 @@ steps:
     with:
       query: |
         FROM {{ consts.network_events_index }}
-        | WHERE MV_CONTAINS(?1, host.id)
+        | WHERE host.id IS NOT NULL AND MV_CONTAINS(?1, host.id)
             AND @timestamp >= TO_DATETIME(?3) - {{ consts.pre_contact_window }}
             AND @timestamp <= TO_DATETIME(?4) + {{ consts.trigger_contact_window }}
-            AND (MV_CONTAINS(?2, process.entity_id) OR MV_CONTAINS(?2, process.parent.entity_id) OR MV_INTERSECTION(?2, process.Ext.ancestry) IS NOT NULL)
+            AND (MV_INTERSECTION(?2, process.entity_id) IS NOT NULL OR MV_INTERSECTION(?2, process.parent.entity_id) IS NOT NULL OR MV_INTERSECTION(?2, process.Ext.ancestry) IS NOT NULL)
         | EVAL name = COALESCE(destination.domain, dns.question.name),
             destination_name = COALESCE(name, TO_STRING(destination.ip))
         | WHERE destination_name IS NOT NULL
             AND (name IS NOT NULL OR NOT CIDR_MATCH(destination.ip, "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16", "224.0.0.0/3", "::1/128", "fc00::/7", "fe80::/10", "ff00::/8"))
-        | STATS first_seen = MIN(@timestamp) BY host.id, destination_name
+        | EVAL tree_key = MV_APPEND(MV_APPEND(COALESCE(MV_INTERSECTION(?2, process.entity_id), "-"), COALESCE(MV_INTERSECTION(?2, process.parent.entity_id), "-")), COALESCE(MV_INTERSECTION(?2, process.Ext.ancestry), "-"))
+        | STATS first_seen = MIN(@timestamp), tree_keys = VALUES(tree_key) BY host.id, destination_name
         | SORT first_seen ASC
         | LIMIT 50
-        | KEEP host.id, destination_name, first_seen
+        | KEEP host.id, destination_name, first_seen, tree_keys
       params:
         - "${{ steps.plan_trigger.output.host_ids }}"
         - "${{ steps.plan_trigger.output.roots }}"
@@ -362,8 +365,9 @@ steps:
         - "{{ steps.plan_trigger.output.last_time }}"
 
   # Each source is "alert|cmd|text" or "alert|seen|destination". alert is the
-  # index in plan_trigger.output.alerts. A destination is a source of every
-  # alert on the host that reached it.
+  # index in plan_trigger.output.alerts. A destination is a source of each
+  # alert whose root or alerting process is among the tree keys that reached
+  # it.
   - name: build_sources
     type: data.parseJson
     source: |
@@ -374,7 +378,10 @@ steps:
         {%- assign sources = sources | push: s -%}
         {%- for c in steps.find_trigger_contacts.output.values -%}
           {%- assign c_host = c[0] | append: "" -%}
-          {%- if c_host == a.host_id -%}
+          {%- assign c_keys = c[3] | join: "," | split: "," -%}
+          {%- assign in_tree = false -%}
+          {%- if c_keys contains a.root_entity or c_keys contains a.entity -%}{%- assign in_tree = true -%}{%- endif -%}
+          {%- if c_host == a.host_id and in_tree -%}
             {%- capture s -%}{{ i }}|seen|{{ c[1] }}{%- endcapture -%}
             {%- assign sources = sources | push: s -%}
           {%- endif -%}
@@ -394,8 +401,9 @@ steps:
   # whole command line, or is a destination the alerting tree reached. An IP
   # address is kept only when explicit and public. Names under .local,
   # .localhost, or .internal and consts.ignored_domains are dropped. An
-  # alert's reached destinations are used only when its command lines name
-  # no indicator.
+  # alert's reached destinations are dropped only when its command lines name
+  # an indicator that is explicit or that its tree reached, so a token such
+  # as os.system or ObjC.import does not hide them.
   - name: extract_indicators
     type: elasticsearch.esql.query
     with:
@@ -428,7 +436,9 @@ steps:
                 OR (NOT indicator RLIKE """.*\.(sh|bash|zsh|command|py|pl|rb|js|php|scpt|applescript|app|pkg|dmg|zip|gz|tgz|tar|plist|txt|log|json|xml|html|htm|conf|cfg|db|tmp|bin|out|so|dylib|pid|sock|lock|key|pem|crt|cer|csv|pdf|png|jpg|md)"""
                   AND NOT indicator RLIKE """(com|org|net|io|co|de|uk|us|edu|gov)\.[a-z0-9-]+\..+""")))
         | EVAL from_cmd = CASE(src_kind == "cmd", 1, 0)
-        | INLINE STATS alert_has_cmd = MAX(from_cmd) BY src_alert
+        | INLINE STATS reached = MAX(1 - from_cmd) BY src_alert, indicator
+        | EVAL cmd_found = CASE(from_cmd == 1 AND (explicit == 1 OR reached == 1), 1, 0)
+        | INLINE STATS alert_has_cmd = MAX(cmd_found) BY src_alert
         | WHERE from_cmd == 1 OR alert_has_cmd == 0
         | STATS explicit = MAX(explicit), urls = VALUES(url), alerts = VALUES(src_alert) BY indicator, kind
         | EVAL urls = MV_SLICE(MV_SORT(urls), 0, 2), alerts = MV_SORT(alerts)
@@ -557,9 +567,9 @@ steps:
           query: |
             FROM {{ consts.network_events_index }}
             | WHERE @timestamp >= NOW() - {{ steps.set_indicator.output.lookback_days }} days
-                AND MV_CONTAINS(?1, host.id)
+                AND host.id IS NOT NULL AND MV_CONTAINS(?1, host.id)
                 AND dns.question.name IS NULL
-                AND (MV_CONTAINS(?2, TO_STRING(destination.ip)) OR destination.domain == ?3)
+                AND (MV_INTERSECTION(?2, TO_STRING(destination.ip)) IS NOT NULL OR destination.domain == ?3)
             | STATS first_connection = MIN(@timestamp), connections = COUNT(*) BY host.id
             | LIMIT 1000
             | KEEP host.id, first_connection, connections
@@ -842,9 +852,14 @@ steps:
                     - "{{ steps.set_tree_root.output.root_entity }}"
 
               # Destinations other than the indicator that the same tree
-              # reached: a second stage or exfiltration endpoint.
+              # reached: a second stage or exfiltration endpoint. A DNS event
+              # (one with a DNS question) is a lookup, not a connection, and
+              # its IPs and ports are the resolver's, so they are left out.
+              # notable is 0 for names under .local, .localhost, .internal, or
+              # consts.ignored_domains and for private addresses; those are
+              # listed but not counted, looked up, or added as observables.
               # Columns: [0] destination [1] first [2] events [3] processes
-              #   [4] IPs [5] ports
+              #   [4] IPs [5] ports [6] connection events [7] notable
               - name: find_tree_network
                 type: elasticsearch.esql.query
                 on-failure:
@@ -856,15 +871,24 @@ steps:
                         AND @timestamp >= TO_DATETIME(?2) - {{ consts.pre_contact_window }}
                         AND @timestamp <= TO_DATETIME(?2) + {{ consts.investigation_window }}
                         AND (process.entity_id == ?3 OR process.parent.entity_id == ?3 OR MV_CONTAINS(process.Ext.ancestry, ?3))
-                    | EVAL destination_name = COALESCE(destination.domain, dns.question.name, TO_STRING(destination.ip))
+                    | EVAL name = TO_LOWER(COALESCE(destination.domain, dns.question.name)),
+                        destination_name = COALESCE(name, TO_STRING(destination.ip)),
+                        is_connection = CASE(dns.question.name IS NULL, 1, 0)
                     | WHERE destination_name IS NOT NULL AND destination_name != ?4
+                    | EVAL notable = CASE(
+                        name RLIKE """(.*\.)?(local|localhost|internal)""", 0,
+                        name RLIKE """(.*\.)?({{ consts.ignored_domains }})""", 0,
+                        name IS NULL AND CIDR_MATCH(destination.ip, "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16", "224.0.0.0/3", "::1/128", "fc00::/7", "fe80::/10", "ff00::/8"), 0,
+                        1)
                     | STATS first_seen = MIN(@timestamp), events = COUNT(*), processes = VALUES(process.name),
-                        ips = VALUES(TO_STRING(destination.ip)), ports = VALUES(destination.port)
+                        ips = VALUES(CASE(is_connection == 1, TO_STRING(destination.ip))),
+                        ports = VALUES(CASE(is_connection == 1, destination.port)),
+                        connections = SUM(is_connection), notable = MAX(notable)
                       BY destination_name
                     | EVAL ips = MV_SLICE(MV_SORT(ips), 0, 2), ports = MV_SLICE(MV_SORT(ports), 0, 2)
                     | SORT first_seen ASC
                     | LIMIT {{ consts.max_tree_destinations }}
-                    | KEEP destination_name, first_seen, events, processes, ips, ports
+                    | KEEP destination_name, first_seen, events, processes, ips, ports, connections, notable
                   params:
                     - "{{ foreach.item.host_id }}"
                     - "{{ steps.set_tree_root.output.anchor_time }}"
@@ -877,8 +901,11 @@ steps:
               # path: persistence (launch agents and daemons, login items,
               # shell profiles), credential store (keychains, browser
               # profiles, wallets), payload or archive, and staging (/tmp,
-              # /Users/Shared). A query that returned its row limit is listed
-              # as a collection gap. Hashes of processes without a trusted
+              # /Users/Shared). A path whose only action is deletion keeps its
+              # label with "(deleted)" and is not counted. Only follow-on
+              # destinations that are notable and have a connection event are
+              # counted. A query that returned its row limit is listed as a
+              # collection gap. Hashes of processes without a trusted
               # signature feed the fleet hash pivot.
               - name: summarize_host
                 type: data.parseJson
@@ -993,20 +1020,28 @@ steps:
                     {%- elsif lower contains "/tmp/" or lower contains "/users/shared/" -%}
                       {%- assign category = "staging" -%}
                     {%- endif -%}
-                    {%- case category -%}
-                      {%- when "persistence" -%}{%- assign persistence_count = persistence_count | plus: 1 -%}
-                      {%- when "credential store" -%}{%- assign credential_count = credential_count | plus: 1 -%}
-                      {%- when "payload or archive" -%}{%- assign payload_count = payload_count | plus: 1 -%}
-                      {%- when "staging" -%}{%- assign staging_count = staging_count | plus: 1 -%}
-                    {%- endcase -%}
+                    {%- assign actions = f[2] | join: ", " | append: "" -%}
+                    {%- assign other_actions = actions | remove: "deletion" | remove: "," | strip -%}
+                    {%- assign deleted_only = false -%}
+                    {%- if actions != "" and other_actions == "" -%}{%- assign deleted_only = true -%}{%- endif -%}
+                    {%- unless deleted_only -%}
+                      {%- case category -%}
+                        {%- when "persistence" -%}{%- assign persistence_count = persistence_count | plus: 1 -%}
+                        {%- when "credential store" -%}{%- assign credential_count = credential_count | plus: 1 -%}
+                        {%- when "payload or archive" -%}{%- assign payload_count = payload_count | plus: 1 -%}
+                        {%- when "staging" -%}{%- assign staging_count = staging_count | plus: 1 -%}
+                      {%- endcase -%}
+                    {%- endunless -%}
+                    {%- assign label = category -%}
+                    {%- if deleted_only and category != "" -%}{%- assign label = category | append: " (deleted)" -%}{%- endif -%}
                     {%- assign fpath = path | replace: "|", "/" | replace: "`", "'" | truncate: 160 -%}
-                    {%- capture line -%}| {{ f[1] | append: "" | slice: 11, 8 }} | `{{ fpath }}` | {% if category == "" %}other{% else %}**{{ category }}**{% endif %} | {{ f[2] | join: ", " | replace: "|", "/" }} | {{ f[3] | join: ", " | replace: "|", "/" }} |{%- endcapture -%}
+                    {%- capture line -%}| {{ f[1] | append: "" | slice: 11, 8 }} | `{{ fpath }}` | {% if category == "" %}other{% else %}**{{ label }}**{% endif %} | {{ actions | replace: "|", "/" }} | {{ f[3] | join: ", " | replace: "|", "/" }} |{%- endcapture -%}
                     {%- if category == "" -%}
                       {%- assign file_other = file_other | push: line -%}
                     {%- else -%}
                       {%- assign file_hot = file_hot | push: line -%}
                       {%- if file_json.size < max_rows -%}
-                        {%- capture j -%}{"path":{{ fpath | json }},"category":{{ category | json }},"time":{{ f[1] | append: "" | json }},"processes":{{ f[3] | join: ", " | json }}}{%- endcapture -%}
+                        {%- capture j -%}{"path":{{ fpath | json }},"category":{{ category | json }},"actions":{{ actions | json }},"deleted_only":{{ deleted_only }},"time":{{ f[1] | append: "" | json }},"processes":{{ f[3] | join: ", " | json }}}{%- endcapture -%}
                         {%- assign file_json = file_json | push: j -%}
                       {%- endif -%}
                     {%- endif -%}
@@ -1016,15 +1051,24 @@ steps:
                   {%- assign net_lines = "" | split: "" -%}
                   {%- assign net_json = "" | split: "" -%}
                   {%- assign follow_domains = "" | split: "" -%}
-                  {%- assign follow_on_count = steps.find_tree_network.output.values | size -%}
+                  {%- assign dest_total = steps.find_tree_network.output.values | size -%}
+                  {%- assign follow_on_count = 0 -%}
+                  {%- for n in steps.find_tree_network.output.values -%}
+                    {%- assign n_connections = n[6] | default: 0 | plus: 0 -%}
+                    {%- assign n_notable = n[7] | default: 0 | plus: 0 -%}
+                    {%- if n_connections > 0 and n_notable == 1 -%}{%- assign follow_on_count = follow_on_count | plus: 1 -%}{%- endif -%}
+                  {%- endfor -%}
                   {%- for n in steps.find_tree_network.output.values limit: max_rows -%}
                     {%- assign dest = n[0] | default: "" | append: "" | replace: "|", "/" | replace: "`", "'" -%}
-                    {%- capture line -%}| {{ n[1] | append: "" | slice: 11, 8 }} | `{{ dest }}` | {{ n[4] | join: ", " }} | {{ n[5] | join: ", " }} | {{ n[3] | join: ", " | replace: "|", "/" }} | {{ n[2] }} |{%- endcapture -%}
+                    {%- assign n_connections = n[6] | default: 0 | plus: 0 -%}
+                    {%- assign n_notable = n[7] | default: 0 | plus: 0 -%}
+                    {%- capture n_type -%}{% if n_connections > 0 %}connection{% else %}DNS lookup only{% endif %}{% if n_notable == 0 %}, common or private{% endif %}{%- endcapture -%}
+                    {%- capture line -%}| {{ n[1] | append: "" | slice: 11, 8 }} | `{{ dest }}` | {{ n_type }} | {{ n[4] | join: ", " }} | {{ n[5] | join: ", " }} | {{ n[3] | join: ", " | replace: "|", "/" }} | {{ n[2] }} |{%- endcapture -%}
                     {%- assign net_lines = net_lines | push: line -%}
-                    {%- capture j -%}{"destination":{{ dest | json }},"first_seen":{{ n[1] | append: "" | json }},"events":{{ n[2] | default: 0 }},"processes":{{ n[3] | join: ", " | json }},"ips":{{ n[4] | join: ", " | json }}}{%- endcapture -%}
+                    {%- capture j -%}{"destination":{{ dest | json }},"first_seen":{{ n[1] | append: "" | json }},"events":{{ n[2] | default: 0 }},"connection_events":{{ n_connections }},"dns_lookup_only":{% if n_connections > 0 %}false{% else %}true{% endif %},"common_or_private":{% if n_notable == 0 %}true{% else %}false{% endif %},"processes":{{ n[3] | join: ", " | json }},"ips":{{ n[4] | join: ", " | json }}}{%- endcapture -%}
                     {%- assign net_json = net_json | push: j -%}
                     {%- assign digits_removed = dest | remove: "0" | remove: "1" | remove: "2" | remove: "3" | remove: "4" | remove: "5" | remove: "6" | remove: "7" | remove: "8" | remove: "9" | remove: "." -%}
-                    {%- unless digits_removed == "" or dest contains ":" -%}
+                    {%- unless digits_removed == "" or dest contains ":" or n_notable == 0 -%}
                       {%- assign follow_domains = follow_domains | push: dest -%}
                     {%- endunless -%}
                   {%- endfor -%}
@@ -1085,7 +1129,7 @@ steps:
               query: |
                 FROM {{ consts.process_events_index }}
                 | WHERE @timestamp >= NOW() - {{ steps.set_indicator.output.lookback_days }} days
-                    AND MV_CONTAINS(?1, process.hash.sha256)
+                    AND process.hash.sha256 IS NOT NULL AND MV_CONTAINS(?1, process.hash.sha256)
                     AND host.id IS NOT NULL
                 | STATS hosts = COUNT_DISTINCT(host.id), first_run = MIN(@timestamp) BY process.hash.sha256
                 | LIMIT 100
@@ -1135,7 +1179,7 @@ steps:
               query: |
                 FROM {{ consts.process_events_index }}
                 | WHERE @timestamp >= NOW() - {{ steps.set_indicator.output.lookback_days }} days
-                    AND MV_CONTAINS(?1, process.hash.sha256)
+                    AND process.hash.sha256 IS NOT NULL AND MV_CONTAINS(?1, process.hash.sha256)
                     AND host.id IS NOT NULL
                 | STATS host_name = MIN(host.name), os = MIN(host.os.type), first_run = MIN(@timestamp),
                     hashes = VALUES(process.hash.sha256), names = VALUES(process.name),
@@ -1359,7 +1403,9 @@ steps:
 
           # Alerts on the in-scope hosts or about the indicator. An alert whose
           # process or parent is in an investigated tree, or that carries the
-          # indicator, is attached to the case. Other alerts on in-scope hosts
+          # indicator, is attached to the case. The command line must hold
+          # the indicator as a whole host name or address, so evil.example
+          # does not match notevil.example or sub.evil.example. Other alerts on in-scope hosts
           # since an hour before first contact are listed as context only.
           - name: build_alert_context
             type: data.parseJson
@@ -1384,10 +1430,10 @@ steps:
                 | EVAL alert_time = COALESCE(kibana.alert.original_time, @timestamp)
                 | WHERE alert_time >= NOW() - {{ steps.set_indicator.output.lookback_days }} days
                 | EVAL in_tree = MV_INTERSECTION(?2, process.entity_id) IS NOT NULL OR MV_INTERSECTION(?2, process.parent.entity_id) IS NOT NULL,
-                    has_indicator = TO_LOWER(process.command_line) LIKE "*{{ steps.set_indicator.output.indicator }}*"
+                    has_indicator = TO_LOWER(process.command_line) RLIKE """(.*[^a-z0-9.\-])?{{ steps.set_indicator.output.indicator | replace: '.', '\\.' }}([^a-z0-9.\-].*)?"""
                       {% if steps.set_indicator.output.kind == "ip" %}OR destination.ip == TO_IP(?3){% else %}OR dns.question.name == ?3 OR destination.domain == ?3{% endif %}
                 | WHERE COALESCE(in_tree, false) OR COALESCE(has_indicator, false)
-                    OR (MV_CONTAINS(?1, host.id) AND alert_time >= COALESCE(TO_DATETIME(?4), NOW()) - 1 hour)
+                    OR (host.id IS NOT NULL AND MV_CONTAINS(?1, host.id) AND alert_time >= COALESCE(TO_DATETIME(?4), NOW()) - 1 hour)
                 | EVAL correlation = CASE(COALESCE(in_tree, false), "process_tree", COALESCE(has_indicator, false), "indicator", "host_activity"),
                     rule_name = COALESCE(rule.name, kibana.alert.rule.name)
                 | SORT alert_time ASC
@@ -1512,7 +1558,7 @@ steps:
               {%- if scope.connection_check == "failed" -%}{%- assign gaps = gaps | push: "the connection query failed, so hosts with a connection cannot be told apart from hosts with a DNS lookup only" -%}{%- endif -%}
               {%- for g in steps.plan_payload_scope.output.gaps -%}{%- assign gaps = gaps | push: g -%}{%- endfor -%}
               {%- if scope.investigate.size == 0 -%}{%- assign gaps = gaps | push: "no new host was investigated in this run, so no payload hash was searched" -%}{%- endif -%}
-              {"evidence":{"indicator":{{ ind.indicator | json }},"kind":{{ ind.kind | json }},"urls":{{ ind.urls | json }},"lookback_days":{{ ind.lookback_days }},"alerting_alerts":[{{ triggers | join: "," }}],"scope":{"id":"S1","hosts_that_contacted_it":{{ scope.total_hosts }},"hosts_with_connection":{% if scope.connection_check == "ok" %}{{ scope.connected_hosts }}{% else %}null{% endif %},"hosts_with_dns_lookup_only":{% if scope.connection_check == "ok" %}{{ scope.lookup_only_hosts }}{% else %}null{% endif %},"hosts_with_connection_names":{{ scope.connected_names | json }},"macos_hosts":{{ scope.mac_hosts }},"first_host":{{ scope.first_host | json }},"first_contact":{{ scope.first_seen | json }},"last_contact":{{ scope.last_seen | json }},"destination_ips":{{ scope.dest_ips | json }},"hosts":{{ scope.host_names | slice: 0, 20 | json }}},"host_investigations":[{% for e in variables.host_evidence %}{% unless forloop.first %},{% endunless %}{"id":"H{{ forloop.index }}","host":{{ e.host_name | json }},"anchor":{{ e.anchor | json }},"alert_rule":{{ e.alert_rule | json }},"anchor_time":{{ e.anchor_time | json }},"anchor_process":{{ e.anchor_process | json }},"first_contact_time":{{ e.first_contact_time | json }},"first_contact_process":{{ e.contact_process | json }},"user":{{ e.user | json }},"command_line":{{ e.command_line | json }},"parent":{{ e.parent_name | json }},"parent_command_line":{{ e.parent_command_line | json }},"process_count":{{ e.process_count }},"untrusted_signature_count":{{ e.unsigned_count }},"file_count":{{ e.file_count }},"persistence_files":{{ e.persistence_count }},"credential_store_files":{{ e.credential_count }},"payload_or_archive_files":{{ e.payload_count }},"staging_files":{{ e.staging_count }},"processes":{{ e.processes | json }},"labeled_files":{{ e.labeled_files | json }},"follow_on_connections":{{ e.follow_on | json }},"untrusted_hashes":{{ e.untrusted_hashes | json }}}{% endfor %}],"payload_pivot":{"hashes":[{{ hashes | join: "," }}],"in_scope_hosts_that_ran_it":{{ steps.plan_payload_scope.output.in_scope | json }},"hosts_without_indicator_contact":{{ steps.plan_payload_scope.output.count }},"hosts":[{{ others | join: "," }}]},"related_alerts":{"attached":{{ steps.plan_alerts.output.attach_count }},"alerting":{{ steps.plan_alerts.output.trigger_count }},"process_tree":{{ steps.plan_alerts.output.tree_count }},"indicator":{{ steps.plan_alerts.output.indicator_count }},"context_only":{{ steps.plan_alerts.output.context_count }},"rows":{{ steps.plan_alerts.output.ai_rows | json }}},"virustotal":{"enabled":{{ vt.enabled }},"lookups":[{% for r in variables.vt_results %}{% unless forloop.first %},{% endunless %}{"id":"V{{ forloop.index }}","kind":{{ r.kind | json }},"value":{{ r.value | json }},"source":{{ r.source | json }},"tier":{{ r.tier | json }},"malicious":{{ r.malicious }},"suspicious":{{ r.suspicious }},"engines":{{ r.engines }},"detail":{{ r.detail | json }}}{% endfor %}]},"coverage_gaps":{"id":"C1","gaps":{{ gaps | json }}}},"legend":{{ legend | json }}}
+              {"evidence":{"indicator":{{ ind.indicator | json }},"kind":{{ ind.kind | json }},"urls":{{ ind.urls | json }},"lookback_days":{{ ind.lookback_days }},"alerting_alerts":[{{ triggers | join: "," }}],"scope":{"id":"S1","hosts_that_contacted_it":{{ scope.total_hosts }},"hosts_with_connection":{% if scope.connection_check == "ok" %}{{ scope.connected_hosts }}{% else %}null{% endif %},"hosts_with_dns_lookup_only":{% if scope.connection_check == "ok" %}{{ scope.lookup_only_hosts }}{% else %}null{% endif %},"hosts_with_connection_names":{{ scope.connected_names | json }},"macos_hosts":{{ scope.mac_hosts }},"first_host":{{ scope.first_host | json }},"first_contact":{{ scope.first_seen | json }},"last_contact":{{ scope.last_seen | json }},"destination_ips":{{ scope.dest_ips | json }},"hosts":{{ scope.host_names | slice: 0, 20 | json }}},"host_investigations":[{% for e in variables.host_evidence %}{% unless forloop.first %},{% endunless %}{"id":"H{{ forloop.index }}","host":{{ e.host_name | json }},"anchor":{{ e.anchor | json }},"alert_rule":{{ e.alert_rule | json }},"anchor_time":{{ e.anchor_time | json }},"anchor_process":{{ e.anchor_process | json }},"first_contact_time":{{ e.first_contact_time | json }},"first_contact_process":{{ e.contact_process | json }},"user":{{ e.user | json }},"command_line":{{ e.command_line | json }},"parent":{{ e.parent_name | json }},"parent_command_line":{{ e.parent_command_line | json }},"process_count":{{ e.process_count }},"untrusted_signature_count":{{ e.unsigned_count }},"file_count":{{ e.file_count }},"persistence_files":{{ e.persistence_count }},"credential_store_files":{{ e.credential_count }},"payload_or_archive_files":{{ e.payload_count }},"staging_files":{{ e.staging_count }},"processes":{{ e.processes | json }},"labeled_files":{{ e.labeled_files | json }},"follow_on_destinations":{{ e.follow_on | json }},"untrusted_hashes":{{ e.untrusted_hashes | json }}}{% endfor %}],"payload_pivot":{"hashes":[{{ hashes | join: "," }}],"in_scope_hosts_that_ran_it":{{ steps.plan_payload_scope.output.in_scope | json }},"hosts_without_indicator_contact":{{ steps.plan_payload_scope.output.count }},"hosts":[{{ others | join: "," }}]},"related_alerts":{"attached":{{ steps.plan_alerts.output.attach_count }},"alerting":{{ steps.plan_alerts.output.trigger_count }},"process_tree":{{ steps.plan_alerts.output.tree_count }},"indicator":{{ steps.plan_alerts.output.indicator_count }},"context_only":{{ steps.plan_alerts.output.context_count }},"rows":{{ steps.plan_alerts.output.ai_rows | json }}},"virustotal":{"enabled":{{ vt.enabled }},"lookups":[{% for r in variables.vt_results %}{% unless forloop.first %},{% endunless %}{"id":"V{{ forloop.index }}","kind":{{ r.kind | json }},"value":{{ r.value | json }},"source":{{ r.source | json }},"tier":{{ r.tier | json }},"malicious":{{ r.malicious }},"suspicious":{{ r.suspicious }},"engines":{{ r.engines }},"detail":{{ r.detail | json }}}{% endfor %}]},"coverage_gaps":{"id":"C1","gaps":{{ gaps | json }}}},"legend":{{ legend | json }}}
 
           - name: when_ai_requested
             type: if
@@ -1535,6 +1581,7 @@ steps:
                     - A host that contacted the indicator is exposed, not confirmed compromised. Call a host compromised only when process, file, or follow-on network evidence supports it, and cite that evidence.
                     - A host with a DNS lookup only resolved the name; that alone does not show a download. scope.hosts_with_connection counts hosts with a connection to the domain or an address it resolved to, and is null when it could not be checked.
                     - A host investigation with anchor "alert" starts at the alerting process; one with anchor "first_contact" starts at the first process that contacted the indicator.
+                    - In follow_on_destinations, an entry with dns_lookup_only true was only resolved, not connected to, and one with common_or_private true is a common service or a private address. In labeled_files, an entry with deleted_only true was removed, not written.
                     - payload_pivot.hosts ran an unsigned binary from an investigated tree without contacting the indicator. Treat them as likely affected through another delivery path. A hash marked common ran on many hosts and is probably ordinary software.
                     - VirusTotal tiers: strongly_flagged is 5 or more malicious verdicts, weakly_flagged is any malicious or suspicious verdict and is not proof of malice, no_detections and not_found do not show that something is benign.
                     - State a download, callback, or exfiltration as completed only when a connection or file event shows it. Command lines show intent, not completion.
@@ -1607,9 +1654,12 @@ steps:
               {%- endif -%}
 
           # Builds the case title, severity, tags, description, the comment for
-          # a later alert, and the observables. Affected hosts are the
-          # hosts with a connection (every host in scope when that could not be
-          # checked) plus the hosts that ran the payload without contact.
+          # a later alert, and the observables. Investigated hosts get a
+          # hostname observable before the other hosts in scope, because
+          # plan_scope reads hostname observables to skip hosts already on the
+          # case. Affected hosts are the hosts with a connection (every host in
+          # scope when that could not be checked) plus the hosts that ran the
+          # payload without contact.
           # Severity is critical at consts.critical_host_count affected hosts,
           # on persistence across two or more hosts, on a critical alerting or
           # correlated alert, on a strongly flagged VirusTotal hash, or on a
@@ -1618,7 +1668,10 @@ steps:
           # process, follow-on connection, alerting or correlated alert, or
           # strongly flagged VirusTotal result. It is low only for a
           # high-confidence benign assessment with none of those findings,
-          # and medium otherwise.
+          # and medium otherwise. On a later alert, the open case is raised
+          # to that severity but never lowered, and its ai-disposition: tag
+          # is replaced when a new assessment completed; its other tags are
+          # kept.
           - name: build_case
             type: data.parseJson
             source: |
@@ -1663,9 +1716,9 @@ steps:
               {%- for t in ind.triggers -%}{%- unless alert_hosts contains t.host_name -%}{%- assign alert_hosts = alert_hosts | push: t.host_name -%}{%- endunless -%}{%- endfor -%}
               {%- capture trigger_lines -%}{% for t in ind.triggers %}{% unless forloop.first %}<br>{% endunless %}{{ t.rule_name | replace: "|", "/" }} ({{ t.severity }}) on {{ t.host_name | replace: "|", "/" }} at {{ t.time | slice: 0, 16 | replace: "T", " " }} UTC, process {{ t.name | replace: "|", "/" }}{% endfor %}{%- endcapture -%}
               {%- capture vt_text -%}{% if vt.enabled == false %}not set up{% elsif vt.count == 0 %}nothing looked up{% else %}{{ vt.strong }} strongly flagged, {{ vt.weak }} weakly flagged of {{ vt.count }} lookup(s){% if vt.failed > 0 %}, {{ vt.failed }} failed{% endif %}{% endif %}{%- endcapture -%}
-              {%- capture headline -%}{% if ind.triggers.size > 0 %}Started by **{{ ind.triggers.size }} alert(s)** on {{ alert_hosts | join: ", " | replace: "|", "/" }}. {% endif %}**{{ scope.total_hosts }}{% if scope.total_hosts >= 1000 %} or more{% endif %} host(s)** contacted `{{ ind.indicator }}` in the last {{ ind.lookback_days }} days{% if conn_text != "" %} ({{ conn_text }}){% endif %}{% if scope.total_hosts > 0 %}, first **{{ scope.first_host }}** at {{ first_fmt }} UTC{% endif %}.{% if pivot.count > 0 %} **{{ pivot.count }}** more host(s) ran the same unsigned binary without contacting it.{% endif %}{% if evidence.size > 0 %} On the {{ evidence.size }} host(s) investigated: **{{ unsigned }}** process(es) without a trusted signature, **{{ persistence }}** persistence file(s), **{{ follow_on }}** follow-on destination(s).{% endif %} **{{ alerts.correlated_count }}** correlated alert(s).{% if vt.strong > 0 %} VirusTotal strongly flags **{{ vt.strong }}** of the looked-up items.{% endif %}{%- endcapture -%}
+              {%- capture headline -%}{% if ind.triggers.size > 0 %}Started by **{{ ind.triggers.size }} alert(s)** on {{ alert_hosts | join: ", " | replace: "|", "/" }}. {% endif %}**{{ scope.total_hosts }}{% if scope.total_hosts >= 1000 %} or more{% endif %} host(s)** contacted `{{ ind.indicator }}` in the last {{ ind.lookback_days }} days{% if conn_text != "" %} ({{ conn_text }}){% endif %}{% if scope.total_hosts > 0 %}, first **{{ scope.first_host }}** at {{ first_fmt }} UTC{% endif %}.{% if pivot.count > 0 %} **{{ pivot.count }}** more host(s) ran the same unsigned binary without contacting it.{% endif %}{% if evidence.size > 0 %} On the {{ evidence.size }} host(s) investigated: **{{ unsigned }}** process(es) without a trusted signature, **{{ persistence }}** persistence file(s), **{{ follow_on }}** follow-on connection(s).{% endif %} **{{ alerts.correlated_count }}** correlated alert(s).{% if vt.strong > 0 %} VirusTotal strongly flags **{{ vt.strong }}** of the looked-up items.{% endif %}{%- endcapture -%}
 
-              {%- capture summary_table -%}| Field | Value |{{ nl }}|---|---|{{ nl }}| **Indicator** | `{{ ind.indicator }}` ({{ ind.kind }}) |{{ nl }}| **URL** | {% if ind.urls.size > 0 %}`{{ ind.urls | join: "`, `" }}`{% else %}none, read from the alerting process tree{% endif %} |{{ nl }}{% if ind.triggers.size > 0 %}| **Alerting alerts** | {{ trigger_lines }} |{{ nl }}{% endif %}| **Hosts that contacted it** | {{ scope.total_hosts }}{% if scope.total_hosts >= 1000 %} or more{% endif %} ({{ scope.mac_hosts }} macOS){% if conn_text != "" %}; {{ conn_text }}{% endif %} |{{ nl }}| **Same payload, no contact** | {% if pivot.hash_count == 0 %}not searched, no unsigned binary in the trees investigated in this run{% elsif steps.plan_payload_hashes.output.failed %}not checked, the query failed{% else %}{{ pivot.count }} host(s) from {{ pivot.hash_count }} unsigned hash(es){% if pivot.in_scope.size > 0 %}; {{ pivot.in_scope.size }} host(s) in scope also ran one{% endif %}{% endif %} |{{ nl }}| **First contact** | {% if scope.total_hosts > 0 %}{{ first_fmt }} UTC on {{ scope.first_host | replace: "|", "/" }}{% else %}none in the search window{% endif %} |{{ nl }}| **Last contact** | {% if scope.total_hosts > 0 %}{{ last_fmt }} UTC{% else %}none{% endif %} |{{ nl }}| **Destination IPs** | {% if scope.dest_ips.size > 0 %}`{{ scope.dest_ips | join: "`, `" }}`{% else %}none recorded{% endif %} |{{ nl }}| **Investigated hosts** | {% if evidence.size > 0 %}{{ scope.investigate_names | join: ", " | replace: "|", "/" }}{% else %}none new in this run{% endif %} |{{ nl }}| **Findings on investigated hosts** | {{ unsigned }} untrusted process(es), {{ persistence }} persistence, {{ credential }} credential store, {{ payload }} payload or archive, {{ staging }} staging file(s), {{ follow_on }} follow-on destination(s) |{{ nl }}| **Related alerts** | {% if alerts.failed %}query failed: {{ alerts.error | truncate: 120 | replace: "|", "/" }}{% else %}{% if alerts.trigger_count > 0 %}{{ alerts.trigger_count }} started this run, {% endif %}{{ alerts.correlated_count }} correlated ({{ alerts.tree_count }} process tree, {{ alerts.indicator_count }} indicator), {{ alerts.attach_count }} attached; {{ alerts.context_count }} more on the same hosts for context{% endif %} |{{ nl }}| **VirusTotal** | {{ vt_text }} |{{ nl }}| **Searched** | `{{ consts.network_events_index }}` and alerts, last {{ ind.lookback_days }} days |{%- endcapture -%}
+              {%- capture summary_table -%}| Field | Value |{{ nl }}|---|---|{{ nl }}| **Indicator** | `{{ ind.indicator }}` ({{ ind.kind }}) |{{ nl }}| **URL** | {% if ind.urls.size > 0 %}`{{ ind.urls | join: "`, `" }}`{% else %}none, read from the alerting process tree{% endif %} |{{ nl }}{% if ind.triggers.size > 0 %}| **Alerting alerts** | {{ trigger_lines }} |{{ nl }}{% endif %}| **Hosts that contacted it** | {{ scope.total_hosts }}{% if scope.total_hosts >= 1000 %} or more{% endif %} ({{ scope.mac_hosts }} macOS){% if conn_text != "" %}; {{ conn_text }}{% endif %} |{{ nl }}| **Same payload, no contact** | {% if pivot.hash_count == 0 %}not searched, no unsigned binary in the trees investigated in this run{% elsif steps.plan_payload_hashes.output.failed %}not checked, the query failed{% else %}{{ pivot.count }} host(s) from {{ pivot.hash_count }} unsigned hash(es){% if pivot.in_scope.size > 0 %}; {{ pivot.in_scope.size }} host(s) in scope also ran one{% endif %}{% endif %} |{{ nl }}| **First contact** | {% if scope.total_hosts > 0 %}{{ first_fmt }} UTC on {{ scope.first_host | replace: "|", "/" }}{% else %}none in the search window{% endif %} |{{ nl }}| **Last contact** | {% if scope.total_hosts > 0 %}{{ last_fmt }} UTC{% else %}none{% endif %} |{{ nl }}| **Destination IPs** | {% if scope.dest_ips.size > 0 %}`{{ scope.dest_ips | join: "`, `" }}`{% else %}none recorded{% endif %} |{{ nl }}| **Investigated hosts** | {% if evidence.size > 0 %}{{ scope.investigate_names | join: ", " | replace: "|", "/" }}{% else %}none new in this run{% endif %} |{{ nl }}| **Findings on investigated hosts** | {{ unsigned }} untrusted process(es), {{ persistence }} persistence, {{ credential }} credential store, {{ payload }} payload or archive, {{ staging }} staging file(s), {{ follow_on }} follow-on connection(s) |{{ nl }}| **Related alerts** | {% if alerts.failed %}query failed: {{ alerts.error | truncate: 120 | replace: "|", "/" }}{% else %}{% if alerts.trigger_count > 0 %}{{ alerts.trigger_count }} started this run, {% endif %}{{ alerts.correlated_count }} correlated ({{ alerts.tree_count }} process tree, {{ alerts.indicator_count }} indicator), {{ alerts.attach_count }} attached; {{ alerts.context_count }} more on the same hosts for context{% endif %} |{{ nl }}| **VirusTotal** | {{ vt_text }} |{{ nl }}| **Searched** | `{{ consts.network_events_index }}` and alerts, last {{ ind.lookback_days }} days |{%- endcapture -%}
 
               {%- capture ai_section -%}{% if ai.status == "completed" %}## AI assessment{{ nl }}{{ nl }}**Disposition:** {{ d.disposition | capitalize }} · **Confidence:** {{ d.confidence }}{% if d.compromised_hosts.size > 0 %} · **Likely compromised:** {{ d.compromised_hosts | join: ", " }}{% endif %}{{ nl }}{{ nl }}{{ d.summary }}{{ nl }}{{ nl }}**Why:** {{ d.rationale }}{% if d.attack_chain.size > 0 %}{{ nl }}{{ nl }}### Attack chain{{ nl }}{% for s in d.attack_chain %}{{ nl }}{{ forloop.index }}. **{{ s.stage }}**: {{ s.finding }} _Evidence: {{ s.evidence }}_{% endfor %}{% endif %}{% if d.recommended_actions.size > 0 %}{{ nl }}{{ nl }}### Recommended actions{{ nl }}{% for r in d.recommended_actions %}{{ nl }}- {{ r }}{% endfor %}{% endif %}{% if d.uncertainties.size > 0 %}{{ nl }}{{ nl }}### Uncertainties{{ nl }}{% for u in d.uncertainties %}{{ nl }}- {{ u }}{% endfor %}{% endif %}{{ nl }}{{ nl }}**Evidence ids:** {{ steps.build_ai_manifest.output.legend | join: " · " }}.{{ nl }}{{ nl }}_Written by Agent Builder agent `{{ consts.agent_id }}` from the evidence below. Verify before acting._{% elsif ai.status == "failed" %}## AI assessment{{ nl }}{{ nl }}Not available: {{ ai.error | truncate: 300 }}{% endif %}{%- endcapture -%}
 
@@ -1708,6 +1761,14 @@ steps:
                 {%- capture entry -%}{"typeKey":{{ type | json }},"value":{{ ind.indicator | json }},"description":"Indicator scoped by the macOS ClickFix Investigation workflow"}{%- endcapture -%}
                 {%- assign observables = observables | push: entry -%}{%- assign known = known | push: key -%}
               {%- endunless -%}
+              {%- for name in scope.investigate_names -%}
+                {%- assign key = "observable-type-hostname|" | append: name | downcase -%}
+                {%- unless known contains key or observables.size >= room -%}
+                  {%- capture entry -%}{"typeKey":"observable-type-hostname","value":{{ name | json }},"description":"Investigated by the macOS ClickFix Investigation workflow; see its host investigation comment"}{%- endcapture -%}
+                  {%- assign observables = observables | push: entry -%}{%- assign known = known | push: key -%}
+                  {%- assign hosts_added = hosts_added | plus: 1 -%}
+                {%- endunless -%}
+              {%- endfor -%}
               {%- for url in ind.urls -%}
                 {%- assign key = "observable-type-url|" | append: url | downcase -%}
                 {%- unless url == "" or known contains key or observables.size >= room -%}
@@ -1742,7 +1803,34 @@ steps:
               {%- assign tags = "" | split: "" -%}
               {%- assign tags = tags | push: "macos-clickfix-investigation" | push: ind.tag -%}
               {%- if ai.status == "completed" -%}{%- assign t = "ai-disposition:" | append: d.disposition -%}{%- assign tags = tags | push: t -%}{%- endif -%}
-              {"title":{{ ind.title | json }},"severity":{{ severity | json }},"tags":{{ tags | json }},"description":{{ description | slice: 0, 29000 | json }},"update_comment":{{ update_comment | slice: 0, 29000 | json }},"observables":[{{ observables | join: "," }}],"observable_count":{{ observables.size }},"hosts_added":{{ hosts_added }}}
+              {%- assign case_severity = severity -%}
+              {%- assign case_update = "no" -%}
+              {%- assign update_tags = tags -%}
+              {%- if scope.state == "update" -%}
+                {%- assign existing = steps.find_case.output.cases[0] -%}
+                {%- assign old_severity = existing.severity | default: "low" | append: "" -%}
+                {%- assign old_rank = 1 -%}{%- assign new_rank = 1 -%}
+                {%- case old_severity -%}{%- when "medium" -%}{%- assign old_rank = 2 -%}{%- when "high" -%}{%- assign old_rank = 3 -%}{%- when "critical" -%}{%- assign old_rank = 4 -%}{%- endcase -%}
+                {%- case severity -%}{%- when "medium" -%}{%- assign new_rank = 2 -%}{%- when "high" -%}{%- assign new_rank = 3 -%}{%- when "critical" -%}{%- assign new_rank = 4 -%}{%- endcase -%}
+                {%- if new_rank > old_rank -%}
+                  {%- assign case_update = "yes" -%}
+                {%- else -%}
+                  {%- assign case_severity = old_severity -%}
+                {%- endif -%}
+                {%- assign update_tags = "" | split: "" -%}
+                {%- for t in existing.tags -%}
+                  {%- assign prefix = t | append: "" | slice: 0, 15 -%}
+                  {%- assign stale = false -%}
+                  {%- if prefix == "ai-disposition:" and ai.status == "completed" -%}
+                    {%- unless tags contains t -%}{%- assign stale = true -%}{%- assign case_update = "yes" -%}{%- endunless -%}
+                  {%- endif -%}
+                  {%- unless stale or update_tags contains t -%}{%- assign update_tags = update_tags | push: t -%}{%- endunless -%}
+                {%- endfor -%}
+                {%- for t in tags -%}
+                  {%- unless update_tags contains t -%}{%- assign update_tags = update_tags | push: t -%}{%- assign case_update = "yes" -%}{%- endunless -%}
+                {%- endfor -%}
+              {%- endif -%}
+              {"title":{{ ind.title | json }},"severity":{{ severity | json }},"case_severity":{{ case_severity | json }},"case_update":{{ case_update | json }},"update_tags":{{ update_tags | json }},"tags":{{ tags | json }},"description":{{ description | slice: 0, 29000 | json }},"update_comment":{{ update_comment | slice: 0, 29000 | json }},"observables":[{{ observables | join: "," }}],"observable_count":{{ observables.size }},"hosts_added":{{ hosts_added }}}
 
           - name: create_case
             type: cases.createCase
@@ -1769,13 +1857,14 @@ steps:
               case_id: "{{ steps.set_case.output.case_id }}"
               comment: "{{ steps.build_case.output.update_comment }}"
 
-          # An alert that is already attached to the case is left as-is.
-          - name: attach_alerts
-            type: cases.addAlerts
-            if: "steps.plan_alerts.output.attach_count > 0"
+          - name: update_case
+            type: cases.updateCase
+            if: 'steps.build_case.output.case_update: "yes"'
             with:
               case_id: "{{ steps.set_case.output.case_id }}"
-              alerts: "${{ steps.plan_alerts.output.attach }}"
+              updates:
+                severity: "{{ steps.build_case.output.case_severity }}"
+                tags: "${{ steps.build_case.output.update_tags }}"
 
           - name: add_observables
             type: cases.addObservables
@@ -1795,6 +1884,17 @@ steps:
                 with:
                   case_id: "{{ steps.set_case.output.case_id }}"
                   comment: "{{ foreach.item.comment | slice: 0, 29000 }}"
+
+          # check_trigger_cases skips an alert that is already on the case, so
+          # alerts are attached only after the case steps above succeeded. A
+          # run that failed before this point can be run again for the same
+          # alert. An alert that is already attached is left as-is.
+          - name: attach_alerts
+            type: cases.addAlerts
+            if: "steps.plan_alerts.output.attach_count > 0"
+            with:
+              case_id: "{{ steps.set_case.output.case_id }}"
+              alerts: "${{ steps.plan_alerts.output.attach }}"
 
           # Blocking runs the Block IP or Domain on macOS Firewall (pf)
           # workflow in consts.block_workflow_id, on the in-scope Macs that have
@@ -1941,7 +2041,7 @@ steps:
           - name: log_case
             type: console
             with:
-              message: "{{ steps.set_indicator.output.indicator }}: case {% if steps.plan_scope.output.state == 'create' %}opened{% else %}updated{% endif %} with severity {{ steps.build_case.output.severity }}. {{ steps.plan_scope.output.total_hosts }} host(s) contacted it ({% if steps.plan_scope.output.connection_check == 'ok' %}{{ steps.plan_scope.output.connected_hosts }} connected{% else %}connections not checked{% endif %}), {{ variables.host_evidence | size }} investigated, {{ steps.plan_payload_scope.output.count }} more ran the payload without contact, {{ steps.plan_alerts.output.attach_count }} alert(s) attached ({{ steps.plan_alerts.output.trigger_count }} alerting), {{ steps.build_case.output.observable_count }} observable(s) added. VirusTotal: {% if steps.summarize_virustotal.output.enabled %}{{ steps.summarize_virustotal.output.strong }} strongly flagged of {{ steps.summarize_virustotal.output.count }}{% else %}not set up{% endif %}. AI assessment: {{ steps.normalize_ai.output.status }}{% if steps.normalize_ai.output.status == 'completed' %} ({{ steps.normalize_ai.output.decision.disposition }}, {{ steps.normalize_ai.output.decision.confidence }} confidence){% endif %}. Block: {% if steps.plan_block.output.ready != 'yes' %}{{ steps.plan_block.output.reason }}{% elsif steps.block_decision.output.block_approved != 'yes' %}offered, not approved{% elsif steps.build_block_report.output.failed %}failed: {{ steps.build_block_report.output.problem }}{% else %}submitted{% endif %}. {{ kibanaUrl }}/app/security/cases/{{ steps.set_case.output.case_id }}"
+              message: "{{ steps.set_indicator.output.indicator }}: case {% if steps.plan_scope.output.state == 'create' %}opened{% else %}updated{% endif %} with severity {{ steps.build_case.output.case_severity }}. {{ steps.plan_scope.output.total_hosts }} host(s) contacted it ({% if steps.plan_scope.output.connection_check == 'ok' %}{{ steps.plan_scope.output.connected_hosts }} connected{% else %}connections not checked{% endif %}), {{ variables.host_evidence | size }} investigated, {{ steps.plan_payload_scope.output.count }} more ran the payload without contact, {{ steps.plan_alerts.output.attach_count }} alert(s) attached ({{ steps.plan_alerts.output.trigger_count }} alerting), {{ steps.build_case.output.observable_count }} observable(s) added. VirusTotal: {% if steps.summarize_virustotal.output.enabled %}{{ steps.summarize_virustotal.output.strong }} strongly flagged of {{ steps.summarize_virustotal.output.count }}{% else %}not set up{% endif %}. AI assessment: {{ steps.normalize_ai.output.status }}{% if steps.normalize_ai.output.status == 'completed' %} ({{ steps.normalize_ai.output.decision.disposition }}, {{ steps.normalize_ai.output.decision.confidence }} confidence){% endif %}. Block: {% if steps.plan_block.output.ready != 'yes' %}{{ steps.plan_block.output.reason }}{% elsif steps.block_decision.output.block_approved != 'yes' %}offered, not approved{% elsif steps.build_block_report.output.failed %}failed: {{ steps.build_block_report.output.problem }}{% else %}submitted{% endif %}. {{ kibanaUrl }}/app/security/cases/{{ steps.set_case.output.case_id }}"
 
           - name: count_case
             type: data.set
