@@ -1,0 +1,880 @@
+template-metadata:
+  slug: block-macos-firewall
+  version: "1.0.0"
+  availability: ">=9.5.0"
+  name: "Block IP or Domain on macOS Firewall (pf)"
+  description: >-
+    Block or unblock an IP or domain on macOS with the packet filter (pf)
+    and /etc/hosts, through the Elastic Defend Execute response action, on
+    the alerting Mac or on every Mac after approval. Blocks can expire,
+    survive a reboot, and are never applied to private or protected
+    addresses. Requires Elastic Defend on macOS and a subscription that
+    includes the Execute response action.
+  solutions: [security]
+  categories: [response]
+  install:
+    form:
+      - name: protected-ips
+        label: "Addresses that must never be blocked"
+        description: >-
+          Comma-separated IP addresses the workflow refuses to block, such as
+          your Fleet Server, Elasticsearch, Kibana, DNS, proxy, and MDM
+          addresses. A Mac that blocks its Fleet Server or Elasticsearch
+          address loses contact with Elastic, and the block can then only be
+          removed on the Mac itself.
+        inputType: text
+        required: false
+        default: ""
+
+name: Block IP or Domain on macOS Firewall (pf)
+description: >
+  Requires Elastic Defend on macOS and permission to submit the Execute
+  response action. Blocks an IP or a domain (the target input, which the
+  workflow classifies) on macOS endpoints, or removes an earlier block
+  when action is unblock. An IP is blocked in both
+  directions with pf. A domain and its www. name are blocked as set by
+  consts.domain_block_method: in /etc/hosts (default), by their resolved
+  addresses in pf, or both. Run from a security alert, it blocks the
+  alert's domain or IP on the alerting Mac. agent_ids all targets every
+  macOS endpoint and waits for approval. Blocks last until unblocked, or
+  for duration_hours when it is above 0, are reloaded at boot, and are
+  never applied to private,
+  loopback, link-local, multicast, or consts.protected_ips addresses. Run
+  sh /etc/pf.anchors/<consts.pf_name>.sh status on a Mac to list its blocks.
+  Another workflow can run this one with workflow.execute and read the
+  workflow.output result.
+enabled: true
+tags:
+  - security
+  - elastic-defend
+  - response
+  - macos-pf
+
+triggers:
+  - type: alert
+  - type: manual
+    inputs:
+      - name: action
+        type: string
+        required: false
+        default: "block"
+        description: >-
+          block or unblock. unblock removes an earlier block of the same IP
+          or domain, including the addresses blocked for that domain.
+      - name: target
+        type: string
+        required: false
+        default: ""
+        description: >-
+          One IPv4 or IPv6 address, or one domain name (blocked together
+          with its www. name). The workflow detects which it is. Leave
+          empty to use the alert's dns.question.name or destination.domain,
+          or its source.ip or destination.ip when the alert has no domain.
+      - name: agent_ids
+        type: string
+        required: false
+        default: ""
+        description: >-
+          Which Macs get the block: one Elastic Agent ID, several
+          comma-separated IDs, or all for every macOS Elastic Defend
+          endpoint seen recently (the run waits for an analyst to approve
+          it first). Leave empty to use the alert's agent.id, or every Mac
+          when consts.default_scope is all.
+      - name: duration_hours
+        type: string
+        required: false
+        default: "0"
+        description: >-
+          Hours the block stays in place, counted from this run. 0 keeps it
+          until it is unblocked. Leave empty to use
+          consts.default_duration_hours. Ignored by unblock.
+
+settings:
+  timeout: 30m
+  # Runs wait for each other instead of being dropped, so a burst of
+  # per-alert runs blocks every alert's target.
+  concurrency:
+    key: "{{ workflow.id }}"
+    strategy: queue
+    max: 1
+
+consts:
+  # Names the pf anchor (com.apple/<pf_name>), its table, the files under
+  # /etc/pf.anchors, and the LaunchDaemon. Lowercase letters, digits, and
+  # underscores only. Changing it later leaves the old anchor in place.
+  pf_name: elastic_block
+  # Used when agent_ids is empty, including alert runs. host blocks on the
+  # alerting Mac. all blocks on every Mac, after approval.
+  default_scope: host
+  # Caps how many agent IDs one run will update when agent_ids lists IDs.
+  max_agents: 25
+  # Upper bound for an agent_ids all run. A larger fleet is refused rather
+  # than cut short. Keep it below 10000, the default ES|QL row limit. The
+  # approval message shows the real count.
+  max_fleet_agents: 500
+  # agent_ids all targets macOS endpoints whose metadata was updated in this
+  # many days. Offline Macs in that window run the action on next check-in.
+  fleet_seen_within_days: 30
+  # yes waits for an analyst to approve an agent_ids all run.
+  require_approval_for_all: "yes"
+  # Hours a block lasts on alert runs and when the duration_hours input is
+  # empty. 0 never expires. The expiry is fixed when the workflow runs, so a
+  # Mac that comes online later does not extend it.
+  default_duration_hours: 0
+  # How often the LaunchDaemon on each Mac removes expired addresses.
+  expiry_check_seconds: 300
+  # Elastic Defend endpoint metadata, one document per endpoint.
+  endpoint_metadata_index: metrics-endpoint.metadata_current_*
+  execute_timeout_seconds: 120
+  # Exact addresses that must never be blocked: Fleet Server, Elasticsearch,
+  # DNS, proxies, MDM. Comma-separated. A Mac that blocks its Fleet Server or
+  # Elasticsearch address can no longer receive an unblock. Private, shared,
+  # loopback, link-local, and multicast ranges are refused even when this
+  # list is empty.
+  protected_ips: "__install__.protected-ips"
+  # How a domain is blocked; the domain's www. name is always included.
+  # hosts (default): 0.0.0.0 and :: entries in /etc/hosts (not other
+  # subdomains, DNS over HTTPS, iCloud Private Relay, proxies, or
+  # hard-coded IPs).
+  # ip: pf blocks the addresses the domain and its www. name resolve to,
+  # which also catches DNS over HTTPS, hard-coded use of those addresses,
+  # and open connections; a shared CDN address then blocks other sites for
+  # that host. both: hosts plus ip. log: only resolve and log.
+  domain_block_method: hosts
+
+steps:
+  # Alert values fill any input left blank. A typed input overrides the alert.
+  # A domain wins over an IP when both are present on the alert, so a DNS
+  # alert blocks dns.question.name rather than the resolver address.
+  # source.ip and destination.ip are skipped when they match host.ip.
+  - name: set_alert_context
+    type: data.set
+    with:
+      alert_count: "{{ event.alerts | size | default: 0 }}"
+      # all in agent_ids targets every Mac; typed IDs target those Macs;
+      # empty falls back to consts.default_scope.
+      scope: >-
+        {%- assign manual = inputs.agent_ids | default: '' | strip | downcase -%}
+        {%- if manual == 'all' -%}all
+        {%- elsif manual != '' -%}host
+        {%- else -%}{{ consts.default_scope | default: 'host' | strip | downcase }}{%- endif -%}
+      target: >-
+        {%- assign manual = inputs.target | default: '' | strip -%}
+        {%- assign alert_domain = event.alerts[0].dns.question.name | default: '' | append: '' | strip -%}
+        {%- if alert_domain == '' -%}{%- assign alert_domain = event.alerts[0].destination.domain | default: '' | append: '' | strip -%}{%- endif -%}
+        {%- if alert_domain contains ',' -%}{%- assign alert_domain = alert_domain | split: ',' | first | strip -%}{%- endif -%}
+        {%- if manual != '' -%}
+        {{ manual }}
+        {%- elsif alert_domain != '' -%}
+        {{ alert_domain }}
+        {%- else -%}
+        {%- assign host_list = event.alerts[0].host.ip | join: ',' | downcase | replace: ' ', '' -%}
+        {%- assign host_hay = ',' | append: host_list | append: ',' -%}
+        {%- assign chosen = '' -%}
+        {%- assign source_parts = event.alerts[0].source.ip | join: ',' | downcase | replace: ' ', '' | strip | split: ',' -%}
+        {%- assign dest_parts = event.alerts[0].destination.ip | join: ',' | downcase | replace: ' ', '' | strip | split: ',' -%}
+        {%- assign candidates = source_parts | concat: dest_parts -%}
+        {%- for c in candidates -%}
+        {%- assign c = c | default: '' | strip -%}
+        {%- assign needle = ',' | append: c | append: ',' -%}
+        {%- if chosen == '' and c != '' -%}
+        {%- unless host_hay contains needle -%}{%- assign chosen = c -%}{%- endunless -%}
+        {%- endif -%}
+        {%- endfor -%}
+        {%- if chosen == '' -%}
+        {%- assign chosen = event.alerts[0].dns.resolved_ip | join: ',' | strip -%}
+        {%- if chosen contains ',' -%}{%- assign chosen = chosen | split: ',' | first | strip -%}{%- endif -%}
+        {%- endif -%}
+        {{ chosen }}
+        {%- endif -%}
+      agent_ids: >-
+        {%- assign manual = inputs.agent_ids | default: '' | strip -%}
+        {%- if manual != '' -%}
+        {{ manual }}
+        {%- else -%}
+        {%- assign alert_agent = event.alerts[0].agent.id | default: '' | append: '' | strip -%}
+        {%- if alert_agent == '' -%}{%- assign alert_agent = event.alerts[0].elastic.agent.id | default: '' | append: '' | strip -%}{%- endif -%}
+        {{ alert_agent }}
+        {%- endif -%}
+
+  # target is an IP when it contains a colon or only digits and dots, and a
+  # domain otherwise; a domain always has a letter and never a colon.
+  # Charset checks reject shell metacharacters before any command is built.
+  # An IP may contain only digits, hex, dots, and colons. A domain may
+  # contain only letters, digits, dots, and hyphens. pf_name may contain only
+  # lowercase letters, digits, and underscores. Alert runs always block.
+  - name: normalize_inputs
+    type: data.set
+    with:
+      action: "{{ inputs.action | default: 'block' | strip | downcase }}"
+      scope: "{{ steps.set_alert_context.output.scope | default: '' | strip | downcase }}"
+      ip: "{% assign v = steps.set_alert_context.output.target | default: '' | strip | downcase %}{% assign rest = v | remove: '0' | remove: '1' | remove: '2' | remove: '3' | remove: '4' | remove: '5' | remove: '6' | remove: '7' | remove: '8' | remove: '9' | remove: '.' %}{% if v contains ':' %}{{ v }}{% elsif v != '' and rest == '' %}{{ v }}{% endif %}"
+      domain: "{% assign v = steps.set_alert_context.output.target | default: '' | strip | downcase %}{% assign rest = v | remove: '0' | remove: '1' | remove: '2' | remove: '3' | remove: '4' | remove: '5' | remove: '6' | remove: '7' | remove: '8' | remove: '9' | remove: '.' %}{% unless v contains ':' %}{% if rest != '' %}{{ v }}{% endif %}{% endunless %}"
+      agent_ids: "{{ steps.set_alert_context.output.agent_ids | default: '' | strip | downcase | replace: ' ', '' }}"
+      duration_hours: "{% assign v = inputs.duration_hours | default: '' | strip %}{% if v == '' %}{{ consts.default_duration_hours | default: 0 }}{% else %}{{ v }}{% endif %}"
+      duration_non_digits: "{% assign v = inputs.duration_hours | default: '' | strip %}{% if v == '' %}{% assign v = consts.default_duration_hours | default: 0 | append: '' | strip %}{% endif %}{{ v | remove: '0' | remove: '1' | remove: '2' | remove: '3' | remove: '4' | remove: '5' | remove: '6' | remove: '7' | remove: '8' | remove: '9' }}"
+      ip_non_digits: "{% assign v = steps.set_alert_context.output.target | default: '' | strip | downcase %}{{ v | remove: '0' | remove: '1' | remove: '2' | remove: '3' | remove: '4' | remove: '5' | remove: '6' | remove: '7' | remove: '8' | remove: '9' | remove: '.' }}"
+      ip_invalid_chars: "{% assign v = steps.set_alert_context.output.target | default: '' | strip | downcase %}{{ v | remove: '0' | remove: '1' | remove: '2' | remove: '3' | remove: '4' | remove: '5' | remove: '6' | remove: '7' | remove: '8' | remove: '9' | remove: 'a' | remove: 'b' | remove: 'c' | remove: 'd' | remove: 'e' | remove: 'f' | remove: '.' | remove: ':' }}"
+      domain_invalid_chars: "{% assign v = steps.set_alert_context.output.target | default: '' | strip | downcase %}{{ v | remove: '0' | remove: '1' | remove: '2' | remove: '3' | remove: '4' | remove: '5' | remove: '6' | remove: '7' | remove: '8' | remove: '9' | remove: 'a' | remove: 'b' | remove: 'c' | remove: 'd' | remove: 'e' | remove: 'f' | remove: 'g' | remove: 'h' | remove: 'i' | remove: 'j' | remove: 'k' | remove: 'l' | remove: 'm' | remove: 'n' | remove: 'o' | remove: 'p' | remove: 'q' | remove: 'r' | remove: 's' | remove: 't' | remove: 'u' | remove: 'v' | remove: 'w' | remove: 'x' | remove: 'y' | remove: 'z' | remove: '.' | remove: '-' }}"
+      domain_letters: "{% assign v = steps.set_alert_context.output.target | default: '' | strip | downcase %}{{ v | remove: '0' | remove: '1' | remove: '2' | remove: '3' | remove: '4' | remove: '5' | remove: '6' | remove: '7' | remove: '8' | remove: '9' | remove: '.' | remove: '-' }}"
+      agent_invalid_chars: "{% assign v = steps.set_alert_context.output.agent_ids | default: '' | strip | downcase | replace: ' ', '' %}{{ v | remove: '0' | remove: '1' | remove: '2' | remove: '3' | remove: '4' | remove: '5' | remove: '6' | remove: '7' | remove: '8' | remove: '9' | remove: 'a' | remove: 'b' | remove: 'c' | remove: 'd' | remove: 'e' | remove: 'f' | remove: '-' | remove: ',' }}"
+      pf_name_invalid_chars: "{% assign v = consts.pf_name | default: '' | strip %}{{ v | remove: '0' | remove: '1' | remove: '2' | remove: '3' | remove: '4' | remove: '5' | remove: '6' | remove: '7' | remove: '8' | remove: '9' | remove: 'a' | remove: 'b' | remove: 'c' | remove: 'd' | remove: 'e' | remove: 'f' | remove: 'g' | remove: 'h' | remove: 'i' | remove: 'j' | remove: 'k' | remove: 'l' | remove: 'm' | remove: 'n' | remove: 'o' | remove: 'p' | remove: 'q' | remove: 'r' | remove: 's' | remove: 't' | remove: 'u' | remove: 'v' | remove: 'w' | remove: 'x' | remove: 'y' | remove: 'z' | remove: '_' }}"
+
+  # decision is kind|ready|reason. Split below so the checks exist once.
+  # Agent IDs are only checked when agent_ids lists IDs (scope host). A run that carries more than
+  # one alert is refused, so each alert is handled in its own run.
+  - name: decide_block
+    type: data.set
+    with:
+      decision: >-
+        {%- assign scope = steps.normalize_inputs.output.scope -%}
+        {%- assign alert_count = steps.set_alert_context.output.alert_count | plus: 0 -%}
+        {%- assign ip = steps.normalize_inputs.output.ip -%}
+        {%- assign domain = steps.normalize_inputs.output.domain -%}
+        {%- assign agents = steps.normalize_inputs.output.agent_ids -%}
+        {%- assign agent_count = agents | split: ',' | size -%}
+        {%- assign agent_edge = agents | slice: 0, 1 -%}
+        {%- assign agent_tail = agents | slice: -1, 1 -%}
+        {%- assign pf_name = consts.pf_name | default: '' | strip -%}
+        {%- assign octets = ip | split: '.' -%}
+        {%- assign o0 = octets[0] | plus: 0 -%}
+        {%- assign o1 = octets[1] | plus: 0 -%}
+        {%- assign o2 = octets[2] | plus: 0 -%}
+        {%- assign o3 = octets[3] | plus: 0 -%}
+        {%- assign ipv4 = false -%}
+        {%- if ip != '' and steps.normalize_inputs.output.ip_non_digits == '' and octets.size == 4 and octets[0] != blank and octets[1] != blank and octets[2] != blank and octets[3] != blank and o0 >= 0 and o0 <= 255 and o1 >= 0 and o1 <= 255 and o2 >= 0 and o2 <= 255 and o3 >= 0 and o3 <= 255 -%}
+        {%- assign ipv4 = true -%}
+        {%- endif -%}
+        {%- assign ip_has_colon = false -%}
+        {%- if ip contains ':' -%}{%- assign ip_has_colon = true -%}{%- endif -%}
+        {%- assign ip_has_dot = false -%}
+        {%- if ip contains '.' -%}{%- assign ip_has_dot = true -%}{%- endif -%}
+        {%- assign ipv6 = false -%}
+        {%- if ip != '' and steps.normalize_inputs.output.ip_invalid_chars == '' and ip_has_colon and ip_has_dot == false and ip.size <= 39 -%}
+        {%- assign v6_no_double = ip | remove: '::' -%}
+        {%- assign v6_double = ip.size | minus: v6_no_double.size -%}
+        {%- assign v6_parts = ip | split: ':' -%}
+        {%- assign v6_groups = 0 -%}
+        {%- assign v6_long = false -%}
+        {%- for g in v6_parts -%}
+        {%- if g != '' -%}
+        {%- assign v6_groups = v6_groups | plus: 1 -%}
+        {%- if g.size > 4 -%}{%- assign v6_long = true -%}{%- endif -%}
+        {%- endif -%}
+        {%- endfor -%}
+        {%- assign v6_head = ip | slice: 0, 1 -%}
+        {%- assign v6_head2 = ip | slice: 0, 2 -%}
+        {%- assign v6_tail = ip | slice: -1, 1 -%}
+        {%- assign v6_tail2 = ip | slice: -2, 2 -%}
+        {%- assign v6_edges_ok = true -%}
+        {%- if v6_head == ':' and v6_head2 != '::' -%}{%- assign v6_edges_ok = false -%}{%- endif -%}
+        {%- if v6_tail == ':' and v6_tail2 != '::' -%}{%- assign v6_edges_ok = false -%}{%- endif -%}
+        {%- if v6_edges_ok and v6_long == false -%}
+        {%- unless ip contains ':::' -%}
+        {%- if v6_double == 0 and v6_groups == 8 -%}{%- assign ipv6 = true -%}{%- endif -%}
+        {%- if v6_double == 2 and v6_groups <= 7 -%}{%- assign ipv6 = true -%}{%- endif -%}
+        {%- endunless -%}
+        {%- endif -%}
+        {%- endif -%}
+        {%- assign domain_edge = domain | slice: 0, 1 -%}
+        {%- assign domain_tail = domain | slice: -1, 1 -%}
+        {%- assign domain_has_dot = false -%}
+        {%- if domain contains '.' -%}{%- assign domain_has_dot = true -%}{%- endif -%}
+        {%- assign domain_bad_shape = false -%}
+        {%- if domain contains '..' -%}{%- assign domain_bad_shape = true -%}{%- endif -%}
+        {%- if domain contains '.-' -%}{%- assign domain_bad_shape = true -%}{%- endif -%}
+        {%- if domain contains '-.' -%}{%- assign domain_bad_shape = true -%}{%- endif -%}
+        {%- assign domain_ok = false -%}
+        {%- if domain != '' and steps.normalize_inputs.output.domain_invalid_chars == '' and steps.normalize_inputs.output.domain_letters != '' and domain_has_dot and domain_bad_shape == false and domain_edge != '.' and domain_edge != '-' and domain_tail != '.' and domain_tail != '-' and domain.size <= 253 -%}
+        {%- assign domain_ok = true -%}
+        {%- endif -%}
+        {%- assign agents_double = false -%}
+        {%- if agents contains ',,' -%}{%- assign agents_double = true -%}{%- endif -%}
+        {%- assign agents_ok = false -%}
+        {%- if scope == 'all' -%}
+        {%- assign agents_ok = true -%}
+        {%- elsif agents != '' and steps.normalize_inputs.output.agent_invalid_chars == '' and agents_double == false and agent_edge != ',' and agent_tail != ',' and agent_count > 0 and agent_count <= consts.max_agents -%}
+        {%- assign agents_ok = true -%}
+        {%- endif -%}
+        {%- assign pf_name_ok = false -%}
+        {%- if pf_name != '' and steps.normalize_inputs.output.pf_name_invalid_chars == '' and pf_name.size <= 40 -%}{%- assign pf_name_ok = true -%}{%- endif -%}
+        {%- assign protected = consts.protected_ips | default: '' | downcase | replace: ' ', '' | strip -%}
+        {%- assign protected_bad = protected | remove: '0' | remove: '1' | remove: '2' | remove: '3' | remove: '4' | remove: '5' | remove: '6' | remove: '7' | remove: '8' | remove: '9' | remove: 'a' | remove: 'b' | remove: 'c' | remove: 'd' | remove: 'e' | remove: 'f' | remove: '.' | remove: ':' | remove: ',' -%}
+        {%- if protected contains ',,' -%}{%- assign protected_bad = 'x' -%}{%- endif -%}
+        {%- assign protected_edge = protected | slice: 0, 1 -%}
+        {%- assign protected_tail = protected | slice: -1, 1 -%}
+        {%- if protected != '' -%}
+        {%- if protected_edge == ',' -%}{%- assign protected_bad = 'x' -%}{%- endif -%}
+        {%- if protected_tail == ',' -%}{%- assign protected_bad = 'x' -%}{%- endif -%}
+        {%- endif -%}
+        {%- assign reserved = false -%}
+        {%- if ipv4 -%}
+        {%- if o0 == 0 -%}{%- assign reserved = true -%}{%- endif -%}
+        {%- if o0 == 10 -%}{%- assign reserved = true -%}{%- endif -%}
+        {%- if o0 == 127 -%}{%- assign reserved = true -%}{%- endif -%}
+        {%- if o0 == 169 -%}
+        {%- if o1 == 254 -%}{%- assign reserved = true -%}{%- endif -%}
+        {%- endif -%}
+        {%- if o0 == 192 -%}
+        {%- if o1 == 168 -%}{%- assign reserved = true -%}{%- endif -%}
+        {%- endif -%}
+        {%- if o0 == 172 -%}
+        {%- if o1 >= 16 -%}
+        {%- if o1 <= 31 -%}{%- assign reserved = true -%}{%- endif -%}
+        {%- endif -%}
+        {%- endif -%}
+        {%- if o0 == 100 -%}
+        {%- if o1 >= 64 -%}
+        {%- if o1 <= 127 -%}{%- assign reserved = true -%}{%- endif -%}
+        {%- endif -%}
+        {%- endif -%}
+        {%- if o0 >= 224 -%}{%- assign reserved = true -%}{%- endif -%}
+        {%- endif -%}
+        {%- if ipv6 -%}
+        {%- assign v6prefix3 = ip | slice: 0, 3 -%}
+        {%- assign v6prefix2 = ip | slice: 0, 2 -%}
+        {%- assign v6mapped = ip | slice: 0, 7 -%}
+        {%- if ip == '::1' -%}{%- assign reserved = true -%}{%- endif -%}
+        {%- if ip == '::' -%}{%- assign reserved = true -%}{%- endif -%}
+        {%- if ip == '0:0:0:0:0:0:0:1' -%}{%- assign reserved = true -%}{%- endif -%}
+        {%- if v6prefix3 == 'fe8' -%}{%- assign reserved = true -%}{%- endif -%}
+        {%- if v6prefix3 == 'fe9' -%}{%- assign reserved = true -%}{%- endif -%}
+        {%- if v6prefix3 == 'fea' -%}{%- assign reserved = true -%}{%- endif -%}
+        {%- if v6prefix3 == 'feb' -%}{%- assign reserved = true -%}{%- endif -%}
+        {%- if v6prefix2 == 'fc' -%}{%- assign reserved = true -%}{%- endif -%}
+        {%- if v6prefix2 == 'fd' -%}{%- assign reserved = true -%}{%- endif -%}
+        {%- if v6prefix2 == 'ff' -%}{%- assign reserved = true -%}{%- endif -%}
+        {%- if v6mapped == '::ffff:' -%}{%- assign reserved = true -%}{%- endif -%}
+        {%- endif -%}
+        {%- assign listed = false -%}
+        {%- if ip != '' -%}
+        {%- assign protected_hay = ',' | append: protected | append: ',' -%}
+        {%- assign protected_needle = ',' | append: ip | append: ',' -%}
+        {%- if protected_hay contains protected_needle -%}{%- assign listed = true -%}{%- endif -%}
+        {%- endif -%}
+        {%- assign blocked_ip = false -%}
+        {%- if reserved -%}{%- assign blocked_ip = true -%}{%- endif -%}
+        {%- if listed -%}{%- assign blocked_ip = true -%}{%- endif -%}
+        {%- assign kind = 'invalid' -%}
+        {%- if ipv4 or ipv6 -%}
+        {%- assign kind = 'ip' -%}
+        {%- elsif domain_ok -%}
+        {%- assign kind = 'domain' -%}
+        {%- endif -%}
+        {%- assign action = steps.normalize_inputs.output.action -%}
+        {%- assign action_ok = false -%}
+        {%- if action == 'block' or action == 'unblock' -%}{%- assign action_ok = true -%}{%- endif -%}
+        {%- assign target_ok = false -%}
+        {%- if domain == '' -%}
+        {%- if ipv4 or ipv6 -%}
+        {%- if blocked_ip == false or action == 'unblock' -%}{%- assign target_ok = true -%}{%- endif -%}
+        {%- endif -%}
+        {%- elsif ip == '' -%}
+        {%- if domain_ok -%}{%- assign target_ok = true -%}{%- endif -%}
+        {%- endif -%}
+        {%- assign scope_ok = false -%}
+        {%- if scope == 'host' or scope == 'all' -%}{%- assign scope_ok = true -%}{%- endif -%}
+        {%- assign duration = steps.normalize_inputs.output.duration_hours | append: '' | strip -%}
+        {%- assign duration_n = duration | plus: 0 -%}
+        {%- assign duration_ok = false -%}
+        {%- if duration != '' and steps.normalize_inputs.output.duration_non_digits == '' and duration_n <= 87600 -%}{%- assign duration_ok = true -%}{%- endif -%}
+        {%- assign domain_method = consts.domain_block_method | default: 'hosts' | strip | downcase -%}
+        {%- assign domain_method_ok = false -%}
+        {%- if domain_method == 'hosts' or domain_method == 'ip' or domain_method == 'both' or domain_method == 'log' -%}{%- assign domain_method_ok = true -%}{%- endif -%}
+        {%- if kind != 'domain' or action == 'unblock' -%}{%- assign domain_method_ok = true -%}{%- endif -%}
+        {%- assign ready = 'no' -%}
+        {%- if action_ok and target_ok and domain_method_ok and agents_ok and scope_ok and pf_name_ok and duration_ok and alert_count <= 1 -%}
+        {%- if protected_bad == '' -%}{%- assign ready = 'yes' -%}{%- endif -%}
+        {%- endif -%}
+        {%- assign reason = '' -%}
+        {%- if alert_count > 1 -%}
+        {%- assign reason = 'This run carries ' | append: alert_count | append: ' alerts. Set the rule action to run per alert so each alert is handled on its own.' -%}
+        {%- elsif action_ok == false -%}
+        {%- assign reason = 'action must be block or unblock.' -%}
+        {%- elsif scope_ok == false -%}
+        {%- assign reason = 'consts.default_scope must be host or all.' -%}
+        {%- elsif duration_ok == false -%}
+        {%- assign reason = 'duration_hours must be a whole number of hours from 0 (no expiry) to 87600.' -%}
+        {%- elsif pf_name_ok == false -%}
+        {%- assign reason = 'consts.pf_name must be 1 to 40 lowercase letters, digits, or underscores.' -%}
+        {%- elsif protected contains '__install__' -%}
+        {%- assign reason = 'consts.protected_ips still holds placeholder text. Set it to comma-separated IP addresses, or to "" to protect only the private ranges.' -%}
+        {%- elsif protected_bad != '' -%}
+        {%- assign reason = 'consts.protected_ips must be comma-separated IP addresses.' -%}
+        {%- elsif ip == '' and domain == '' -%}
+        {%- assign reason = 'Enter an IP address or a domain in target.' -%}
+        {%- elsif ip != '' and steps.normalize_inputs.output.ip_invalid_chars != '' -%}
+        {%- assign reason = 'target must be one IPv4 or IPv6 address or one domain such as example.com, not a URL, port, or range.' -%}
+        {%- elsif domain != '' and steps.normalize_inputs.output.domain_invalid_chars != '' -%}
+        {%- assign reason = 'target must be one IPv4 or IPv6 address or one domain such as example.com, not a URL, port, range, or wildcard.' -%}
+        {%- elsif agents_ok == false and agent_count > consts.max_agents -%}
+        {%- assign reason = 'Too many agent IDs. The maximum for one run is ' | append: consts.max_agents | append: '. Enter all in agent_ids to block on every Mac.' -%}
+        {%- elsif agents_ok == false -%}
+        {%- assign reason = 'agent_ids must be one Elastic Agent ID, comma-separated IDs, or all. Run from an alert with agent.id, or fill agent_ids.' -%}
+        {%- elsif ip != '' and ipv4 == false and ipv6 == false -%}
+        {%- assign reason = 'target is not a valid IPv4 or IPv6 address.' -%}
+        {%- elsif kind == 'domain' and domain_method_ok == false -%}
+        {%- assign reason = 'consts.domain_block_method must be hosts, ip, both, or log.' -%}
+        {%- elsif domain != '' and domain_ok == false -%}
+        {%- assign reason = 'target is not a valid domain. Use a hostname such as example.com.' -%}
+        {%- elsif blocked_ip and action != 'unblock' -%}
+        {%- assign reason = 'Refusing to block a private, shared, loopback, link-local, multicast, or protected address.' -%}
+        {%- endif -%}
+        {{- kind -}}|{{- ready -}}|{{- reason -}}
+
+  - name: classify_block
+    type: data.set
+    with:
+      kind: "{% assign parts = steps.decide_block.output.decision | split: '|' %}{{ parts[0] }}"
+      ready: "{% assign parts = steps.decide_block.output.decision | split: '|' %}{{ parts[1] }}"
+      reject_reason: "{% assign parts = steps.decide_block.output.decision | split: '|' %}{{ parts[2] }}"
+
+  # One POSIX sh script, run as root on each Mac. An IP is checked again on
+  # the Mac. A domain is handled together with its www. counterpart
+  # (example.com and www.example.com, whichever was given). Other
+  # subdomains are not covered. consts.domain_block_method decides how:
+  #   hosts  point both names at 0.0.0.0 and :: in /etc/hosts (lines tagged
+  #          "# <pf_name>"). Not covered: other subdomains, DNS over HTTPS,
+  #          iCloud Private Relay, proxies, hard-coded IPs.
+  #   ip     resolve both names on the Mac (A and AAAA with dig, which
+  #          ignores /etc/hosts; dscacheutil if dig returns nothing) and
+  #          block the public addresses with pf. Covers DNS over HTTPS and
+  #          hard-coded use of those addresses, not later IP changes. A
+  #          shared CDN address blocks other sites too.
+  #   both   hosts and ip.
+  #   log    only resolve and log the addresses; nothing changes.
+  # Every address is also parsed with pfctl -n before it is saved, so a
+  # malformed one cannot stop the table from loading.
+  # Everything lives under /etc/pf.anchors, named after consts.pf_name:
+  #   <pf_name>.expiry   "address expiry [domain]" per pf block (expiry: Unix
+  #                      time, 0 never expires; domain: the name the address
+  #                      was resolved from, so unblocking it removes it too)
+  #   <pf_name>.domains  "domain expiry" per /etc/hosts block
+  #   <pf_name>.list     pf table file, rebuilt from .expiry
+  #   <pf_name>.conf     anchor rules: drop traffic to and from the table
+  #   <pf_name>.sh       removes expired entries, rebuilds the pf table and
+  #                      the tagged /etc/hosts lines, reloads pf
+  #   <pf_name>.lock     held while the files change, so an action and the
+  #                      LaunchDaemon never write them at the same time
+  # The LaunchDaemon co.elastic.workflows.pf.<pf_name> runs <pf_name>.sh at
+  # boot and every consts.expiry_check_seconds, so blocks survive a reboot
+  # and expire on time. Blocking an entry again keeps the later expiry.
+  # The expiry is computed here, so a Mac that runs the queued action late
+  # skips a block that has already expired. pf rules load into anchor
+  # com.apple/<pf_name>, which the default /etc/pf.conf evaluates; a Mac whose
+  # pf.conf drops com.apple/* reports ANCHOR_NOT_REFERENCED and is unchanged.
+  # pf is enabled only when it is off. action unblock runs
+  # <pf_name>.sh unblock on each Mac.
+  # On a Mac:
+  #   sh /etc/pf.anchors/<pf_name>.sh status             list blocks and expiry
+  #   sudo sh /etc/pf.anchors/<pf_name>.sh unblock <x>   remove one IP, or a
+  #                                                      domain, its www. name,
+  #                                                      and its addresses
+  #   Remove everything: launchctl bootout system/co.elastic.workflows.pf.<pf_name>;
+  #   pfctl -a com.apple/<pf_name> -F all; rm -f /etc/pf.anchors/<pf_name>.*
+  #   /Library/LaunchDaemons/co.elastic.workflows.pf.<pf_name>.plist; then
+  #   delete the lines ending "# <pf_name>" from /etc/hosts. pf stays enabled.
+  - name: build_command
+    type: data.set
+    with:
+      command: >-
+        {%- if steps.classify_block.output.ready == 'yes' -%}
+        {%- assign kind = steps.classify_block.output.kind | strip -%}
+        {%- assign pf_name = consts.pf_name | strip -%}
+        {%- assign protected = consts.protected_ips | default: '' | downcase | replace: ' ', '' | strip -%}
+        {%- assign method = 'ip' -%}
+        {%- if kind == 'domain' -%}
+        {%- assign target = steps.normalize_inputs.output.domain -%}
+        {%- assign method = consts.domain_block_method | default: 'hosts' | strip | downcase -%}
+        {%- else -%}
+        {%- assign target = steps.normalize_inputs.output.ip -%}
+        {%- endif -%}
+        {%- if steps.normalize_inputs.output.action == 'unblock' -%}
+        PATH=/usr/bin:/bin:/usr/sbin:/sbin; export PATH; [ "$(id -u)" = 0 ] || { echo "NOT_ROOT uid=$(id -u)"; exit 7; };
+        N={{ pf_name }}; P=com.apple/$N; S=/etc/pf.anchors/$N.sh; K={{ kind }}; T={{ target }};
+        [ -f "$S" ] || { echo "NOT_BLOCKED $T, this Mac has no blocks"; exit 0; };
+        U=$(echo "$T" | sed 's/^www\.//'); cat "/etc/pf.anchors/$N.expiry" "/etc/pf.anchors/$N.domains" 2>/dev/null | awk -v t="$T" -v u="$U" '$1==t || $1==u || $1=="www."u || $3==t || $3==u {f=1} END {exit !f}' || { echo "NOT_BLOCKED $T is not blocked on this Mac"; exit 0; };
+        /bin/sh "$S" unblock "$T" || { echo "UNBLOCK_FAILED $T"; exit 3; };
+        if [ "$K" = ip ]; then if pfctl -a "$P" -t "$N" -T test "$T" >/dev/null 2>&1; then echo "UNBLOCK_FAILED $T is still in pf"; exit 3; fi; echo "UNBLOCKED_IP $T";
+        else if grep -q " $T # $N\$" /etc/hosts; then echo "UNBLOCK_FAILED $T is still in /etc/hosts"; exit 8; fi; echo "UNBLOCKED_DOMAIN $T with and without www., and the addresses blocked for it"; fi;
+        echo "DONE See the remaining blocks with: sh $S status"
+        {%- else -%}
+        {%- assign hours = steps.normalize_inputs.output.duration_hours | plus: 0 -%}
+        {%- assign expires_at = 0 -%}
+        {%- if hours > 0 -%}
+        {%- assign now_s = 'now' | date: '%s' | plus: 0 -%}
+        {%- if now_s > 1600000000 -%}{%- assign expires_at = hours | times: 3600 | plus: now_s -%}{%- else -%}{%- assign expires_at = '' -%}{%- endif -%}
+        {%- endif -%}
+        {%- assign check_seconds = consts.expiry_check_seconds | plus: 0 -%}
+        {%- if check_seconds < 60 -%}{%- assign check_seconds = 60 -%}{%- endif -%}
+        PATH=/usr/bin:/bin:/usr/sbin:/sbin; export PATH; [ "$(id -u)" = 0 ] || { echo "NOT_ROOT uid=$(id -u)"; exit 7; };
+        N={{ pf_name }}; P=com.apple/$N; D=/etc/pf.anchors; R=$D/$N.conf; L=$D/$N.list; E=$D/$N.expiry; HF=$D/$N.domains; S=$D/$N.sh; LK=$D/$N.lock; J=/Library/LaunchDaemons/co.elastic.workflows.pf.$N.plist; K={{ kind }}; T={{ target }}; M={{ method }}; G=,{{ protected }},; H={{ hours }}; X={{ expires_at }};
+        pub() { case "$1" in ''|*[!0-9a-f.:]*|0.*|10.*|127.*|169.254.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*|100.6[4-9].*|100.[7-9][0-9].*|100.1[01][0-9].*|100.12[0-7].*|22[4-9].*|23[0-9].*|24[0-9].*|25[0-5].*|::|::1|0:0:0:0:0:0:0:1|fe[89ab]*|f[cdf]*|::ffff:*) return 1;; esac; case "$G" in *",$1,"*) return 1;; esac; return 0; };
+        pfok() { printf 'table <c> { %s }\n' "$1" | pfctl -nf - >/dev/null 2>&1; };
+        ts() { if [ "$1" = 0 ]; then echo never; else date -u -r "$1" +%Y-%m-%dT%H:%M:%SZ; fi; };
+        upd() { old=$(awk -v k="$2" '$1==k {print $2; exit}' "$1"); os=$(awk -v k="$2" '$1==k {print $3; exit}' "$1"); nx=$X; if [ "$old" = 0 ]; then nx=0; elif [ "$X" != 0 ] && [ -n "$old" ] && [ "$old" -gt "$X" ] 2>/dev/null; then nx=$old; fi; src=$3; if [ -n "$old" ] && [ -z "$os" ]; then src=''; fi; awk -v k="$2" '$1!=k' "$1" > "$1.new"; echo "$2 $nx${src:+ $src}" >> "$1.new"; mv "$1.new" "$1"; };
+        get() { awk -v k="$2" '$1==k {print $2; exit}' "$1"; };
+        if [ "$H" = 0 ]; then X=0; elif ! [ "$X" -gt 0 ] 2>/dev/null; then X=$(( $(date +%s) + H * 3600 )); fi;
+        if [ "$X" != 0 ] && [ "$X" -le "$(date +%s)" ]; then echo "EXPIRED_BEFORE_APPLIED $(ts "$X")"; exit 0; fi;
+        umask 022; mkdir -p "$D"; find "$LK" -maxdepth 0 -mmin +10 -exec rmdir {} \; 2>/dev/null; i=0; until mkdir "$LK" 2>/dev/null; do i=$((i+1)); [ "$i" -lt 60 ] || { echo LOCK_BUSY; exit 9; }; sleep 1; done; trap 'rmdir "$LK" 2>/dev/null' EXIT;
+        NEW=''; DOM=''; A='';
+        if [ "$K" = domain ]; then A=$(echo "$T" | sed 's/^www\.//'); case "$A" in *.*) ;; *) A=$T;; esac; if [ "$A" != "$T" ]; then NAMES="$T $A"; else NAMES="$T www.$T"; fi; IPS=''; for n in $NAMES; do RR=$( { dig +short +time=3 +tries=1 A "$n"; dig +short +time=3 +tries=1 AAAA "$n"; } 2>/dev/null | awk '/^[0-9a-fA-F:.]+$/ && !/\.$/ {print tolower($1)}'); [ -n "$RR" ] || RR=$(dscacheutil -q host -a name "$n" | awk '/^ip(v6)?_address:/ {print tolower($2)}'); IPS="$IPS $RR"; done; IPS=$(for i in $IPS; do echo "$i"; done | sort -u); for ip in $IPS; do if ! pub "$ip"; then echo "SKIPPED_PROTECTED $ip"; continue; fi; if ! pfok "$ip"; then echo "INVALID_ADDRESS $ip"; continue; fi; case "$M" in ip|both) NEW="$NEW $ip";; *) echo "RESOLVED $ip";; esac; done; case "$M" in hosts|both) DOM=$NAMES;; esac; if [ "$M" = log ]; then echo RESOLVED_ONLY; exit 0; fi; if [ "$M" = ip ] && [ -z "$NEW" ]; then echo NO_PUBLIC_ADDRESSES; exit 4; fi; else pub "$T" || { echo "SKIPPED_PROTECTED $T"; exit 4; }; pfok "$T" || { echo "INVALID_ADDRESS $T"; exit 4; }; NEW=$T; fi;
+        if [ -n "$NEW" ]; then PE=''; pfctl -s info 2>/dev/null | grep -q 'Status: Enabled' || PE=$(pfctl -E 2>&1); pfctl -s info 2>/dev/null | grep -q 'Status: Enabled' || PE="$PE $(pfctl -e 2>&1)"; pfctl -s info 2>/dev/null | grep -q 'Status: Enabled' || { echo "PF_NOT_ENABLED" $PE; exit 5; }; pfctl -s rules 2>/dev/null | grep -q 'anchor "com.apple/\*"' || { echo ANCHOR_NOT_REFERENCED; exit 6; }; fi;
+        touch "$E" "$HF"; for ip in $NEW; do upd "$E" "$ip" "$A"; done; for d in $DOM; do upd "$HF" "$d"; done;
+        if [ -n "$NEW" ]; then printf '%s\n' "table <$N> persist file \"$L\"" "block drop quick from <$N> to any" "block drop quick from any to <$N>" > "$R"; fi;
+        printf '%s\n' '#!/bin/sh' "E=$E; L=$L; R=$R; P=$P; N=$N; HF=$HF; LK=$LK" 'PATH=/usr/bin:/bin:/usr/sbin:/sbin; export PATH; now=$(date +%s)'
+        'if [ "$1" = status ]; then for f in "$E" "$HF"; do [ -f "$f" ] || continue; while read k exp src; do w=""; [ -n "$src" ] && w=" (for $src)"; if [ "$exp" = 0 ]; then echo "$k$w never expires"; elif [ "$exp" -gt "$now" ] 2>/dev/null; then echo "$k$w until $(date -r "$exp")"; else echo "$k$w expired, removed at the next check"; fi; done < "$f"; done; exit 0; fi'
+        'if [ -z "$LOCKED" ]; then find "$LK" -maxdepth 0 -mmin +10 -exec rmdir {} \; 2>/dev/null; i=0; until mkdir "$LK" 2>/dev/null; do i=$((i+1)); [ "$i" -lt 60 ] || { echo LOCK_BUSY; exit 9; }; sleep 1; done; trap "rmdir $LK 2>/dev/null" EXIT; fi'
+        'touch "$E" "$HF"; if [ "$1" = unblock ] && [ -n "$2" ]; then u=$(echo "$2" | sed "s/^www\\.//"); for f in "$E" "$HF"; do while read k exp src; do [ "$k" = "$2" ] || [ "$k" = "$u" ] || [ "$k" = "www.$u" ] || [ "$src" = "$u" ] || [ "$src" = "$2" ] || echo "$k $exp${src:+ $src}"; done < "$f" > "$f.u"; mv "$f.u" "$f"; done; fi'
+        'for f in "$E" "$HF"; do W="$f.tmp.$$"; : > "$W"; while read k exp src; do if [ "$exp" = 0 ] || [ "$exp" -gt "$now" ] 2>/dev/null; then echo "$k $exp${src:+ $src}" >> "$W"; fi; done < "$f"; mv "$W" "$f"; done'
+        'cut -d " " -f 1 "$E" > "$L"; if [ -f "$R" ]; then pfctl -s info 2>/dev/null | grep -q "Status: Enabled" || pfctl -E >/dev/null 2>&1; pfctl -a "$P" -f "$R" >/dev/null 2>&1; fi'
+        'C=no; W="/etc/hosts.$N.$$"; grep -v " # $N\$" /etc/hosts > "$W"; while read k exp src; do [ -n "$k" ] && printf "0.0.0.0 %s # %s\n:: %s # %s\n" "$k" "$N" "$k" "$N" >> "$W"; done < "$HF"; if cmp -s "$W" /etc/hosts; then rm -f "$W"; else cat "$W" > /etc/hosts; rm -f "$W"; C=yes; fi'
+        'if [ "$C" = yes ]; then dscacheutil -flushcache; killall -HUP mDNSResponder >/dev/null 2>&1; fi' > "$S"; chmod 755 "$S";
+        printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' '<plist version="1.0"><dict><key>Label</key><string>co.elastic.workflows.pf.'"$N"'</string><key>ProgramArguments</key><array><string>/bin/sh</string><string>'"$S"'</string></array><key>RunAtLoad</key><true/><key>StartInterval</key><integer>{{ check_seconds }}</integer></dict></plist>' > "$J"; chown root:wheel "$J"; chmod 644 "$J";
+        LOCKED=1 /bin/sh "$S"; launchctl bootout system/co.elastic.workflows.pf.$N >/dev/null 2>&1; launchctl bootstrap system "$J" >/dev/null 2>&1 || echo LAUNCHDAEMON_NOT_LOADED;
+        for ip in $NEW; do pfctl -a "$P" -t "$N" -T test "$ip" >/dev/null 2>&1 || { echo "ANCHOR_LOAD_FAILED $ip"; exit 3; }; pfctl -k "$ip" >/dev/null 2>&1; pfctl -k 0.0.0.0/0 -k "$ip" >/dev/null 2>&1; pfctl -k ::/0 -k "$ip" >/dev/null 2>&1; echo "BLOCKED_IP $ip until=$(ts "$(get "$E" "$ip")")"; done;
+        for d in $DOM; do grep -q "^0.0.0.0 $d # $N\$" /etc/hosts || { echo "HOSTS_UPDATE_FAILED $d"; exit 8; }; echo "BLOCKED_DOMAIN $d until=$(ts "$(get "$HF" "$d")")"; done;
+        echo "DONE $(wc -l < "$E" | tr -d ' ') address(es) and $(wc -l < "$HF" | tr -d ' ') domain name(s) blocked on this Mac. See them with: sh $S status"
+        {%- endif -%}
+        {%- endif -%}
+
+  - name: log_request
+    type: console
+    with:
+      message: >-
+        Block macOS pf — action={{ steps.normalize_inputs.output.action }}
+        kind={{ steps.classify_block.output.kind | strip }}
+        ready={{ steps.classify_block.output.ready | strip }}
+        scope={{ steps.normalize_inputs.output.scope }}
+        target={{ steps.normalize_inputs.output.ip }}{{ steps.normalize_inputs.output.domain }}
+        agents={% if steps.normalize_inputs.output.scope == 'all' %}every macOS endpoint{% else %}{{ steps.normalize_inputs.output.agent_ids }}{% endif %}
+        domain_block_method={{ consts.domain_block_method }}
+        duration_hours={{ steps.normalize_inputs.output.duration_hours }}{% if steps.normalize_inputs.output.duration_hours == '0' %} (no expiry){% endif %}
+        {% if steps.classify_block.output.ready != 'yes' %}rejected={{ steps.classify_block.output.reject_reason | strip }}{% endif %}
+
+  - name: when_ready
+    type: if
+    condition: "steps.classify_block.output.ready: yes"
+    steps:
+      # Endpoint metadata holds one document per Elastic Defend endpoint.
+      # Listed agent IDs are looked up so non-macOS agents can be skipped.
+      # agent_ids all lists macOS endpoints whose metadata was updated
+      # within consts.fleet_seen_within_days. One row more than the cap is
+      # read so an oversized fleet is refused rather than cut off.
+      - name: find_endpoints
+        type: elasticsearch.esql.query
+        on-failure:
+          continue: true
+        with:
+          query: |
+            FROM {{ consts.endpoint_metadata_index }}
+            {%- if steps.normalize_inputs.output.scope == 'all' %}
+            | WHERE (TO_LOWER(host.os.family) == "darwin" OR TO_LOWER(host.os.name) LIKE "mac*") AND @timestamp >= NOW() - {{ consts.fleet_seen_within_days }} days
+            {%- else %}
+            | WHERE agent.id IN ("{{ steps.normalize_inputs.output.agent_ids | split: ',' | join: '", "' }}")
+            {%- endif %}
+            | STATS host_name = MAX(host.name), os_name = MAX(host.os.name), os_family = MAX(host.os.family), last_seen = MAX(@timestamp) BY agent.id
+            | SORT last_seen DESC
+            | KEEP agent.id, host_name, os_name, os_family, last_seen
+            | LIMIT {% if steps.normalize_inputs.output.scope == 'all' %}{{ consts.max_fleet_agents | plus: 1 }}{% else %}{{ consts.max_agents }}{% endif %}
+
+      # Columns are looked up by name, so editing the KEEP list in
+      # find_endpoints does not shift values. Endpoint metadata has no
+      # host.os.type; a Mac reports host.os.family darwin and host.os.name
+      # macOS. A missing OS column counts as not macOS.
+      - name: plan_targets
+        type: data.parseJson
+        source: |
+          {%- assign scope = steps.normalize_inputs.output.scope -%}
+          {%- assign rows = steps.find_endpoints.output.values -%}
+          {%- assign col_id = -1 -%}
+          {%- assign col_name = -1 -%}
+          {%- assign col_os_name = -1 -%}
+          {%- assign col_os_family = -1 -%}
+          {%- for c in steps.find_endpoints.output.columns -%}
+          {%- if c.name == 'agent.id' -%}{%- assign col_id = forloop.index0 -%}{%- endif -%}
+          {%- if c.name == 'host_name' -%}{%- assign col_name = forloop.index0 -%}{%- endif -%}
+          {%- if c.name == 'os_name' -%}{%- assign col_os_name = forloop.index0 -%}{%- endif -%}
+          {%- if c.name == 'os_family' -%}{%- assign col_os_family = forloop.index0 -%}{%- endif -%}
+          {%- endfor -%}
+          {%- assign max_fleet = consts.max_fleet_agents | plus: 0 -%}
+          {%- assign ids = '' -%}
+          {%- assign targets = '' -%}
+          {%- assign names = '' -%}
+          {%- assign seen = ',' -%}
+          {%- assign count = 0 -%}
+          {%- assign other_os = '' -%}
+          {%- for row in rows -%}
+          {%- assign id = '' -%}
+          {%- if col_id >= 0 -%}{%- assign id = row[col_id] | default: '' | append: '' | downcase | strip -%}{%- endif -%}
+          {%- assign name = id -%}
+          {%- if col_name >= 0 -%}{%- assign name = row[col_name] | default: id | append: '' | strip -%}{%- endif -%}
+          {%- assign os_name = '' -%}
+          {%- if col_os_name >= 0 -%}{%- assign os_name = row[col_os_name] | default: '' | append: '' | downcase | strip -%}{%- endif -%}
+          {%- assign os_family = '' -%}
+          {%- if col_os_family >= 0 -%}{%- assign os_family = row[col_os_family] | default: '' | append: '' | downcase | strip -%}{%- endif -%}
+          {%- assign os_prefix = os_name | slice: 0, 3 -%}
+          {%- assign is_mac = false -%}
+          {%- if os_family == 'darwin' or os_prefix == 'mac' -%}{%- assign is_mac = true -%}{%- endif -%}
+          {%- assign os = os_name | default: os_family | default: 'unknown OS' -%}
+          {%- assign needle = ',' | append: id | append: ',' -%}
+          {%- if id == '' or seen contains needle -%}
+          {%- elsif is_mac == false -%}
+          {%- assign seen = seen | append: id | append: ',' -%}
+          {%- assign other_os = other_os | append: name | append: ' (' | append: os | append: '), ' -%}
+          {%- else -%}
+          {%- assign seen = seen | append: id | append: ',' -%}
+          {%- capture q -%}{{ id | json }}{%- endcapture -%}
+          {%- capture t -%}{"agent_id":{{ id | json }},"host_name":{{ name | json }}}{%- endcapture -%}
+          {%- if count > 0 -%}
+          {%- assign ids = ids | append: ',' -%}
+          {%- assign targets = targets | append: ',' -%}
+          {%- assign names = names | append: ', ' -%}
+          {%- endif -%}
+          {%- assign ids = ids | append: q -%}
+          {%- assign targets = targets | append: t -%}
+          {%- assign names = names | append: name -%}
+          {%- assign count = count | plus: 1 -%}
+          {%- endif -%}
+          {%- endfor -%}
+          {%- assign missing = '' -%}
+          {%- if scope == 'host' -%}
+          {%- assign requested = steps.normalize_inputs.output.agent_ids | split: ',' -%}
+          {%- for r in requested -%}
+          {%- assign needle = ',' | append: r | append: ',' -%}
+          {%- unless seen contains needle -%}{%- assign missing = missing | append: r | append: ', ' -%}{%- endunless -%}
+          {%- endfor -%}
+          {%- endif -%}
+          {%- assign reason = '' -%}
+          {%- if steps.find_endpoints.error -%}
+          {%- assign reason = 'Could not read endpoint metadata from ' | append: consts.endpoint_metadata_index | append: ': ' | append: steps.find_endpoints.error.message -%}
+          {%- elsif scope == 'all' and rows.size > max_fleet -%}
+          {%- assign reason = 'More than ' | append: max_fleet | append: ' macOS endpoints matched. Raise consts.max_fleet_agents or lower consts.fleet_seen_within_days.' -%}
+          {%- elsif count == 0 -%}
+          {%- assign reason = 'No macOS Elastic Defend endpoint in scope.' -%}
+          {%- endif -%}
+          {%- assign needs_approval = 'no' -%}
+          {%- assign approval_flag = consts.require_approval_for_all | default: 'yes' | strip | downcase -%}
+          {%- if scope == 'all' and approval_flag != 'no' -%}{%- assign needs_approval = 'yes' -%}{%- endif -%}
+          {"ready":{% if reason == '' %}"yes"{% else %}"no"{% endif %},"reason":{{ reason | json }},"needs_approval":"{{ needs_approval }}","count":{{ count }},"agent_ids":[{{ ids }}],"targets":[{{ targets }}],"host_names":{{ names | json }},"other_os":{{ other_os | remove_last: ', ' | json }},"missing":{{ missing | remove_last: ', ' | json }}}
+
+      - name: log_targets
+        type: console
+        with:
+          message: >-
+            Targets: {{ steps.plan_targets.output.count }} macOS endpoint(s){% if steps.plan_targets.output.count <= 50 %}: {{ steps.plan_targets.output.host_names }}{% endif %}.
+            {% if steps.plan_targets.output.other_os != '' %} Skipped, not macOS: {{ steps.plan_targets.output.other_os }}.{% endif %}
+            {% if steps.plan_targets.output.missing != '' %} Skipped, no Elastic Defend endpoint metadata: {{ steps.plan_targets.output.missing }}.{% endif %}
+            {% if steps.plan_targets.output.ready != 'yes' %} Not submitted: {{ steps.plan_targets.output.reason }}{% endif %}
+
+      - name: when_targets_found
+        type: if
+        condition: "steps.plan_targets.output.ready: yes"
+        steps:
+          - name: when_approval_needed
+            type: if
+            condition: "steps.plan_targets.output.needs_approval: yes"
+            steps:
+              - name: approve_fleet_block
+                type: waitForApproval
+                timeout: 15m
+                on-failure:
+                  continue: true
+                with:
+                  message: |
+                    {% if steps.normalize_inputs.output.action == 'unblock' -%}
+                    Remove the block on {{ steps.normalize_inputs.output.ip }}{{ steps.normalize_inputs.output.domain }} from {{ steps.plan_targets.output.count }} macOS endpoint(s)?
+                    {% if steps.classify_block.output.kind == 'domain' %}Each Mac removes the domain, its www. name, and the addresses blocked for it.{% endif %}
+                    Offline Macs remove it when they next check in, unless the queued action has expired.
+                    {%- else -%}
+                    Block {{ steps.normalize_inputs.output.ip }}{{ steps.normalize_inputs.output.domain }} with pf on {{ steps.plan_targets.output.count }} macOS endpoint(s)?
+                    {% if steps.classify_block.output.kind == 'domain' %}{% assign dm = consts.domain_block_method | default: 'hosts' %}{% if dm == 'hosts' %}Each Mac points the domain and its www. name at 0.0.0.0 in /etc/hosts.{% elsif dm == 'ip' %}Each Mac resolves the domain and its www. name and blocks the public addresses with pf. A shared CDN address also cuts off other sites.{% elsif dm == 'both' %}Each Mac points the domain and its www. name at 0.0.0.0 in /etc/hosts and blocks their public addresses with pf. A shared CDN address also cuts off other sites.{% else %}Each Mac only resolves and logs the domain's addresses. Nothing is blocked while consts.domain_block_method is log.{% endif %}{% endif %}
+                    Duration: {% if steps.normalize_inputs.output.duration_hours == '0' %}no expiry, until removed by hand{% else %}{{ steps.normalize_inputs.output.duration_hours }} hour(s) from now{% endif %}.
+                    The block is saved on disk and reloaded at boot. Offline Macs apply it when they next check in, unless it has expired by then or the queued action has expired.
+                    {%- endif %}
+                  approveLabel: "Run on every Mac"
+                  rejectLabel: "Do not run"
+
+          - name: decide_submit
+            type: data.set
+            with:
+              submit: >-
+                {%- if steps.plan_targets.output.needs_approval != 'yes' -%}yes
+                {%- elsif steps.approve_fleet_block.error -%}no
+                {%- elsif steps.approve_fleet_block.output.response.approved == true -%}yes
+                {%- else -%}no{%- endif -%}
+
+          - name: when_submit
+            type: if
+            condition: "steps.decide_submit.output.submit: yes"
+            steps:
+              # One Execute action covers every target, so a fleet run is a
+              # single request and a single poll. An offline endpoint keeps
+              # the action queued until it checks in or the action expires.
+              - name: submit_block
+                type: kibana.request
+                on-failure:
+                  continue: true
+                with:
+                  method: POST
+                  path: /api/endpoint/action/execute
+                  headers:
+                    kbn-xsrf: "true"
+                  body:
+                    agent_type: endpoint
+                    endpoint_ids: "${{ steps.plan_targets.output.agent_ids }}"
+                    comment: "Workflow Block macOS pf ({{ steps.normalize_inputs.output.action }}, {{ steps.normalize_inputs.output.scope }}) — {{ steps.normalize_inputs.output.ip }}{{ steps.normalize_inputs.output.domain }}. Domain method: {{ consts.domain_block_method }}. Protected addresses are skipped."
+                    parameters:
+                      command: "{{ steps.build_command.output.command }}"
+                      timeout: "${{ consts.execute_timeout_seconds }}"
+
+              - name: fail_on_submit_error
+                type: workflow.fail
+                if: "steps.submit_block.error: *"
+                with:
+                  message: "The Execute response action was not submitted: {{ steps.submit_block.error.message }}"
+
+              - name: remember_action
+                type: data.set
+                with:
+                  action_id: "{{ steps.submit_block.output.data.id | default: '' }}"
+                  action_done: "{% if steps.submit_block.error or steps.submit_block.output.data.id == blank %}true{% else %}false{% endif %}"
+
+              # 30 polls of 5s cover a consts.execute_timeout_seconds of up to
+              # 150, so an online Mac is reported as finished, not pending.
+              - name: poll_action
+                type: while
+                condition: 'variables.action_id: * and not variables.action_id: "" and not variables.action_done: true'
+                max-iterations:
+                  limit: 30
+                  on-limit: continue
+                steps:
+                  - name: wait_for_action
+                    type: wait
+                    with:
+                      duration: 5s
+
+                  - name: fetch_action
+                    type: kibana.request
+                    on-failure:
+                      continue: true
+                    with:
+                      method: GET
+                      path: "/api/endpoint/action/{{ variables.action_id }}"
+                      headers:
+                        kbn-xsrf: "true"
+
+                  - name: mark_action_done
+                    type: data.set
+                    with:
+                      action_done: "{% if steps.fetch_action.output.data.isCompleted %}true{% else %}false{% endif %}"
+
+              # One summary instead of one line per Mac keeps a fleet run
+              # readable. Each Mac counts as succeeded (its blocks changed),
+              # unchanged (it ran but had nothing to do: the block expired
+              # before the queued action ran, there was nothing to unblock,
+              # or consts.domain_block_method is log), failed, or pending
+              # (offline or still running).
+              - name: summarize_action
+                type: data.parseJson
+                source: |
+                  {%- assign d = steps.fetch_action.output.data -%}
+                  {%- assign ok = 0 -%}
+                  {%- assign unchanged = 0 -%}
+                  {%- assign unchanged_names = '' -%}
+                  {%- assign failed_count = 0 -%}
+                  {%- assign first_out = '' -%}
+                  {%- assign failed = '' -%}
+                  {%- assign pending = 0 -%}
+                  {%- assign pending_names = '' -%}
+                  {%- for t in steps.plan_targets.output.targets -%}
+                  {%- assign eid = t.agent_id -%}
+                  {%- assign st = d.agentState[eid] -%}
+                  {%- assign stdout = d.outputs[eid].content.stdout | default: '' | append: '' -%}
+                  {%- assign out = stdout | append: ' ' | append: d.outputs[eid].content.stderr | strip | truncate: 300 -%}
+                  {%- assign noop = '' -%}
+                  {%- if stdout contains 'EXPIRED_BEFORE_APPLIED' -%}{%- assign noop = 'expired before the action ran' -%}
+                  {%- elsif stdout contains 'NOT_BLOCKED' -%}{%- assign noop = 'nothing to unblock' -%}
+                  {%- elsif stdout contains 'RESOLVED_ONLY' -%}{%- assign noop = 'only logged' -%}{%- endif -%}
+                  {%- if st.isCompleted and st.wasSuccessful and noop != '' -%}
+                  {%- assign unchanged = unchanged | plus: 1 -%}
+                  {%- if unchanged <= 20 -%}{%- assign unchanged_names = unchanged_names | append: t.host_name | append: ' (' | append: noop | append: '), ' -%}{%- endif -%}
+                  {%- elsif st.isCompleted and st.wasSuccessful -%}
+                  {%- assign ok = ok | plus: 1 -%}
+                  {%- if first_out == '' -%}{%- assign first_out = out -%}{%- endif -%}
+                  {%- elsif st.isCompleted -%}
+                  {%- assign failed_count = failed_count | plus: 1 -%}
+                  {%- if failed_count <= 20 -%}{%- assign failed = failed | append: t.host_name | append: ' [' | append: out | append: ']; ' -%}{%- endif -%}
+                  {%- else -%}
+                  {%- assign pending = pending | plus: 1 -%}
+                  {%- if pending <= 50 -%}{%- assign pending_names = pending_names | append: t.host_name | append: ', ' -%}{%- endif -%}
+                  {%- endif -%}
+                  {%- endfor -%}
+                  {"succeeded":{{ ok }},"unchanged":{{ unchanged }},"unchanged_hosts":{{ unchanged_names | remove_last: ', ' | json }},"failed":{{ failed_count }},"pending":{{ pending }},"failed_hosts":{{ failed | remove_last: '; ' | json }},"pending_hosts":{{ pending_names | remove_last: ', ' | json }},"pending_more":{% if pending > 50 %}{{ pending | minus: 50 }}{% else %}0{% endif %},"first_output":{{ first_out | json }}}
+
+              - name: log_action_result
+                type: console
+                with:
+                  message: >-
+                    {%- assign s = steps.summarize_action.output -%}
+                    action_id={{ variables.action_id }}
+                    succeeded={{ s.succeeded }} unchanged={{ s.unchanged }} failed={{ s.failed }} pending={{ s.pending }}.
+                    {% if s.unchanged_hosts != '' %} Unchanged{% if s.unchanged > 20 %} (first 20){% endif %}: {{ s.unchanged_hosts }}.{% endif %}
+                    {% if s.failed_hosts != '' %} Failed{% if s.failed > 20 %} (first 20){% endif %}: {{ s.failed_hosts }}{% endif %}
+                    {% if s.pending > 0 %} Pending (offline or still running; they run the action when they check in, until it expires): {{ s.pending_hosts }}{% if s.pending_more > 0 %} and {{ s.pending_more }} more{% endif %}. Check Security → Endpoints → Response actions history.{% endif %}
+                    {% if s.first_output != '' %} Output from the first Mac whose blocks changed: {{ s.first_output }}{% endif %}
+                    On a Mac, list blocks and expiry: sh /etc/pf.anchors/{{ consts.pf_name }}.sh status.
+                    Remove one IP or domain: sudo sh /etc/pf.anchors/{{ consts.pf_name }}.sh unblock <ip-or-domain>
+            else:
+              - name: log_not_approved
+                type: console
+                with:
+                  message: "Not submitted. {% if steps.approve_fleet_block.error %}The approval did not complete: {{ steps.approve_fleet_block.error.message }}{% else %}The run on every Mac was rejected.{% endif %}"
+        else:
+          - name: log_no_targets
+            type: console
+            with:
+              message: "Not submitted. {{ steps.plan_targets.output.reason }}"
+    else:
+      - name: log_rejected
+        type: console
+        with:
+          message: "Not submitted. {{ steps.classify_block.output.reject_reason | strip }}"
+
+  # The run's result, which a workflow that runs this one with
+  # workflow.execute reads from that step's output. action is block or
+  # unblock. result is submitted,
+  # rejected (the inputs or consts were refused), no_targets, or
+  # not_approved, and reason says why when it is not submitted. A submitted
+  # run counts each Mac as succeeded (its blocks changed), unchanged (it ran
+  # but had nothing to do), failed (it ran the action and reported an
+  # error), or pending (offline or still running). A failed submission
+  # fails the run instead, at fail_on_submit_error.
+  - name: emit_result
+    type: workflow.output
+    with:
+      result: >-
+        {%- if steps.classify_block.output.ready != 'yes' -%}rejected
+        {%- elsif steps.plan_targets.output.ready != 'yes' -%}no_targets
+        {%- elsif steps.decide_submit.output.submit != 'yes' -%}not_approved
+        {%- else -%}submitted{%- endif -%}
+      reason: >-
+        {%- if steps.classify_block.output.ready != 'yes' -%}{{ steps.classify_block.output.reject_reason | strip }}
+        {%- elsif steps.plan_targets.output.ready != 'yes' -%}{{ steps.plan_targets.output.reason }}
+        {%- elsif steps.decide_submit.output.submit != 'yes' -%}{% if steps.approve_fleet_block.error %}The approval did not complete: {{ steps.approve_fleet_block.error.message }}{% else %}The run on every Mac was rejected.{% endif %}
+        {%- endif -%}
+      action: "{{ steps.normalize_inputs.output.action }}"
+      kind: "{{ steps.classify_block.output.kind | strip }}"
+      target: "{{ steps.normalize_inputs.output.ip }}{{ steps.normalize_inputs.output.domain }}"
+      domain_block_method: "{{ consts.domain_block_method }}"
+      duration_hours: "{{ steps.normalize_inputs.output.duration_hours }}"
+      pf_name: "{{ consts.pf_name }}"
+      action_id: "{{ variables.action_id | default: '' }}"
+      target_count: "${{ steps.plan_targets.output.count | default: 0 }}"
+      succeeded: "${{ steps.summarize_action.output.succeeded | default: 0 }}"
+      unchanged: "${{ steps.summarize_action.output.unchanged | default: 0 }}"
+      failed: "${{ steps.summarize_action.output.failed | default: 0 }}"
+      pending: "${{ steps.summarize_action.output.pending | default: 0 }}"
+      unchanged_hosts: "{{ steps.summarize_action.output.unchanged_hosts | default: '' }}"
+      failed_hosts: "{{ steps.summarize_action.output.failed_hosts | default: '' }}"
+      pending_hosts: "{{ steps.summarize_action.output.pending_hosts | default: '' }}"
