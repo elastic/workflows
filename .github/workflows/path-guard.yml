@@ -1,0 +1,116 @@
+name: Path guard
+
+# Blocks PRs that change files outside `library/` and `examples/` unless a repo
+# admin authored them: it sets the `path-guard` commit status, which the `main`
+# ruleset requires, and comments on the PR so nobody approves its workflow runs
+# before an admin has reviewed those files.
+#
+# `pull_request_target` runs this file from `main`, so a PR can't change the
+# check that judges it. It must never check out or run code from the PR; it only
+# reads the PR's file list. Its check runs attach to `main`'s commit, not the
+# PR's, hence the commit status on the PR head.
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions: {}
+
+concurrency:
+  group: path-guard-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+      statuses: write
+    steps:
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const allowedPrefixes = ['library/', 'examples/'];
+            // Renovate's dependency PRs change package.json, the lockfile and
+            // `.github/`; workflows-eng still reviews them.
+            const trustedBots = ['elastic-renovate-prod[bot]'];
+            // GitHub lists at most 3000 files of a PR, so a longer PR can't be checked.
+            const maxListedFiles = 3000;
+            const maxShownFiles = 50;
+            const marker = '<!-- path-guard -->';
+
+            const { owner, repo } = context.repo;
+            const { number, head, user } = context.payload.pull_request;
+
+            const files = await github.paginate(github.rest.pulls.listFiles, {
+              owner,
+              repo,
+              pull_number: number,
+              per_page: 100,
+            });
+            const outside = [
+              ...new Set(
+                files.flatMap(({ filename, previous_filename }) => [filename, previous_filename])
+              ),
+            ].filter((path) => path && !allowedPrefixes.some((prefix) => path.startsWith(prefix)));
+            const truncated = files.length >= maxListedFiles;
+
+            const { data: author } = await github.rest.repos.getCollaboratorPermissionLevel({
+              owner,
+              repo,
+              username: user.login,
+            });
+            const trusted = author.permission === 'admin' || trustedBots.includes(user.login);
+            const blocked = !trusted && (outside.length > 0 || truncated);
+
+            await github.rest.repos.createCommitStatus({
+              owner,
+              repo,
+              sha: head.sha,
+              context: 'path-guard',
+              state: blocked ? 'failure' : 'success',
+              description: blocked
+                ? 'Changes outside library/ and examples/ need a repo admin'
+                : 'Only library/ and examples/ changed, or a repo admin authored it',
+            });
+
+            // File names come from the PR author: keep them inside code spans so
+            // they can't add mentions, links or extra list items to the comment.
+            const shown = outside
+              .slice(0, maxShownFiles)
+              .map((path) => `- \`${path.replace(/[`\r\n]/g, '?')}\``);
+            if (outside.length > maxShownFiles) {
+              shown.push(`- …and ${outside.length - maxShownFiles} more`);
+            }
+            const headline = truncated
+              ? `This PR changes more files than GitHub lists (${maxListedFiles}), so they can't all be checked.`
+              : 'This PR changes files outside `library/` and `examples/`.';
+            const body = blocked
+              ? [
+                  marker,
+                  '',
+                  '> [!CAUTION]',
+                  `> **${headline} It can't be merged unless a repo admin (\`@elastic/workflows-eng\`) authors it.**`,
+                  '>',
+                  "> Don't approve its workflow runs until a repo admin has reviewed the changes: files outside `library/` and `examples/` can change what CI and the catalog publish run.",
+                  ...(shown.length > 0 ? ['', ...shown] : []),
+                  '',
+                  'To get this merged, remove the changes outside `library/` and `examples/`. If they are needed, ask a repo admin to make them in a separate PR.',
+                ].join('\n')
+              : '';
+
+            const issue = { owner, repo, issue_number: number };
+            const comments = (await github.paginate(github.rest.issues.listComments, issue)).filter(
+              (comment) =>
+                comment.user?.login === 'github-actions[bot]' && comment.body?.startsWith(marker)
+            );
+            // Keep an up to date comment instead of re-posting an identical one.
+            if (body && comments.length === 1 && comments[0].body === body) {
+              return;
+            }
+            for (const comment of comments) {
+              await github.rest.issues.deleteComment({ owner, repo, comment_id: comment.id });
+            }
+            if (body) {
+              await github.rest.issues.createComment({ ...issue, body });
+            }
