@@ -1,0 +1,155 @@
+template-metadata:
+  slug: remediate-network-unblock-source-ip-panos
+  version: "1.0.0"
+  availability: ">=9.5.0"
+  name: "Remediate Network - Unblock Source IP (PAN-OS)"
+  description: >-
+    Analyst-triggered companion to the PAN-OS block workflow. Takes an IP
+    address and unregisters the block tag from it on a Palo Alto Networks
+    firewall through the User-ID XML API, which removes it from the dynamic
+    address group that the deny policy uses. The change applies without a
+    commit. If the original containment case is still open, the outcome is
+    added to it as a comment. Use it to lift a block early or to undo a
+    mistaken one.
+  solutions: [security]
+  categories: [response, case-management]
+  install:
+    form:
+      - name: panos-connector
+        label: "PAN-OS HTTP connector"
+        description: >-
+          HTTP connector pointing at the firewall (not Panorama) that owns the
+          dynamic address group, e.g. https://fw.example.com. Authenticate with
+          a custom header X-PAN-KEY set to an API key for a role that is
+          allowed the User-ID API (type=user-id) and nothing else. Use the same
+          connector as the block workflow.
+        inputType: connector
+        connectorType: .http
+        required: true
+      - name: block-tag
+        label: "Block tag"
+        description: >-
+          Tag that the block workflow registered against the attacker IP. Must
+          match the value used at block time.
+        inputType: text
+        required: true
+        default: elastic-block
+
+name: Remediate Network - Unblock Source IP (PAN-OS)
+description: |
+  Unregister the block tag from an IP on the PAN-OS firewall (User-ID XML API) so
+  the deny policy stops matching it, and comment on the open containment case if
+  there is one. Run it manually with the IP that was blocked.
+
+triggers:
+  - type: manual
+    inputs:
+      - name: source_ip
+        type: string
+        description: IP to unblock (e.g. 203.0.113.42), exactly as it was blocked.
+        required: true
+        default: ""
+      - name: reason
+        type: string
+        description: Optional reason, recorded in the case comment.
+        default: ""
+
+consts:
+  block_tag: __install__.block-tag
+
+steps:
+  - name: set_context
+    type: data.set
+    with:
+      source_ip: "{{ inputs.source_ip | strip }}"
+      reason: "{% if inputs.reason != '' and inputs.reason != null %}{{ inputs.reason }}{% else %}manual unblock{% endif %}"
+
+  - name: log_context
+    type: console
+    with:
+      message: "Network unblock (PAN-OS) — {{ steps.set_context.output.source_ip }}: {{ steps.set_context.output.reason }}."
+
+  # The value ends up in a URL path or request body on the firewall, so only
+  # a plain address is accepted.
+  - name: classify_ip
+    type: data.set
+    with:
+      is_valid_ip: "{% assign ip = steps.set_context.output.source_ip %}{% assign octets = ip | split: '.' %}{% assign rest = ip | remove: '.' | remove: '0' | remove: '1' | remove: '2' | remove: '3' | remove: '4' | remove: '5' | remove: '6' | remove: '7' | remove: '8' | remove: '9' %}{% if octets.size == 4 and rest == '' %}true{% else %}false{% endif %}"
+
+  - name: gate_valid_ip
+    type: if
+    condition: 'steps.classify_ip.output.is_valid_ip: "true"'
+    steps:
+      # Look up the containment case so the outcome is recorded next to the
+      # original block. The unblock still runs when no case exists.
+      - name: find_existing_case
+        type: cases.findCases
+        with:
+          searchFields: ["title"]
+          search: "{{ steps.set_context.output.source_ip }}"
+          tags: ["network-containment"]
+          status: open
+        on-failure:
+          continue: true
+
+      - name: decide_case
+        type: data.set
+        with:
+          has_case: "{% if steps.find_existing_case.output.total > 0 %}true{% else %}false{% endif %}"
+          existing_case_id: "{% if steps.find_existing_case.output.total > 0 %}{{ steps.find_existing_case.output.cases[0].id }}{% endif %}"
+
+      # Unregister the tag from the IP. The firewall removes the IP from every
+      # dynamic address group matching the tag; no commit is needed.
+      - name: unregister_block_tag
+        type: http
+        connector-id: __install__.panos-connector
+        with:
+          path: "/api/"
+          method: POST
+          query:
+            type: user-id
+            cmd: '<uid-message><type>update</type><payload><unregister><entry ip="{{ steps.set_context.output.source_ip | escape }}"><tag><member>{{ consts.block_tag }}</member></tag></entry></unregister></payload></uid-message>'
+        on-failure:
+          retry:
+            max-attempts: 2
+            delay: 5s
+          continue: true
+
+      # PAN-OS answers with application/xml, which the http step returns as
+      # base64, so decode before reading the status.
+      - name: evaluate_result
+        type: data.set
+        with:
+          unblock_ok: "{% if steps.unregister_block_tag.error %}false{% else %}{% assign body = steps.unregister_block_tag.output.data | base64_decode %}{% if body contains 'status=\"success\"' %}true{% else %}false{% endif %}{% endif %}"
+          detail: "{% if steps.unregister_block_tag.error %}{{ steps.unregister_block_tag.error }}{% else %}{{ steps.unregister_block_tag.output.data | base64_decode }}{% endif %}"
+
+      - name: log_result
+        type: console
+        with:
+          message: "{% if steps.evaluate_result.output.unblock_ok == 'true' %}Unregistered tag {{ consts.block_tag }} from {{ steps.set_context.output.source_ip }} on PAN-OS.{% else %}PAN-OS unregister FAILED for {{ steps.set_context.output.source_ip }}: {{ steps.evaluate_result.output.detail }}{% endif %}"
+
+      - name: comment_if_case
+        type: if
+        condition: 'steps.decide_case.output.has_case: "true"'
+        steps:
+          - name: record_outcome
+            type: cases.addComment
+            with:
+              case_id: "{{ steps.decide_case.output.existing_case_id }}"
+              comment: |
+                Perimeter block {% if steps.evaluate_result.output.unblock_ok == 'true' %}LIFTED{% else %}NOT lifted (unregister failed){% endif %} for {{ steps.set_context.output.source_ip }}.
+                - Firewall: PAN-OS User-ID unregister, tag "{{ consts.block_tag }}"
+                - Reason: {{ steps.set_context.output.reason }}
+                - Response: {{ steps.evaluate_result.output.detail }}
+            on-failure:
+              continue: true
+    else:
+      - name: log_skip_invalid_ip
+        type: console
+        with:
+          message: "Skipping unblock — '{{ steps.set_context.output.source_ip }}' is not a valid IPv4 address."
+
+  - name: log_summary
+    type: console
+    with:
+      message: "Network unblock workflow finished for {{ steps.set_context.output.source_ip }}."
