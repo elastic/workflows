@@ -1,0 +1,520 @@
+template-metadata:
+  slug: revoke-github-fine-grained-pat-org-access
+  version: "1.0.0"
+  availability: ">=9.7.0"
+  name: "Revoke GitHub Fine-Grained PAT Organization Access"
+  description: >-
+    Revoke a fine-grained personal access token's access to a GitHub
+    organization by immutable token ID. Validates manual inputs, finds the
+    token through GitHub's filtered organization token inventory, presents its
+    non-secret state and blast radius for explicit analyst approval, refreshes
+    the state, sends exactly one revocation request without mutation retries,
+    and verifies that the token is no longer in the organization's inventory.
+    The HTTP connector must use
+    https://api.github.com with a GitHub App user access token. Installation
+    access tokens are not used by this workflow; classic or fine-grained
+    personal access tokens and ordinary OAuth tokens cannot call these
+    GitHub-App-only endpoints. The GitHub App must be installed on the target
+    organization with the organization permission Personal access tokens:
+    write. The user who authorizes the GitHub App must also be authorized to
+    manage fine-grained personal access token access for that organization;
+    app permission does not elevate the user's organization privileges.
+  solutions: [security]
+  categories: [response]
+  install:
+    form:
+      - name: github-api-connector
+        label: "GitHub API HTTP connector"
+        description: >-
+          HTTP connector with base URL https://api.github.com, authenticated
+          with a GitHub App user access token. Installation access tokens,
+          while supported by GitHub for these endpoints, are not used by this
+          workflow. Classic personal access tokens, fine-grained personal
+          access tokens, and ordinary OAuth tokens cannot call these
+          GitHub-App-only endpoints. Install the GitHub App on the target
+          organization with the organization permission Personal access
+          tokens: write, and authorize it as a user who can manage
+          fine-grained personal access token access for that organization.
+        inputType: connector
+        connectorType: .http
+        required: true
+
+name: Revoke GitHub Fine-Grained PAT Organization Access
+description: |
+  Manually revoke a fine-grained personal access token's access to one GitHub
+  organization using the token's immutable numeric `token_id` (the value shown
+  in audit logs and the organization's Active Tokens settings). The workflow
+  fails closed on invalid input or unreadable state, finds exactly one matching
+  token in GitHub's filtered organization inventory, presents only non-secret
+  token metadata for approval, refreshes the token immediately after approval,
+  sends exactly one revocation POST with no mutation retry, and verifies that
+  a second filtered inventory request returns no matching token.
+
+  Configure github-api-connector with base URL https://api.github.com and a
+  GitHub App user access token. Install the app on the target organization with
+  the organization permission Personal access tokens: write. The user who
+  authorizes the app must also be authorized to manage fine-grained personal
+  access token access for that organization; app permission does not elevate
+  the user's organization privileges. Installation access tokens are supported
+  by GitHub for these endpoints but are not used by this workflow. Classic and
+  fine-grained personal access tokens and ordinary OAuth tokens cannot call
+  these GitHub-App-only endpoints. Credentials remain in the connector and are
+  never accepted as workflow inputs or written to workflow output.
+
+triggers:
+  - type: manual
+    inputs:
+      - name: organization
+        type: string
+        description: GitHub organization login from which access will be revoked.
+        required: true
+        default: ""
+      - name: token_id
+        type: string
+        description: >-
+          Immutable numeric `token_id` of the fine-grained personal access
+          token, as shown in GitHub audit logs and Active Tokens settings. This
+          is not the organization-access grant `id` that GitHub calls `pat_id`
+          in endpoint paths.
+        required: true
+        default: ""
+
+steps:
+  # Accept only a canonical GitHub organization login and a bounded decimal ID.
+  # This prevents either input from altering the fixed request path.
+  - name: validate_inputs
+    type: data.parseJson
+    source: |
+      {% assign organization = inputs.organization | default: "" | strip -%}
+      {% assign token_id = inputs.token_id | default: "" | strip -%}
+      {% assign name_characters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-" -%}
+      {% assign digit_characters = "0123456789" -%}
+      {% assign organization_valid = true -%}
+      {% assign token_id_valid = true -%}
+      {% assign organization_first = organization | slice: 0, 1 -%}
+      {% assign organization_last = organization | slice: -1, 1 -%}
+      {% assign token_id_first = token_id | slice: 0, 1 -%}
+      {% if organization == blank or organization.size > 39 or organization_first == "-" or organization_last == "-" or organization contains "--" -%}
+        {% assign organization_valid = false -%}
+      {% endif -%}
+      {% if organization != blank and organization.size <= 39 -%}
+        {% assign organization_last_index = organization.size | minus: 1 -%}
+        {% for index in (0..organization_last_index) -%}
+          {% assign character = organization | slice: index, 1 -%}
+          {% unless name_characters contains character -%}{% assign organization_valid = false -%}{% endunless -%}
+        {% endfor -%}
+      {% endif -%}
+      {% if token_id == blank or token_id.size > 20 or token_id_first == "0" -%}
+        {% assign token_id_valid = false -%}
+      {% endif -%}
+      {% if token_id != blank and token_id.size <= 20 -%}
+        {% assign token_id_last_index = token_id.size | minus: 1 -%}
+        {% for index in (0..token_id_last_index) -%}
+          {% assign character = token_id | slice: index, 1 -%}
+          {% unless digit_characters contains character -%}{% assign token_id_valid = false -%}{% endunless -%}
+        {% endfor -%}
+      {% endif -%}
+      {
+        "valid": {% if organization_valid and token_id_valid %}true{% else %}false{% endif %},
+        "organization": {{ organization | json }},
+        "token_id": {{ token_id | json }}
+      }
+
+  - name: continue_only_with_valid_inputs
+    type: if
+    condition: "${{ steps.validate_inputs.output.valid == true }}"
+    steps:
+      - name: build_api_paths
+        type: data.set
+        with:
+          token_inventory: "/orgs/{{ steps.validate_inputs.output.organization }}/personal-access-tokens?token_id%5B%5D={{ steps.validate_inputs.output.token_id }}"
+
+      - name: get_current_token_details
+        type: http
+        connector-id: __install__.github-api-connector
+        on-failure:
+          continue: true
+        with:
+          method: GET
+          path: "{{ steps.build_api_paths.output.token_inventory }}"
+          headers:
+            Accept: application/vnd.github+json
+            X-GitHub-Api-Version: "2022-11-28"
+
+      # Do not request approval unless GitHub returned the exact immutable ID.
+      - name: classify_current_state
+        type: data.parseJson
+        source: |
+          {%- assign returned_token_id =
+            steps.get_current_token_details.output.data[0].token_id
+            | append: '' -%}
+          {%- assign access_record_id =
+            steps.get_current_token_details.output.data[0].id | append: '' -%}
+          {%- assign repository_selection =
+            steps.get_current_token_details.output.data[0].repository_selection -%}
+          {%- assign access_record_id_valid = true -%}
+          {%- assign repository_selection_valid = false -%}
+          {%- assign digit_characters = "0123456789" -%}
+          {%- if repository_selection == 'all' or
+            repository_selection == 'none' or
+            repository_selection == 'subset' -%}
+            {%- assign repository_selection_valid = true -%}
+          {%- endif -%}
+          {%- assign access_record_id_first =
+            access_record_id | slice: 0, 1 -%}
+          {%- if access_record_id == blank or access_record_id.size > 20
+            or access_record_id_first == "0" -%}
+            {%- assign access_record_id_valid = false -%}
+          {%- endif -%}
+          {%- if access_record_id != blank and access_record_id.size <= 20 -%}
+            {%- assign access_record_id_last_index =
+              access_record_id.size | minus: 1 -%}
+            {%- for index in (0..access_record_id_last_index) -%}
+              {%- assign character = access_record_id | slice: index, 1 -%}
+              {%- unless digit_characters contains character -%}
+                {%- assign access_record_id_valid = false -%}
+              {%- endunless -%}
+            {%- endfor -%}
+          {%- endif -%}
+          {
+            "readable_exact_target": {% if steps.get_current_token_details.error == blank and steps.get_current_token_details.output.data.size == 1 and returned_token_id == steps.validate_inputs.output.token_id and access_record_id_valid and repository_selection_valid %}true{% else %}false{% endif %},
+            "access_record_id": {{ access_record_id | json }}
+          }
+
+      # GitHub's response `id` is the organization-access grant ID (`pat_id`
+      # in endpoint paths). It is deliberately derived from the exact token_id
+      # match above and is never accepted as analyst input.
+      - name: read_selected_repository_blast_radius
+        type: if
+        condition: "${{ steps.classify_current_state.output.readable_exact_target == true and steps.get_current_token_details.output.data[0].repository_selection == 'subset' }}"
+        steps:
+          - name: get_selected_repositories
+            type: http
+            connector-id: __install__.github-api-connector
+            on-failure:
+              continue: true
+            with:
+              method: GET
+              path: "/orgs/{{ steps.validate_inputs.output.organization }}/personal-access-tokens/{{ steps.classify_current_state.output.access_record_id }}/repositories?per_page=100&page=1"
+              headers:
+                Accept: application/vnd.github+json
+                X-GitHub-Api-Version: "2022-11-28"
+
+      - name: classify_approval_context
+        type: data.parseJson
+        source: |
+          {%- assign repository_selection =
+            steps.get_current_token_details.output.data[0].repository_selection -%}
+          {%- assign repository_data_json =
+            steps.get_selected_repositories.output.data | json | strip -%}
+          {%- assign repository_data_first =
+            repository_data_json | slice: 0, 1 -%}
+          {%- assign repository_data_last =
+            repository_data_json | slice: -1, 1 -%}
+          {%- assign repository_array = false -%}
+          {%- if repository_data_first == '[' and
+            repository_data_last == ']' -%}
+            {%- assign repository_array = true -%}
+          {%- endif -%}
+          {
+            "repository_context_readable": {% if repository_selection != 'subset' or steps.get_selected_repositories.error == blank and steps.get_selected_repositories.output.status == 200 and repository_array %}true{% else %}false{% endif %},
+            "repository_result_complete": {% if repository_selection != 'subset' or repository_array and steps.get_selected_repositories.output.data.size < 100 %}true{% else %}false{% endif %}
+          }
+
+      - name: approve_only_exact_readable_target
+        type: if
+        condition: "${{ steps.classify_current_state.output.readable_exact_target == true and steps.classify_approval_context.output.repository_context_readable == true }}"
+        steps:
+          - name: request_approval
+            type: waitForInput
+            timeout: 1h
+            with:
+              message: |-
+                Approve revoking fine-grained personal access token ID
+                {{ steps.validate_inputs.output.token_id }} from GitHub organization
+                {{ steps.validate_inputs.output.organization }}?
+
+                This action removes this token's access to the organization. It
+                does not revoke the token globally or remove access to other
+                organizations. The mutation is intentionally attempted once and
+                is not retried.
+
+                Current non-secret state and blast radius:
+                - Immutable token_id: {{ steps.validate_inputs.output.token_id }}
+                - Organization-access grant id (GitHub path pat_id): {{ steps.classify_current_state.output.access_record_id }}
+                - Token name: {{ steps.get_current_token_details.output.data[0].token_name | default: '(unavailable)' }}
+                - Token owner: {{ steps.get_current_token_details.output.data[0].owner.login | default: '(unavailable)' }}
+                - Owner type: {{ steps.get_current_token_details.output.data[0].owner.type | default: '(unavailable)' }}
+                - Repository selection: {{ steps.get_current_token_details.output.data[0].repository_selection | default: '(unavailable)' }}
+                {% case steps.get_current_token_details.output.data[0].repository_selection %}
+                {% when 'all' %}
+                - Repository blast radius: all repositories in the organization available to the token
+                {% when 'none' %}
+                - Repository blast radius: no repositories
+                {% when 'subset' %}
+                - Selected repositories returned ({{ steps.get_selected_repositories.output.data.size }}):
+                {% for repository in steps.get_selected_repositories.output.data %}
+                  - {{ repository.full_name | default: repository.name | default: '(unnamed repository)' }}
+                {% endfor %}
+                {% if steps.classify_approval_context.output.repository_result_complete %}
+                - Repository inventory completeness: complete (the first 100-item page contained fewer than 100 results)
+                {% else %}
+                - WARNING — repository inventory completeness: incomplete or indeterminate; 100 repositories are shown and additional selected repositories may exist
+                {% endif %}
+                {% else %}
+                - Repository blast radius: unavailable
+                {% endcase %}
+                - Permissions: {{ steps.get_current_token_details.output.data[0].permissions | json }}
+                - Organization access granted: {{ steps.get_current_token_details.output.data[0].access_granted_at | default: '(unavailable)' }}
+                {% assign token_details_json = steps.get_current_token_details.output.data[0] | json %}
+                - Expires: {% unless token_details_json contains '"token_expires_at":' %}unavailable{% elsif steps.get_current_token_details.output.data[0].token_expires_at == nil %}never{% else %}{{ steps.get_current_token_details.output.data[0].token_expires_at }}{% endunless %}
+                - Expired: {{ steps.get_current_token_details.output.data[0].token_expired }}
+                - Last used: {% unless token_details_json contains '"token_last_used_at":' %}unavailable{% elsif steps.get_current_token_details.output.data[0].token_last_used_at == nil %}never{% else %}{{ steps.get_current_token_details.output.data[0].token_last_used_at }}{% endunless %}
+
+                No token credential or raw secret is displayed.
+              schema:
+                type: object
+                properties:
+                  approved:
+                    type: boolean
+                    title: Revoke this token's organization access
+                    default: false
+                  notes:
+                    type: string
+                    title: Analyst notes
+                required:
+                  - approved
+
+          - name: revoke_when_approved
+            type: if
+            condition: "${{ steps.request_approval.output.response.approved == true }}"
+            steps:
+              # Refresh after approval. Continue only to classify and audit any
+              # read failure; mutation still requires an exact fresh match.
+              - name: get_fresh_token_details
+                type: http
+                connector-id: __install__.github-api-connector
+                on-failure:
+                  continue: true
+                with:
+                  method: GET
+                  path: "{{ steps.build_api_paths.output.token_inventory }}"
+                  headers:
+                    Accept: application/vnd.github+json
+                    X-GitHub-Api-Version: "2022-11-28"
+
+              - name: validate_fresh_target
+                type: data.parseJson
+                source: |
+                  {%- assign returned_token_id =
+                    steps.get_fresh_token_details.output.data[0].token_id
+                    | append: '' -%}
+                  {%- assign returned_access_record_id =
+                    steps.get_fresh_token_details.output.data[0].id
+                    | append: '' -%}
+                  {
+                    "read_succeeded": {% if steps.get_fresh_token_details.error == blank %}true{% else %}false{% endif %},
+                    "exact_target": {% if steps.get_fresh_token_details.error == blank and steps.get_fresh_token_details.output.data.size == 1 and returned_token_id == steps.validate_inputs.output.token_id and returned_access_record_id == steps.classify_current_state.output.access_record_id %}true{% else %}false{% endif %}
+                  }
+
+              - name: mutate_only_exact_fresh_target
+                type: if
+                condition: "${{ steps.validate_fresh_target.output.exact_target == true }}"
+                steps:
+                  # Exactly one mutation request. No on-failure retry is defined.
+                  - name: revoke_organization_access
+                    type: http
+                    connector-id: __install__.github-api-connector
+                    on-failure:
+                      continue: true
+                    with:
+                      method: POST
+                      path: "/orgs/{{ steps.validate_inputs.output.organization }}/personal-access-tokens/{{ steps.classify_current_state.output.access_record_id }}"
+                      fetcher:
+                        follow_redirects: false
+                      headers:
+                        Accept: application/vnd.github+json
+                        X-GitHub-Api-Version: "2022-11-28"
+                        Content-Type: application/json
+                      body:
+                        action: revoke
+
+                  # Verification is a single filtered inventory GET. Success
+                  # requires both a successful POST and an empty result.
+                  - name: verify_token_no_longer_visible
+                    type: http
+                    connector-id: __install__.github-api-connector
+                    on-failure:
+                      continue: true
+                    with:
+                      method: GET
+                      path: "{{ steps.build_api_paths.output.token_inventory }}"
+                      headers:
+                        Accept: application/vnd.github+json
+                        X-GitHub-Api-Version: "2022-11-28"
+
+                  - name: classify_verification
+                    type: data.set
+                    with:
+                      post_status: "{% if steps.revoke_organization_access.error %}{{ steps.revoke_organization_access.error.message | slice: 0, 5 }}{% else %}{{ steps.revoke_organization_access.output.status }}{% endif %}"
+                      verification_status: "{% if steps.verify_token_no_longer_visible.error %}{{ steps.verify_token_no_longer_visible.error.message | slice: 0, 5 }}{% else %}{{ steps.verify_token_no_longer_visible.output.status }}{% endif %}"
+                      post_result: >-
+                        {%- assign prefix =
+                          steps.revoke_organization_access.error.message
+                          | default: '' | slice: 0, 5 -%}
+                        {%- assign server_prefix = prefix | slice: 0, 2 -%}
+                        {%- if steps.revoke_organization_access.error == blank -%}
+                        accepted
+                        {%- elsif prefix == '[401]' -%}
+                        authorization_failed
+                        {%- elsif prefix == '[403]' -%}
+                        forbidden_or_rate_limited
+                        {%- elsif prefix == '[404]' -%}
+                        not_found_at_post
+                        {%- elsif prefix == '[422]' -%}
+                        validation_failed
+                        {%- elsif prefix == '[429]' -%}
+                        rate_limited
+                        {%- elsif server_prefix == '[5' -%}
+                        github_server_error
+                        {%- else -%}
+                        transport_failure
+                        {%- endif -%}
+                      state: >-
+                        {%- assign verification_prefix =
+                          steps.verify_token_no_longer_visible.error.message
+                          | default: '' | slice: 0, 5 -%}
+                        {%- assign verification_server_prefix =
+                          verification_prefix | slice: 0, 2 -%}
+                        {%- assign verification_data_json =
+                          steps.verify_token_no_longer_visible.output.data
+                          | json | strip -%}
+                        {%- assign verification_data_first =
+                          verification_data_json | slice: 0, 1 -%}
+                        {%- assign verification_data_last =
+                          verification_data_json | slice: -1, 1 -%}
+                        {%- assign verification_data_array = false -%}
+                        {%- if verification_data_first == '[' and
+                          verification_data_last == ']' -%}
+                          {%- assign verification_data_array = true -%}
+                        {%- endif -%}
+                        {%- if steps.revoke_organization_access.error != blank -%}
+                        post_failed
+                        {%- elsif steps.verify_token_no_longer_visible.error == blank
+                          and steps.verify_token_no_longer_visible.output.status == 200
+                          and verification_data_json == '[]' -%}
+                        verified_absent
+                        {%- elsif steps.verify_token_no_longer_visible.error == blank
+                          and steps.verify_token_no_longer_visible.output.status == 200
+                          and verification_data_array -%}
+                        still_visible
+                        {%- elsif steps.verify_token_no_longer_visible.error == blank -%}
+                        unexpected_verification_response
+                        {%- elsif verification_prefix == '[401]' -%}
+                        verification_authorization_failed
+                        {%- elsif verification_prefix == '[403]' -%}
+                        verification_forbidden_or_rate_limited
+                        {%- elsif verification_prefix == '[429]' -%}
+                        verification_rate_limited
+                        {%- elsif verification_server_prefix == '[5' -%}
+                        verification_github_server_error
+                        {%- else -%}
+                        verification_transport_failure
+                        {%- endif -%}
+
+                  - name: finish_only_when_verified
+                    type: if
+                    condition: "${{ steps.classify_verification.output.state == 'verified_absent' }}"
+                    steps:
+                      - name: log_verified_revocation
+                        type: console
+                        with:
+                          message: |-
+                            Outcome: verified; the single revocation POST completed without error and GitHub's filtered organization token inventory returned HTTP 200 with an empty JSON array for fine-grained personal access token ID {{ steps.validate_inputs.output.token_id }} in organization {{ steps.validate_inputs.output.organization }}.
+                            POST classification: {{ steps.classify_verification.output.post_result }}.
+                            POST status: {{ steps.classify_verification.output.post_status }}.
+                            Verification status: {{ steps.classify_verification.output.verification_status }}.
+                            Responder: {{ steps.request_approval.output.respondedBy }}.
+                            Notes: {{ steps.request_approval.output.response.notes | default: '(none)' }}.
+                            No credential or raw secret was logged.
+                    else:
+                      - name: log_unverified_revocation
+                        type: console
+                        with:
+                          message: |-
+                            Outcome: verification_failed; exactly one revocation POST was sent, but the POST had an error or the follow-up filtered inventory GET did not return an empty result.
+                            Organization: {{ steps.validate_inputs.output.organization }}.
+                            Token ID: {{ steps.validate_inputs.output.token_id }}.
+                            POST classification: {{ steps.classify_verification.output.post_result }}.
+                            POST status: {{ steps.classify_verification.output.post_status }}.
+                            Verification status: {{ steps.classify_verification.output.verification_status }}.
+                            Verification classification: {{ steps.classify_verification.output.state }}.
+                            Responder: {{ steps.request_approval.output.respondedBy }}.
+                            Notes: {{ steps.request_approval.output.response.notes | default: '(none)' }}.
+                            No mutation retry was attempted. No credential, raw secret, or raw error response was logged.
+                      - name: fail_unverified_revocation
+                        type: workflow.fail
+                        with:
+                          message: >-
+                            GitHub fine-grained PAT organization-access revocation
+                            was not verified by an error-free POST followed by an
+                            empty filtered inventory result; no mutation retry was
+                            attempted.
+                          reason: revocation_not_verified
+                else:
+                  - name: log_fresh_target_mismatch
+                    type: console
+                    with:
+                      message: |-
+                        Outcome: failed_closed; no revocation POST was sent because the refreshed token inventory request failed or did not contain the exact approved immutable token ID and organization-access record.
+                        Organization: {{ steps.validate_inputs.output.organization }}.
+                        Token ID: {{ steps.validate_inputs.output.token_id }}.
+                        Fresh read succeeded: {{ steps.validate_fresh_target.output.read_succeeded }}.
+                  - name: fail_fresh_target_mismatch
+                    type: workflow.fail
+                    with:
+                      message: >-
+                        The refreshed GitHub token inventory request failed or
+                        did not match the approved immutable token ID and
+                        organization-access record; no mutation was attempted.
+            else:
+              - name: log_rejected_revocation
+                type: console
+                with:
+                  message: |-
+                    Outcome: no_change; no revocation POST was sent because revocation was rejected.
+                    Organization: {{ steps.validate_inputs.output.organization }}.
+                    Token ID: {{ steps.validate_inputs.output.token_id }}.
+                    Responder: {{ steps.request_approval.output.respondedBy }}.
+                    Notes: {{ steps.request_approval.output.response.notes | default: '(none)' }}.
+                    No credential or raw secret was logged.
+        else:
+          - name: log_unreadable_or_mismatched_target
+            type: console
+            with:
+              message: |-
+                Outcome: failed_closed; no approval was requested and no revocation POST was sent.
+                Organization: {{ steps.validate_inputs.output.organization }}.
+                Token ID: {{ steps.validate_inputs.output.token_id }}.
+                Reason: {% if steps.classify_current_state.output.readable_exact_target != true %}current token details could not be read, did not match the requested immutable token_id, or contained an unsupported repository_selection value{% else %}the selected-repository blast radius was not returned as an HTTP 200 JSON array{% endif %}.
+                No credential, raw secret, or raw error response was logged.
+          - name: fail_unreadable_or_mismatched_target
+            type: workflow.fail
+            with:
+              message: >-
+                GitHub did not return an exact readable token target and
+                readable selected-repository blast radius; no approval was
+                requested and no mutation was attempted.
+    else:
+      - name: log_invalid_inputs
+        type: console
+        with:
+          message: >-
+            Outcome: failed_closed; no GitHub request was made because
+            organization or immutable token_id failed strict validation.
+      - name: fail_invalid_inputs
+        type: workflow.fail
+        with:
+          message: >-
+            A valid GitHub organization login and a decimal immutable token_id
+            are required; no GitHub request was made.
