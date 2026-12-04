@@ -1,0 +1,1011 @@
+template-metadata:
+  slug: remove-github-outside-collaborator
+  version: "1.0.0"
+  availability: ">=9.7.0"
+  name: "Remove GitHub Outside Collaborator"
+  description: >-
+    Remove a repository outside collaborator after validating manual inputs,
+    proving the login is present in a complete direct outside-collaborator
+    inventory, and obtaining explicit analyst approval. The workflow refreshes
+    that inventory immediately before one removal request and verifies absence
+    afterward. Removing access to a private repository may cause GitHub to
+    delete the collaborator's private forks. The GitHub HTTP connector requires
+    a fine-grained personal access token with repository Administration: write
+    permission that remains valid for the workflow's full run. GitHub's
+    collaborator inventory and removal APIs are name-addressed, so the workflow
+    rechecks the repository ID around those calls but cannot eliminate the
+    remaining path-reassignment race.
+  solutions: [security]
+  categories: [response]
+  install:
+    form:
+      - name: github-api-connector
+        label: "GitHub API connector"
+        description: >-
+          HTTP connector with base URL https://api.github.com, authenticated
+          using an Authorization: Bearer header containing a fine-grained
+          personal access token. Grant repository Administration: write
+          permission for repositories this workflow may remediate, and choose
+          an expiration that extends beyond the one-hour approval window and
+          the remaining read, removal, and verification requests. Do not use a
+          GitHub App JWT or a static one-hour installation access token.
+        inputType: connector
+        connectorType: .http
+        required: true
+
+name: Remove GitHub Outside Collaborator
+description: |
+  Manually inspect and remove a user's direct outside-collaborator grant from
+  one GitHub repository. Each read asks GitHub for up to 100 collaborators with
+  `affiliation=outside`. The workflow proceeds only when the response is an
+  array with fewer than 100 entries and contains exactly one case-insensitive
+  login match. It requires explicit approval, refreshes that complete inventory
+  and confirms the immutable repository and GitHub user IDs before mutation,
+  sends exactly one removal request, and verifies that the user ID is absent
+  from a complete follow-up inventory.
+
+  Removing access to a private repository may cause GitHub to delete the
+  collaborator's private forks. This workflow does not itself call a fork,
+  issue, pull-request, or package API. Any unreadable, non-array, malformed,
+  ambiguous, or exactly 100-item inventory fails closed.
+
+  GitHub does not provide repository-ID-addressed collaborator inventory or
+  removal endpoints. The workflow rechecks that the owner/repository path still
+  resolves to the approved immutable repository ID after each inventory read
+  and immediately before removal, but a path reassignment between that final
+  check and the name-addressed DELETE remains possible.
+
+triggers:
+  - type: manual
+    inputs:
+      - name: owner
+        type: string
+        description: GitHub organization or account that owns the repository.
+        required: true
+        default: ""
+      - name: repository
+        type: string
+        description: GitHub repository name.
+        required: true
+        default: ""
+      - name: username
+        type: string
+        description: GitHub username whose direct collaborator grant should be removed.
+        required: true
+        default: ""
+
+steps:
+  # Canonicalize once and apply the same conservative GitHub identifier
+  # allowlists and bounds used by sibling repository-response templates. Every
+  # request and audit message below uses only these validated outputs.
+  - name: validate_path_segments
+    type: data.set
+    with:
+      owner: "{{ inputs.owner | default: '' | strip }}"
+      repository: "{{ inputs.repository | default: '' | strip }}"
+      username: "{{ inputs.username | default: '' | strip }}"
+      valid: >-
+        {%- assign raw_owner = inputs.owner | default: '' -%}
+        {%- assign raw_repository = inputs.repository | default: '' -%}
+        {%- assign raw_username = inputs.username | default: '' -%}
+        {%- assign owner = raw_owner | strip -%}
+        {%- assign repository = raw_repository | strip -%}
+        {%- assign username = raw_username | strip -%}
+        {%- assign owner_allowed =
+        'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-' -%}
+        {%- assign username_allowed =
+        'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-' -%}
+        {%- assign repository_allowed =
+        'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-' -%}
+        {%- assign owner_first = owner | slice: 0, 1 -%}
+        {%- assign owner_last = owner | slice: -1, 1 -%}
+        {%- assign username_first = username | slice: 0, 1 -%}
+        {%- assign username_last = username | slice: -1, 1 -%}
+        {%- assign valid = true -%}
+        {%- if owner == blank or raw_owner != owner or owner.size > 39 or
+        owner_first == '-' or owner_last == '-' or owner contains '--' -%}
+          {%- assign valid = false -%}
+        {%- endif -%}
+        {%- if owner != blank and owner.size <= 39 -%}
+          {%- assign owner_last_index = owner.size | minus: 1 -%}
+          {%- for index in (0..owner_last_index) -%}
+            {%- assign character = owner | slice: index, 1 -%}
+            {%- unless owner_allowed contains character -%}
+              {%- assign valid = false -%}
+            {%- endunless -%}
+          {%- endfor -%}
+        {%- endif -%}
+        {%- if username == blank or raw_username != username or username.size >
+        39 or username_first == '-' or username_last == '-' or username contains
+        '--' -%}
+          {%- assign valid = false -%}
+        {%- endif -%}
+        {%- if username != blank and username.size <= 39 -%}
+          {%- assign username_last_index = username.size | minus: 1 -%}
+          {%- for index in (0..username_last_index) -%}
+            {%- assign character = username | slice: index, 1 -%}
+            {%- unless username_allowed contains character -%}
+              {%- assign valid = false -%}
+            {%- endunless -%}
+          {%- endfor -%}
+        {%- endif -%}
+        {%- if repository == blank or raw_repository != repository or
+        repository.size > 100 or repository == '.' or repository == '..' -%}
+          {%- assign valid = false -%}
+        {%- endif -%}
+        {%- if repository != blank and repository.size <= 100 -%}
+          {%- assign repository_last_index = repository.size | minus: 1 -%}
+          {%- for index in (0..repository_last_index) -%}
+            {%- assign character = repository | slice: index, 1 -%}
+            {%- unless repository_allowed contains character -%}
+              {%- assign valid = false -%}
+            {%- endunless -%}
+          {%- endfor -%}
+        {%- endif -%}
+        {{- valid -}}
+
+  - name: continue_only_with_safe_target
+    type: if
+    condition: "${{ steps.validate_path_segments.output.valid == 'true' }}"
+    steps:
+      - name: get_repository_for_review
+        type: http
+        connector-id: __install__.github-api-connector
+        on-failure:
+          continue: true
+        with:
+          method: GET
+          path: "/repos/{{ steps.validate_path_segments.output.owner }}/{{ steps.validate_path_segments.output.repository }}"
+          headers:
+            Accept: "application/vnd.github+json"
+            X-GitHub-Api-Version: "2022-11-28"
+
+      - name: classify_review_repository
+        type: data.parseJson
+        source: |
+          {%- assign repository_id_json =
+            steps.get_repository_for_review.output.data.id | json -%}
+          {%- assign repository_id_json_first =
+            repository_id_json | slice: 0, 1 -%}
+          {%- assign repository_id =
+            steps.get_repository_for_review.output.data.id | append: "" -%}
+          {%- assign repository_id_first = repository_id | slice: 0, 1 -%}
+          {%- assign repository_id_valid = true -%}
+          {%- assign digits = "0123456789" -%}
+          {%- unless digits contains repository_id_json_first -%}
+            {%- assign repository_id_valid = false -%}
+          {%- endunless -%}
+          {%- if steps.get_repository_for_review.error != blank or
+            repository_id == blank or repository_id.size > 20 or
+            repository_id_first == "0" -%}
+            {%- assign repository_id_valid = false -%}
+          {%- endif -%}
+          {%- if repository_id != blank and repository_id.size <= 20 -%}
+            {%- assign repository_id_last_index = repository_id.size | minus: 1 -%}
+            {%- for index in (0..repository_id_last_index) -%}
+              {%- assign character = repository_id | slice: index, 1 -%}
+              {%- unless digits contains character -%}
+                {%- assign repository_id_valid = false -%}
+              {%- endunless -%}
+            {%- endfor -%}
+          {%- endif -%}
+          {
+            "state": {% if repository_id_valid %}"valid"{% else %}"failed"{% endif %},
+            "repository_id": {{ repository_id | json }}
+          }
+
+      - name: list_outside_collaborators_for_review
+        type: http
+        connector-id: __install__.github-api-connector
+        on-failure:
+          continue: true
+        with:
+          method: GET
+          path: "/repos/{{ steps.validate_path_segments.output.owner }}/{{ steps.validate_path_segments.output.repository }}/collaborators"
+          headers:
+            Accept: "application/vnd.github+json"
+            X-GitHub-Api-Version: "2022-11-28"
+          query:
+            affiliation: outside
+            per_page: "100"
+
+      - name: classify_review_read
+        type: data.parseJson
+        source: |
+          {%- assign response_json =
+            steps.list_outside_collaborators_for_review.output.data | json -%}
+          {%- assign response_first = response_json | slice: 0, 1 -%}
+          {%- assign response_is_array = false -%}
+          {%- assign result_count = 0 -%}
+          {%- assign page_complete = false -%}
+          {%- assign rows_valid = false -%}
+          {%- assign match_count = 0 -%}
+          {%- assign matched_login = "" -%}
+          {%- assign matched_user_id = "" -%}
+          {%- assign matched_type = "" -%}
+          {%- assign matched_role = "" -%}
+          {%- assign matched_permissions = nil -%}
+          {%- if steps.list_outside_collaborators_for_review.error == blank
+            and response_first == "[" -%}
+            {%- assign response_is_array = true -%}
+            {%- assign rows_valid = true -%}
+            {%- assign result_count =
+              steps.list_outside_collaborators_for_review.output.data | size -%}
+            {%- if result_count < 100 -%}
+              {%- assign page_complete = true -%}
+            {%- endif -%}
+            {%- assign expected_login =
+              steps.validate_path_segments.output.username | downcase -%}
+            {%- for collaborator in
+              steps.list_outside_collaborators_for_review.output.data -%}
+              {%- assign raw_login = collaborator.login | default: "" -%}
+              {%- assign returned_login = raw_login | strip -%}
+              {%- assign user_id_json = collaborator.id | json -%}
+              {%- assign user_id_json_first =
+                user_id_json | slice: 0, 1 -%}
+              {%- assign returned_user_id =
+                collaborator.id | append: "" -%}
+              {%- assign login_json = collaborator.login | json -%}
+              {%- assign login_json_first = login_json | slice: 0, 1 -%}
+              {%- assign login_first = returned_login | slice: 0, 1 -%}
+              {%- assign login_last = returned_login | slice: -1, 1 -%}
+              {%- assign login_valid = true -%}
+              {%- if login_json_first != '"' or returned_login == blank or
+                raw_login != returned_login or returned_login.size > 39 or
+                login_first == "-" or login_last == "-" or
+                returned_login contains "--" -%}
+                {%- assign login_valid = false -%}
+              {%- endif -%}
+              {%- assign login_allowed =
+                "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-" -%}
+              {%- if returned_login != blank and returned_login.size <= 39 -%}
+                {%- assign login_last_index = returned_login.size | minus: 1 -%}
+                {%- for index in (0..login_last_index) -%}
+                  {%- assign character = returned_login | slice: index, 1 -%}
+                  {%- unless login_allowed contains character -%}
+                    {%- assign login_valid = false -%}
+                  {%- endunless -%}
+                {%- endfor -%}
+              {%- endif -%}
+              {%- assign user_id_first = returned_user_id | slice: 0, 1 -%}
+              {%- assign user_id_valid = true -%}
+              {%- assign digits = "0123456789" -%}
+              {%- unless digits contains user_id_json_first -%}
+                {%- assign user_id_valid = false -%}
+              {%- endunless -%}
+              {%- if returned_user_id == blank or returned_user_id.size > 20 or
+                user_id_first == "0" -%}
+                {%- assign user_id_valid = false -%}
+              {%- endif -%}
+              {%- if returned_user_id != blank and returned_user_id.size <= 20 -%}
+                {%- assign user_id_last_index =
+                  returned_user_id.size | minus: 1 -%}
+                {%- for index in (0..user_id_last_index) -%}
+                  {%- assign character = returned_user_id | slice: index, 1 -%}
+                  {%- unless digits contains character -%}
+                    {%- assign user_id_valid = false -%}
+                  {%- endunless -%}
+                {%- endfor -%}
+              {%- endif -%}
+              {%- if login_valid == false or user_id_valid == false -%}
+                {%- assign rows_valid = false -%}
+              {%- endif -%}
+              {%- assign returned_login_lower = returned_login | downcase -%}
+              {%- if returned_login_lower == expected_login -%}
+                {%- assign match_count = match_count | plus: 1 -%}
+                {%- assign matched_login = returned_login -%}
+                {%- assign matched_user_id = returned_user_id -%}
+                {%- assign matched_type = collaborator.type -%}
+                {%- assign matched_role = collaborator.role_name -%}
+                {%- assign matched_permissions = collaborator.permissions -%}
+              {%- endif -%}
+            {%- endfor -%}
+          {%- endif -%}
+          {
+            "state": {% if response_is_array and page_complete and rows_valid and match_count == 1 %}"present"{% elsif response_is_array and page_complete and rows_valid and match_count == 0 %}"absent"{% else %}"failed"{% endif %},
+            "response_is_array": {{ response_is_array }},
+            "result_count": {{ result_count }},
+            "page_complete": {{ page_complete }},
+            "rows_valid": {{ rows_valid }},
+            "match_count": {{ match_count }},
+            "matched": {
+              "login": {{ matched_login | json }},
+              "user_id": {{ matched_user_id | json }},
+              "type": {{ matched_type | json }},
+              "role_name": {{ matched_role | json }},
+              "permissions": {{ matched_permissions | json }}
+            }
+          }
+
+      # The collaborator inventory is name-addressed. Re-resolve the path after
+      # the read so approval cannot combine an old repository ID with an
+      # inventory from a replacement repository.
+      - name: get_repository_after_review_inventory
+        type: http
+        connector-id: __install__.github-api-connector
+        on-failure:
+          continue: true
+        with:
+          method: GET
+          path: "/repos/{{ steps.validate_path_segments.output.owner }}/{{ steps.validate_path_segments.output.repository }}"
+          headers:
+            Accept: "application/vnd.github+json"
+            X-GitHub-Api-Version: "2022-11-28"
+
+      - name: classify_review_path_binding
+        type: data.parseJson
+        source: |
+          {%- assign repository_id_json =
+            steps.get_repository_after_review_inventory.output.data.id | json -%}
+          {%- assign repository_id_json_first =
+            repository_id_json | slice: 0, 1 -%}
+          {%- assign repository_id =
+            steps.get_repository_after_review_inventory.output.data.id
+            | append: "" -%}
+          {%- assign digits = "0123456789" -%}
+          {%- assign same = false -%}
+          {%- if steps.get_repository_after_review_inventory.error == blank
+            and steps.get_repository_after_review_inventory.output.status == 200
+            and digits contains repository_id_json_first
+            and repository_id ==
+              steps.classify_review_repository.output.repository_id -%}
+            {%- assign same = true -%}
+          {%- endif -%}
+          {
+            "state": {% if same %}"same"{% else %}"failed"{% endif %},
+            "repository_id": {{ repository_id | json }}
+          }
+
+      - name: continue_after_review_read
+        type: if
+        condition: "${{ steps.classify_review_repository.output.state == 'valid' and steps.classify_review_read.output.state == 'present' and steps.classify_review_path_binding.output.state == 'same' }}"
+        steps:
+          - name: request_approval
+            type: waitForInput
+            timeout: 1h
+            with:
+              message: |-
+                Approve removal of GitHub repository collaborator
+                {{ steps.validate_path_segments.output.username }} from
+                {{ steps.validate_path_segments.output.owner }}/{{ steps.validate_path_segments.output.repository }}?
+
+                Allowlisted non-secret outside-collaborator metadata:
+                - Repository ID: {{ steps.classify_review_repository.output.repository_id }}
+                - User login: {{ steps.classify_review_read.output.matched.login | default: '(not returned)' }}
+                - User ID: {{ steps.classify_review_read.output.matched.user_id }}
+                - User type: {{ steps.classify_review_read.output.matched.type | default: '(not returned)' }}
+                - Role name: {{ steps.classify_review_read.output.matched.role_name | default: '(not returned)' }}
+                - Permissions: {{ steps.classify_review_read.output.matched.permissions | json }}
+                - Outside collaborators returned: {{ steps.classify_review_read.output.result_count }}
+
+                WARNING: Removing access to a private repository may cause
+                GitHub to delete the collaborator's private forks. This workflow
+                does not itself call a fork, issue, pull-request, or package
+                API. Fresh repository and user identity checks will run after
+                approval and before the single DELETE.
+              schema:
+                type: object
+                properties:
+                  approved:
+                    type: boolean
+                    title: Remove the direct collaborator grant
+                    default: false
+                  notes:
+                    type: string
+                    title: Analyst notes
+                required:
+                  - approved
+
+          - name: remove_when_approved
+            type: if
+            condition: "${{ steps.request_approval.output.response.approved == true }}"
+            steps:
+              - name: get_repository_fresh
+                type: http
+                connector-id: __install__.github-api-connector
+                on-failure:
+                  continue: true
+                with:
+                  method: GET
+                  path: "/repos/{{ steps.validate_path_segments.output.owner }}/{{ steps.validate_path_segments.output.repository }}"
+                  headers:
+                    Accept: "application/vnd.github+json"
+                    X-GitHub-Api-Version: "2022-11-28"
+
+              - name: classify_fresh_repository
+                type: data.parseJson
+                source: |
+                  {%- assign repository_id_json =
+                    steps.get_repository_fresh.output.data.id | json -%}
+                  {%- assign repository_id_json_first =
+                    repository_id_json | slice: 0, 1 -%}
+                  {%- assign repository_id =
+                    steps.get_repository_fresh.output.data.id | append: "" -%}
+                  {%- assign repository_id_first = repository_id | slice: 0, 1 -%}
+                  {%- assign repository_id_valid = true -%}
+                  {%- assign digits = "0123456789" -%}
+                  {%- unless digits contains repository_id_json_first -%}
+                    {%- assign repository_id_valid = false -%}
+                  {%- endunless -%}
+                  {%- if steps.get_repository_fresh.error != blank or
+                    repository_id == blank or repository_id.size > 20 or
+                    repository_id_first == "0" -%}
+                    {%- assign repository_id_valid = false -%}
+                  {%- endif -%}
+                  {%- if repository_id != blank and repository_id.size <= 20 -%}
+                    {%- assign repository_id_last_index =
+                      repository_id.size | minus: 1 -%}
+                    {%- for index in (0..repository_id_last_index) -%}
+                      {%- assign character = repository_id | slice: index, 1 -%}
+                      {%- unless digits contains character -%}
+                        {%- assign repository_id_valid = false -%}
+                      {%- endunless -%}
+                    {%- endfor -%}
+                  {%- endif -%}
+                  {%- assign repository_id_matches = false -%}
+                  {%- if repository_id_valid and repository_id ==
+                    steps.classify_review_repository.output.repository_id -%}
+                    {%- assign repository_id_matches = true -%}
+                  {%- endif -%}
+                  {
+                    "state": {% if repository_id_matches %}"same"{% elsif repository_id_valid %}"changed"{% else %}"failed"{% endif %},
+                    "repository_id": {{ repository_id | json }}
+                  }
+
+              - name: list_outside_collaborators_fresh
+                type: http
+                connector-id: __install__.github-api-connector
+                on-failure:
+                  continue: true
+                with:
+                  method: GET
+                  path: "/repos/{{ steps.validate_path_segments.output.owner }}/{{ steps.validate_path_segments.output.repository }}/collaborators"
+                  headers:
+                    Accept: "application/vnd.github+json"
+                    X-GitHub-Api-Version: "2022-11-28"
+                  query:
+                    affiliation: outside
+                    per_page: "100"
+
+              - name: classify_fresh_read
+                type: data.parseJson
+                source: |
+                  {%- assign response_json =
+                    steps.list_outside_collaborators_fresh.output.data | json -%}
+                  {%- assign response_first = response_json | slice: 0, 1 -%}
+                  {%- assign response_is_array = false -%}
+                  {%- assign result_count = 0 -%}
+                  {%- assign page_complete = false -%}
+                  {%- assign rows_valid = false -%}
+                  {%- assign match_count = 0 -%}
+                  {%- assign matched_login = "" -%}
+                  {%- if steps.list_outside_collaborators_fresh.error == blank
+                    and response_first == "[" -%}
+                    {%- assign response_is_array = true -%}
+                    {%- assign rows_valid = true -%}
+                    {%- assign result_count =
+                      steps.list_outside_collaborators_fresh.output.data | size -%}
+                    {%- if result_count < 100 -%}
+                      {%- assign page_complete = true -%}
+                    {%- endif -%}
+                    {%- assign expected_user_id =
+                      steps.classify_review_read.output.matched.user_id | append: "" -%}
+                    {%- for collaborator in
+                      steps.list_outside_collaborators_fresh.output.data -%}
+                      {%- assign raw_login = collaborator.login | default: "" -%}
+                      {%- assign returned_login = raw_login | strip -%}
+                      {%- assign user_id_json = collaborator.id | json -%}
+                      {%- assign user_id_json_first =
+                        user_id_json | slice: 0, 1 -%}
+                      {%- assign returned_user_id =
+                        collaborator.id | append: "" -%}
+                      {%- assign login_json = collaborator.login | json -%}
+                      {%- assign login_json_first = login_json | slice: 0, 1 -%}
+                      {%- assign login_first = returned_login | slice: 0, 1 -%}
+                      {%- assign login_last = returned_login | slice: -1, 1 -%}
+                      {%- assign login_valid = true -%}
+                      {%- if login_json_first != '"' or returned_login == blank or
+                        raw_login != returned_login or returned_login.size > 39 or
+                        login_first == "-" or login_last == "-" or
+                        returned_login contains "--" -%}
+                        {%- assign login_valid = false -%}
+                      {%- endif -%}
+                      {%- assign login_allowed =
+                        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-" -%}
+                      {%- if returned_login != blank and returned_login.size <= 39 -%}
+                        {%- assign login_last_index = returned_login.size | minus: 1 -%}
+                        {%- for index in (0..login_last_index) -%}
+                          {%- assign character = returned_login | slice: index, 1 -%}
+                          {%- unless login_allowed contains character -%}
+                            {%- assign login_valid = false -%}
+                          {%- endunless -%}
+                        {%- endfor -%}
+                      {%- endif -%}
+                      {%- assign user_id_first = returned_user_id | slice: 0, 1 -%}
+                      {%- assign user_id_valid = true -%}
+                      {%- assign digits = "0123456789" -%}
+                      {%- unless digits contains user_id_json_first -%}
+                        {%- assign user_id_valid = false -%}
+                      {%- endunless -%}
+                      {%- if returned_user_id == blank or returned_user_id.size > 20 or
+                        user_id_first == "0" -%}
+                        {%- assign user_id_valid = false -%}
+                      {%- endif -%}
+                      {%- if returned_user_id != blank and returned_user_id.size <= 20 -%}
+                        {%- assign user_id_last_index =
+                          returned_user_id.size | minus: 1 -%}
+                        {%- for index in (0..user_id_last_index) -%}
+                          {%- assign character = returned_user_id | slice: index, 1 -%}
+                          {%- unless digits contains character -%}
+                            {%- assign user_id_valid = false -%}
+                          {%- endunless -%}
+                        {%- endfor -%}
+                      {%- endif -%}
+                      {%- if login_valid == false or user_id_valid == false -%}
+                        {%- assign rows_valid = false -%}
+                      {%- endif -%}
+                      {%- if returned_user_id == expected_user_id -%}
+                        {%- assign match_count = match_count | plus: 1 -%}
+                        {%- assign matched_login = returned_login -%}
+                      {%- endif -%}
+                    {%- endfor -%}
+                  {%- endif -%}
+                  {
+                    "state": {% if response_is_array and page_complete and rows_valid and match_count == 1 %}"present"{% elsif response_is_array and page_complete and rows_valid and match_count == 0 %}"absent"{% else %}"failed"{% endif %},
+                    "response_is_array": {{ response_is_array }},
+                    "result_count": {{ result_count }},
+                    "page_complete": {{ page_complete }},
+                    "rows_valid": {{ rows_valid }},
+                    "match_count": {{ match_count }},
+                    "matched_login": {{ matched_login | json }}
+                  }
+
+              # Re-resolve the name-addressed repository path after the fresh
+              # inventory and immediately before the DELETE gate.
+              - name: get_repository_before_removal
+                type: http
+                connector-id: __install__.github-api-connector
+                on-failure:
+                  continue: true
+                with:
+                  method: GET
+                  path: "/repos/{{ steps.validate_path_segments.output.owner }}/{{ steps.validate_path_segments.output.repository }}"
+                  headers:
+                    Accept: "application/vnd.github+json"
+                    X-GitHub-Api-Version: "2022-11-28"
+
+              - name: classify_pre_removal_path_binding
+                type: data.parseJson
+                source: |
+                  {%- assign repository_id_json =
+                    steps.get_repository_before_removal.output.data.id | json -%}
+                  {%- assign repository_id_json_first =
+                    repository_id_json | slice: 0, 1 -%}
+                  {%- assign repository_id =
+                    steps.get_repository_before_removal.output.data.id
+                    | append: "" -%}
+                  {%- assign digits = "0123456789" -%}
+                  {%- assign same = false -%}
+                  {%- if steps.get_repository_before_removal.error == blank
+                    and steps.get_repository_before_removal.output.status == 200
+                    and digits contains repository_id_json_first
+                    and repository_id ==
+                      steps.classify_review_repository.output.repository_id -%}
+                    {%- assign same = true -%}
+                  {%- endif -%}
+                  {
+                    "state": {% if same %}"same"{% else %}"failed"{% endif %},
+                    "repository_id": {{ repository_id | json }}
+                  }
+
+              - name: remove_only_when_fresh_read_is_present
+                type: if
+                condition: "${{ steps.classify_fresh_repository.output.state == 'same' and steps.classify_fresh_read.output.state == 'present' and steps.classify_pre_removal_path_binding.output.state == 'same' }}"
+                steps:
+                  # This is the workflow's only DELETE. It intentionally has no
+                  # retry; continue-on-failure exposes any error to verification.
+                  - name: remove_repository_collaborator
+                    type: http
+                    connector-id: __install__.github-api-connector
+                    on-failure:
+                      continue: true
+                    with:
+                      method: DELETE
+                      path: "/repos/{{ steps.validate_path_segments.output.owner }}/{{ steps.validate_path_segments.output.repository }}/collaborators/{{ steps.classify_fresh_read.output.matched_login }}"
+                      headers:
+                        Accept: "application/vnd.github+json"
+                        X-GitHub-Api-Version: "2022-11-28"
+
+                  - name: list_outside_collaborators_after
+                    type: http
+                    connector-id: __install__.github-api-connector
+                    on-failure:
+                      continue: true
+                    with:
+                      method: GET
+                      path: "/repos/{{ steps.validate_path_segments.output.owner }}/{{ steps.validate_path_segments.output.repository }}/collaborators"
+                      headers:
+                        Accept: "application/vnd.github+json"
+                        X-GitHub-Api-Version: "2022-11-28"
+                      query:
+                        affiliation: outside
+                        per_page: "100"
+
+                  - name: classify_verification_read
+                    type: data.parseJson
+                    source: |
+                      {%- assign response_json =
+                        steps.list_outside_collaborators_after.output.data | json -%}
+                      {%- assign response_first = response_json | slice: 0, 1 -%}
+                      {%- assign response_is_array = false -%}
+                      {%- assign result_count = 0 -%}
+                      {%- assign page_complete = false -%}
+                      {%- assign rows_valid = false -%}
+                      {%- assign match_count = 0 -%}
+                      {%- assign delete_succeeded = false -%}
+                      {%- if steps.remove_repository_collaborator.error == blank -%}
+                        {%- assign delete_succeeded = true -%}
+                      {%- endif -%}
+                      {%- if steps.list_outside_collaborators_after.error == blank
+                        and response_first == "[" -%}
+                        {%- assign response_is_array = true -%}
+                        {%- assign rows_valid = true -%}
+                        {%- assign result_count =
+                          steps.list_outside_collaborators_after.output.data | size -%}
+                        {%- if result_count < 100 -%}
+                          {%- assign page_complete = true -%}
+                        {%- endif -%}
+                        {%- assign expected_user_id =
+                          steps.classify_review_read.output.matched.user_id | append: "" -%}
+                        {%- for collaborator in
+                          steps.list_outside_collaborators_after.output.data -%}
+                          {%- assign raw_login = collaborator.login | default: "" -%}
+                          {%- assign returned_login = raw_login | strip -%}
+                          {%- assign user_id_json = collaborator.id | json -%}
+                          {%- assign user_id_json_first =
+                            user_id_json | slice: 0, 1 -%}
+                          {%- assign returned_user_id =
+                            collaborator.id | append: "" -%}
+                          {%- assign login_json = collaborator.login | json -%}
+                          {%- assign login_json_first = login_json | slice: 0, 1 -%}
+                          {%- assign login_first = returned_login | slice: 0, 1 -%}
+                          {%- assign login_last = returned_login | slice: -1, 1 -%}
+                          {%- assign login_valid = true -%}
+                          {%- if login_json_first != '"' or returned_login == blank or
+                            raw_login != returned_login or returned_login.size > 39 or
+                            login_first == "-" or login_last == "-" or
+                            returned_login contains "--" -%}
+                            {%- assign login_valid = false -%}
+                          {%- endif -%}
+                          {%- assign login_allowed =
+                            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-" -%}
+                          {%- if returned_login != blank and returned_login.size <= 39 -%}
+                            {%- assign login_last_index =
+                              returned_login.size | minus: 1 -%}
+                            {%- for index in (0..login_last_index) -%}
+                              {%- assign character = returned_login | slice: index, 1 -%}
+                              {%- unless login_allowed contains character -%}
+                                {%- assign login_valid = false -%}
+                              {%- endunless -%}
+                            {%- endfor -%}
+                          {%- endif -%}
+                          {%- assign user_id_first =
+                            returned_user_id | slice: 0, 1 -%}
+                          {%- assign user_id_valid = true -%}
+                          {%- assign digits = "0123456789" -%}
+                          {%- unless digits contains user_id_json_first -%}
+                            {%- assign user_id_valid = false -%}
+                          {%- endunless -%}
+                          {%- if returned_user_id == blank or returned_user_id.size > 20 or
+                            user_id_first == "0" -%}
+                            {%- assign user_id_valid = false -%}
+                          {%- endif -%}
+                          {%- if returned_user_id != blank and returned_user_id.size <= 20 -%}
+                            {%- assign user_id_last_index =
+                              returned_user_id.size | minus: 1 -%}
+                            {%- for index in (0..user_id_last_index) -%}
+                              {%- assign character =
+                                returned_user_id | slice: index, 1 -%}
+                              {%- unless digits contains character -%}
+                                {%- assign user_id_valid = false -%}
+                              {%- endunless -%}
+                            {%- endfor -%}
+                          {%- endif -%}
+                          {%- if login_valid == false or user_id_valid == false -%}
+                            {%- assign rows_valid = false -%}
+                          {%- endif -%}
+                          {%- if returned_user_id == expected_user_id -%}
+                            {%- assign match_count = match_count | plus: 1 -%}
+                          {%- endif -%}
+                        {%- endfor -%}
+                      {%- endif -%}
+                      {
+                        "delete_status": {% if steps.remove_repository_collaborator.error %}{{ steps.remove_repository_collaborator.error.message | slice: 0, 5 | json }}{% else %}{{ steps.remove_repository_collaborator.output.status | json }}{% endif %},
+                        "delete_succeeded": {{ delete_succeeded }},
+                        "state": {% if response_is_array and page_complete and rows_valid and match_count == 0 %}"absent"{% elsif response_is_array and page_complete and rows_valid and match_count > 0 %}"present"{% else %}"failed"{% endif %},
+                        "response_is_array": {{ response_is_array }},
+                        "result_count": {{ result_count }},
+                        "page_complete": {{ page_complete }},
+                        "rows_valid": {{ rows_valid }},
+                        "match_count": {{ match_count }}
+                      }
+
+                  # Re-resolve the path after the name-addressed verification
+                  # inventory. Success requires the approved repository ID to
+                  # remain bound to the path.
+                  - name: get_repository_after_verification
+                    type: http
+                    connector-id: __install__.github-api-connector
+                    on-failure:
+                      continue: true
+                    with:
+                      method: GET
+                      path: "/repos/{{ steps.validate_path_segments.output.owner }}/{{ steps.validate_path_segments.output.repository }}"
+                      headers:
+                        Accept: "application/vnd.github+json"
+                        X-GitHub-Api-Version: "2022-11-28"
+
+                  - name: classify_verification_path_binding
+                    type: data.parseJson
+                    source: |
+                      {%- assign repository_id_json =
+                        steps.get_repository_after_verification.output.data.id | json -%}
+                      {%- assign repository_id_json_first =
+                        repository_id_json | slice: 0, 1 -%}
+                      {%- assign repository_id =
+                        steps.get_repository_after_verification.output.data.id
+                        | append: "" -%}
+                      {%- assign digits = "0123456789" -%}
+                      {%- assign repository_id_valid = true -%}
+                      {%- assign readable = false -%}
+                      {%- unless digits contains repository_id_json_first -%}
+                        {%- assign repository_id_valid = false -%}
+                      {%- endunless -%}
+                      {%- assign repository_id_first =
+                        repository_id | slice: 0, 1 -%}
+                      {%- if repository_id == blank or repository_id.size > 20
+                        or repository_id_first == "0" -%}
+                        {%- assign repository_id_valid = false -%}
+                      {%- endif -%}
+                      {%- if repository_id != blank and
+                        repository_id.size <= 20 -%}
+                        {%- assign repository_id_last_index =
+                          repository_id.size | minus: 1 -%}
+                        {%- for index in (0..repository_id_last_index) -%}
+                          {%- assign character =
+                            repository_id | slice: index, 1 -%}
+                          {%- unless digits contains character -%}
+                            {%- assign repository_id_valid = false -%}
+                          {%- endunless -%}
+                        {%- endfor -%}
+                      {%- endif -%}
+                      {%- if steps.get_repository_after_verification.error == blank
+                        and steps.get_repository_after_verification.output.status == 200
+                        and repository_id_valid -%}
+                        {%- assign readable = true -%}
+                      {%- endif -%}
+                      {
+                        "state": {% if readable and repository_id == steps.classify_review_repository.output.repository_id %}"same"{% elsif readable %}"changed"{% else %}"unreadable"{% endif %},
+                        "repository_id": {{ repository_id | json }},
+                        "lookup_status": {% if steps.get_repository_after_verification.error.status != nil %}{{ steps.get_repository_after_verification.error.status | json }}{% elsif steps.get_repository_after_verification.error %}"unavailable"{% else %}{{ steps.get_repository_after_verification.output.status | json }}{% endif %}
+                      }
+
+                  - name: report_verified_result
+                    type: if
+                    condition: "${{ steps.classify_verification_read.output.delete_succeeded == true and steps.classify_verification_read.output.state == 'absent' and steps.classify_verification_path_binding.output.state == 'same' }}"
+                    steps:
+                      - name: log_verified_outside_collaborator_absent
+                        type: console
+                        with:
+                          message: |-
+                            Outcome: verified; the sole DELETE completed without error and a complete follow-up outside-collaborator inventory no longer contained the approved user ID.
+                            Repository: {{ steps.validate_path_segments.output.owner }}/{{ steps.validate_path_segments.output.repository }}.
+                            Approved user ID: {{ steps.classify_review_read.output.matched.user_id }}.
+                            Removed login: {{ steps.classify_fresh_read.output.matched_login }}.
+                            Outside collaborators before approval: {{ steps.classify_review_read.output.result_count }}.
+                            Outside collaborators immediately before removal: {{ steps.classify_fresh_read.output.result_count }}.
+                            Responder: {{ steps.request_approval.output.respondedBy }}.
+                            Notes: {{ steps.request_approval.output.response.notes | default: '(none)' }}.
+                            Caveat: removing access to a private repository may cause GitHub to delete the collaborator's private forks. This workflow did not itself call a fork, issue, pull-request, or package API.
+                    else:
+                      - name: handle_verification_identity_failure
+                        type: if
+                        condition: "${{ steps.classify_verification_path_binding.output.state != 'same' }}"
+                        steps:
+                          - name: log_verification_identity_failure
+                            type: console
+                            with:
+                              message: |-
+                                {% if steps.classify_verification_path_binding.output.state == 'changed' %}
+                                Outcome: verification_identity_changed; the owner/repository path resolved to a different immutable repository ID after the follow-up collaborator inventory.
+                                {% else %}
+                                Outcome: verification_identity_unconfirmed; the repository lookup failed or returned an unreadable response, so the follow-up collaborator inventory cannot prove presence or absence for the approved repository.
+                                {% endif %}
+                                Repository: {{ steps.validate_path_segments.output.owner }}/{{ steps.validate_path_segments.output.repository }}.
+                                Approved repository ID: {{ steps.classify_review_repository.output.repository_id }}.
+                                Returned repository ID: {{ steps.classify_verification_path_binding.output.repository_id | default: '(not returned)' }}.
+                                Repository lookup classification: {{ steps.classify_verification_path_binding.output.state }}.
+                                Repository lookup status: {{ steps.classify_verification_path_binding.output.lookup_status }}.
+                                Repository lookup error: {{ steps.get_repository_after_verification.error.message | default: '(none)' }}.
+                                Approved user ID: {{ steps.classify_review_read.output.matched.user_id }}.
+                                DELETE succeeded: {{ steps.classify_verification_read.output.delete_succeeded }}.
+                                DELETE status: {{ steps.classify_verification_read.output.delete_status }}.
+                                DELETE error: {{ steps.remove_repository_collaborator.error.message | default: '(none)' }}.
+                                Follow-up inventory classification: {{ steps.classify_verification_read.output.state }}.
+                                Follow-up inventory error: {{ steps.list_outside_collaborators_after.error.message | default: '(none)' }}.
+                                Responder: {{ steps.request_approval.output.respondedBy }}.
+                                Notes: {{ steps.request_approval.output.response.notes | default: '(none)' }}.
+                          - name: fail_verification_identity_failure
+                            type: workflow.fail
+                            with:
+                              message: >-
+                                {% if
+                                steps.classify_verification_path_binding.output.state
+                                == 'changed' %}Collaborator removal could not
+                                be verified because the repository path
+                                resolved to a different immutable repository
+                                ID.{% else %}Collaborator removal could not be
+                                verified because the repository identity lookup
+                                failed or returned an unreadable response.{%
+                                endif %}
+                              reason: >-
+                                {% if steps.classify_verification_path_binding.output.state == 'changed' %}verification_repository_identity_changed{% else %}verification_repository_identity_unconfirmed{% endif %}
+                        else:
+                          - name: handle_unverified_result
+                            type: if
+                            condition: "${{ steps.classify_verification_read.output.delete_succeeded == true and steps.classify_verification_read.output.state == 'present' }}"
+                            steps:
+                              - name: log_outside_collaborator_remains
+                                type: console
+                                with:
+                                  message: |-
+                                    Outcome: outside_collaborator_remains; the sole DELETE completed without error, but a complete follow-up outside-collaborator inventory still contains the approved user ID.
+                                    Repository: {{ steps.validate_path_segments.output.owner }}/{{ steps.validate_path_segments.output.repository }}.
+                                    Approved user ID: {{ steps.classify_review_read.output.matched.user_id }}.
+                                    Remaining user-ID matches: {{ steps.classify_verification_read.output.match_count }}.
+                                    Responder: {{ steps.request_approval.output.respondedBy }}.
+                                    Notes: {{ steps.request_approval.output.response.notes | default: '(none)' }}.
+                              - name: fail_outside_collaborator_remains
+                                type: workflow.fail
+                                with:
+                                  message: >-
+                                    GitHub still lists the approved user ID as an
+                                    outside collaborator after the sole
+                                    successful DELETE.
+                                  reason: outside_collaborator_remains
+                            else:
+                              - name: log_verification_error
+                                type: console
+                                with:
+                                  message: |-
+                                    Outcome: verification_failed; successful verification requires both an error-free single DELETE and a complete follow-up outside-collaborator inventory with zero approved-user-ID matches.
+                                    Repository: {{ steps.validate_path_segments.output.owner }}/{{ steps.validate_path_segments.output.repository }}.
+                                    Approved user ID: {{ steps.classify_review_read.output.matched.user_id }}.
+                                    DELETE succeeded: {{ steps.classify_verification_read.output.delete_succeeded }}.
+                                    DELETE status: {{ steps.classify_verification_read.output.delete_status }}.
+                                    DELETE error: {{ steps.remove_repository_collaborator.error.message | default: '(none)' }}.
+                                    Follow-up classification: {{ steps.classify_verification_read.output.state }}.
+                                    Follow-up array: {{ steps.classify_verification_read.output.response_is_array }}.
+                                    Follow-up page complete: {{ steps.classify_verification_read.output.page_complete }}.
+                                    Follow-up rows valid: {{ steps.classify_verification_read.output.rows_valid }}.
+                                    Follow-up returned items: {{ steps.classify_verification_read.output.result_count }}.
+                                    Follow-up user-ID matches: {{ steps.classify_verification_read.output.match_count }}.
+                                    Follow-up error: {{ steps.list_outside_collaborators_after.error.message | default: '(none)' }}.
+                              - name: fail_verification_error
+                                type: workflow.fail
+                                with:
+                                  message: >-
+                                    Collaborator removal was not verified because
+                                    the single DELETE returned an error or the
+                                    follow-up outside-collaborator inventory was
+                                    unreadable, incomplete, malformed, ambiguous,
+                                    or still contained the approved user ID.
+                                  reason: collaborator_removal_not_verified
+                else:
+                  - name: handle_fresh_read_without_access
+                    type: if
+                    condition: "${{ steps.classify_fresh_repository.output.state == 'same' and steps.classify_fresh_read.output.state == 'absent' and steps.classify_pre_removal_path_binding.output.state == 'same' }}"
+                    steps:
+                      - name: log_outside_collaborator_absent_before_mutation
+                        type: console
+                        with:
+                          message: |-
+                            Outcome: no_change; no DELETE request was made because the fresh repository identity matched and the complete outside-collaborator inventory no longer contained the approved user ID.
+                            Repository: {{ steps.validate_path_segments.output.owner }}/{{ steps.validate_path_segments.output.repository }}.
+                            Repository ID: {{ steps.classify_review_repository.output.repository_id }}.
+                            Approved user ID: {{ steps.classify_review_read.output.matched.user_id }}.
+                            Responder: {{ steps.request_approval.output.respondedBy }}.
+                            Notes: {{ steps.request_approval.output.response.notes | default: '(none)' }}.
+                    else:
+                      - name: log_fresh_read_error
+                        type: console
+                        with:
+                          message: |-
+                            Outcome: failed_closed; no DELETE request was made because the repository identity or pre-removal path binding changed or could not be verified, or the fresh outside-collaborator inventory was unreadable, non-array, malformed, ambiguous, or exactly 100 items.
+                            Repository: {{ steps.validate_path_segments.output.owner }}/{{ steps.validate_path_segments.output.repository }}.
+                            Approved repository ID: {{ steps.classify_review_repository.output.repository_id }}.
+                            Fresh repository classification: {{ steps.classify_fresh_repository.output.state }}.
+                            Fresh repository ID: {{ steps.classify_fresh_repository.output.repository_id | default: '(not returned)' }}.
+                            Repository error: {{ steps.get_repository_fresh.error.message | default: '(none)' }}.
+                            Pre-removal repository binding: {{ steps.classify_pre_removal_path_binding.output.state }}.
+                            Approved user ID: {{ steps.classify_review_read.output.matched.user_id }}.
+                            Returned items: {{ steps.classify_fresh_read.output.result_count }}.
+                            Rows valid: {{ steps.classify_fresh_read.output.rows_valid }}.
+                            User-ID matches: {{ steps.classify_fresh_read.output.match_count }}.
+                            Inventory error: {{ steps.list_outside_collaborators_fresh.error.message | default: '(none)' }}.
+                      - name: fail_fresh_read_error
+                        type: workflow.fail
+                        with:
+                          message: >-
+                            Removal stopped before mutation because the fresh
+                            repository ID did not match the approved repository
+                            ID or the GitHub outside-collaborator inventory
+                            could not safely prove one approved-user-ID match.
+                          reason: fresh_permission_read_failed
+            else:
+              - name: log_rejected_result
+                type: console
+                with:
+                  message: |-
+                    Outcome: no_change; no DELETE request was made because collaborator removal was rejected.
+                    Repository: {{ steps.validate_path_segments.output.owner }}/{{ steps.validate_path_segments.output.repository }}.
+                    Username: {{ steps.validate_path_segments.output.username }}.
+                    Outside collaborators returned: {{ steps.classify_review_read.output.result_count }}.
+                    Responder: {{ steps.request_approval.output.respondedBy }}.
+                    Notes: {{ steps.request_approval.output.response.notes | default: '(none)' }}.
+        else:
+          - name: handle_review_read_without_access
+            type: if
+            condition: "${{ steps.classify_review_repository.output.state == 'valid' and steps.classify_review_read.output.state == 'absent' and steps.classify_review_path_binding.output.state == 'same' }}"
+            steps:
+              - name: log_outside_collaborator_absent_at_review
+                type: console
+                with:
+                  message: |-
+                    Outcome: no_change; a complete outside-collaborator inventory did not contain the requested login, so no approval was requested and no DELETE request was made.
+                    Repository: {{ steps.validate_path_segments.output.owner }}/{{ steps.validate_path_segments.output.repository }}.
+                    Username: {{ steps.validate_path_segments.output.username }}.
+            else:
+              - name: log_review_read_error
+                type: console
+                with:
+                  message: |-
+                    Outcome: failed_closed; no approval was requested and no DELETE request was made because the repository identity or post-inventory path binding could not be verified, or the outside-collaborator inventory was unreadable, non-array, malformed, ambiguous, or exactly 100 items.
+                    Repository: {{ steps.validate_path_segments.output.owner }}/{{ steps.validate_path_segments.output.repository }}.
+                    Username: {{ steps.validate_path_segments.output.username }}.
+                    Repository classification: {{ steps.classify_review_repository.output.state }}.
+                    Repository error: {{ steps.get_repository_for_review.error.message | default: '(none)' }}.
+                    Post-inventory repository binding: {{ steps.classify_review_path_binding.output.state }}.
+                    Returned items: {{ steps.classify_review_read.output.result_count }}.
+                    Rows valid: {{ steps.classify_review_read.output.rows_valid }}.
+                    Exact-login matches: {{ steps.classify_review_read.output.match_count }}.
+                    Error: {{ steps.list_outside_collaborators_for_review.error.message | default: '(none)' }}.
+              - name: fail_review_read_error
+                type: workflow.fail
+                with:
+                  message: >-
+                    Removal stopped before approval because the repository ID
+                    or post-inventory path binding could not be verified, or the
+                    initial GitHub outside-collaborator inventory could not
+                    safely prove one exact-login match with a valid immutable
+                    user ID.
+                  reason: initial_permission_read_failed
+    else:
+      - name: log_invalid_path_segments
+        type: console
+        with:
+          message: >-
+            Outcome: failed_closed; no GitHub request was made because owner,
+            repository, or username was missing or was not a safe canonical URL
+            path segment.
+      - name: fail_invalid_path_segments
+        type: workflow.fail
+        with:
+          message: >-
+            owner must be 1-39 ASCII letters, digits, or hyphens. username may
+            additionally contain underscores for Enterprise Managed Users.
+            Neither may begin or end with a hyphen or contain consecutive
+            hyphens. repository must be 1-100 ASCII letters, digits, periods,
+            underscores, or hyphens and cannot be "." or "..". Surrounding
+            whitespace is rejected.
+          reason: invalid_path_segment
