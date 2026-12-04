@@ -1,0 +1,510 @@
+template-metadata:
+  slug: isolate-agentic-attack-host
+  version: "1.1.0"
+  availability: ">=9.5.0"
+  name: "Isolate Host on Agentic Attack Alerts"
+  description: >-
+    Every 5 minutes, search the last hour of Elastic Defend behavior alerts
+    for agentic-attack intent ids or repeated echo section banners. Each host
+    is scored per clock hour. Intent ids match at 10 alerts or 2 Defend rules.
+    Banners match when that hour has at least one banner command and 3 or
+    more distinct Defend rules among the matched alerts. A match is isolated
+    and a Security case is opened. To release a host, open its endpoint
+    response console and run release, or use Take action, then Unisolate.
+    Host Isolation privilege is required. Set endpoint_namespace in consts
+    to a Fleet namespace; * reads every Endpoint namespace these credentials
+    can access. To use the prebuilt SIEM rule instead, disable
+    the schedule and attach the workflow to "Multiple Elastic Defend Alerts
+    from an Agentic Attack":
+    https://github.com/elastic/detection-rules/blob/main/rules/cross-platform/execution_multiple_endpoint_alerts_agentic_intent_id.toml
+    That rule uses these patterns, a 1-hour lookback, and a 5-minute interval.
+  solutions: [security]
+  categories: [response, case-management]
+
+name: Isolate Host on Agentic Attack Alerts
+description: >
+  Every 5 minutes, search Elastic Defend behavior alerts from the last hour
+  for agentic-attack intent ids or repeated echo section banners. Each host is
+  scored per clock hour. Intent ids match at 10 alerts or 2 Defend rules.
+  Banners match when that hour has at least one banner command and 3 or more
+  distinct Defend rules among the matched alerts. Isolate that agent.id and open
+  a Security case with the commands, paths, and rule names. An open case for
+  the same agent and hour is left as-is, including a case moved to in progress.
+  Set enable_isolate to false in consts to open the case without isolating.
+  To release a host, open its endpoint response console and run
+  `release --comment "Reviewed the agentic-attack case"`. You can also find
+  the host under Endpoints and choose Take action, then Unisolate. The Host
+  Isolation privilege is required. Set endpoint_namespace in consts to a
+  Fleet namespace such as default; * reads every Endpoint namespace these
+  credentials can access. Each run inspects up to max_candidates rows and
+  opens at most max_hosts new cases. To use the prebuilt SIEM rule instead of
+  this query, disable the 5-minute schedule and attach this workflow to
+  "Multiple Elastic Defend Alerts from an Agentic Attack"
+  (https://github.com/elastic/detection-rules/blob/main/rules/cross-platform/execution_multiple_endpoint_alerts_agentic_intent_id.toml).
+  That rule uses these patterns, a 1-hour lookback, and a 5-minute interval.
+  The alert path isolates the alert's agent.id and does not run this query.
+enabled: true
+tags:
+  - security
+  - elastic-defend
+  - response
+  - agentic-attack
+
+settings:
+  timeout: 15m
+  concurrency:
+    key: "{{ workflow.id }}"
+    strategy: drop
+    max: 1
+
+consts:
+  enable_isolate: true
+  lookback: 1 hour
+  # * reads every Endpoint namespace these credentials can access.
+  endpoint_namespace: "*"
+  # Rows inspected per run. New cases are capped separately by max_hosts.
+  max_candidates: 100
+  max_hosts: 25
+
+triggers:
+  - type: scheduled
+    with:
+      every: 5m
+  - type: manual
+  - type: alert
+
+steps:
+  - name: set_kibana_space
+    type: data.set
+    with:
+      api_root: "/s/{{ workflow.spaceId | default: 'default' }}"
+
+  - name: note_isolate_setting
+    type: data.set
+    with:
+      isolate: "{%- if consts.enable_isolate == true or consts.enable_isolate == 'true' -%}yes{%- else -%}no{%- endif -%}"
+
+  - name: init_hosts
+    type: data.set
+    with:
+      hosts: []
+      hunt_error: ""
+      overflow: "no"
+      new_responses: 0
+
+  # A non-empty event.alerts batch came from the attached rule. Scheduled and
+  # manual runs search logs-endpoint.alerts-* over consts.lookback.
+  - name: note_trigger
+    type: data.set
+    with:
+      mode: "{%- assign n = event.alerts | size | default: 0 -%}{%- if n > 0 -%}alert{%- else -%}hunt{%- endif -%}"
+
+  - name: choose_source
+    type: if
+    condition: 'steps.note_trigger.output.mode: "alert"'
+    steps:
+      - name: hosts_from_alerts
+        type: data.parseJson
+        source: |-
+          {%- assign comma = '' -%}
+          {"hosts":[
+          {%- for alert in event.alerts limit: consts.max_hosts -%}
+          {%- assign agent = alert.agent.id | default: alert['agent.id'] | default: '' | append: '' -%}
+          {%- assign host = alert.host.id | default: alert['host.id'] | default: '' | append: '' -%}
+          {%- assign host_name = alert.host.name | default: alert['host.name'] | default: '' | append: '' -%}
+          {%- assign user = alert.user.name | default: alert['user.name'] | default: '' -%}
+          {%- assign count = alert.Esql.alert_count | default: alert['Esql.alert_count'] | default: '' -%}
+          {%- assign window = alert.Esql.time_window | default: alert['Esql.time_window'] | default: '' -%}
+          {%- assign first_seen = alert.Esql.first_seen | default: alert['Esql.first_seen'] | default: '' -%}
+          {%- assign last_seen = alert.Esql.last_seen | default: alert['Esql.last_seen'] | default: '' -%}
+          {%- assign rule_count = alert.Esql.rule_count_distinct | default: alert['Esql.rule_count_distinct'] | default: '' -%}
+          {%- assign id_alerts = alert.Esql.id_alert_count | default: alert['Esql.id_alert_count'] | default: '' -%}
+          {%- assign id_rules = alert.Esql.id_rule_count_distinct | default: alert['Esql.id_rule_count_distinct'] | default: alert.Esql.rule_name_count_distinct | default: alert['Esql.rule_name_count_distinct'] | default: '' -%}
+          {%- assign banner_alerts = alert.Esql.banner_alert_count | default: alert['Esql.banner_alert_count'] | default: '' -%}
+          {%- assign banner_rules = alert.Esql.banner_rule_count_distinct | default: alert['Esql.banner_rule_count_distinct'] | default: '' -%}
+          {%- assign rule_names = alert.Esql.rule_name_values | default: alert['Esql.rule_name_values'] | default: '' -%}
+          {%- assign cmds = alert.Esql.process_command_line_values | default: alert['Esql.process_command_line_values'] | default: alert.process.command_line | default: '' -%}
+          {%- assign parent_cmds = alert.Esql.process_parent_command_line_values | default: alert['Esql.process_parent_command_line_values'] | default: alert.process.parent.command_line | default: '' -%}
+          {%- assign exes = alert.Esql.process_executable_values | default: alert['Esql.process_executable_values'] | default: alert.process.executable | default: '' -%}
+          {%- assign parent_exes = alert.Esql.process_parent_executable_values | default: alert['Esql.process_parent_executable_values'] | default: alert.process.parent.executable | default: '' -%}
+          {%- assign files = alert.Esql.file_path_values | default: alert['Esql.file_path_values'] | default: alert.file.path | default: '' -%}
+          {%- assign users = alert.Esql.user_name_values | default: alert['Esql.user_name_values'] | default: user -%}
+          {%- assign alert_id = alert.kibana.alert.uuid | default: alert._id | default: '' | append: '' -%}
+          {%- assign alert_index = alert._index | default: '' | append: '' -%}
+          {%- assign rule_id = alert.kibana.alert.rule.uuid | default: event.rule.id | default: '' | append: '' -%}
+          {%- assign rule_name = alert.kibana.alert.rule.name | default: event.rule.name | default: '' | append: '' -%}
+          {{ comma }}{"agent_id":{{ agent | json }},"host_id":{{ host | json }},"host_name":{{ host_name | json }},"user_name":{{ user | json }},"time_window":{{ window | json }},"first_seen":{{ first_seen | json }},"last_seen":{{ last_seen | json }},"alert_count":{{ count | json }},"rule_count":{{ rule_count | json }},"id_alert_count":{{ id_alerts | json }},"id_rule_count":{{ id_rules | json }},"banner_alert_count":{{ banner_alerts | json }},"banner_rule_count":{{ banner_rules | json }},"rule_names":{{ rule_names | json }},"command_lines":{{ cmds | json }},"parent_command_lines":{{ parent_cmds | json }},"executables":{{ exes | json }},"parent_executables":{{ parent_exes | json }},"file_paths":{{ files | json }},"user_names":{{ users | json }},"alert_id":{{ alert_id | json }},"alert_index":{{ alert_index | json }},"rule_id":{{ rule_id | json }},"rule_name":{{ rule_name | json }},"source":"alert"}
+          {%- assign comma = ',' -%}
+          {%- endfor -%}
+          ]}
+      - name: use_alert_hosts
+        type: data.set
+        with:
+          hosts: "${{ steps.hosts_from_alerts.output.hosts }}"
+          overflow: "{%- assign n = event.alerts | size | default: 0 -%}{%- if n > consts.max_hosts -%}yes{%- else -%}no{%- endif -%}"
+    else:
+      - name: find_matching_hosts
+        type: elasticsearch.esql.query
+        on-failure:
+          continue: true
+        with:
+          allow_partial_results: false
+          query: |
+            from logs-endpoint.alerts-* metadata _id
+            | where data_stream.dataset == "endpoint.alerts" and event.code == "behavior" and event.ingested > NOW() - {{ consts.lookback }}
+            {%- if consts.endpoint_namespace != "*" -%}
+            | where data_stream.namespace == "{{ consts.endpoint_namespace }}"
+            {%- endif -%}
+            // Fields are lowercased before RLIKE so Windows paths and mixed-case banners match.
+            // Lucene RLIKE is a whole-string match and has no lookaround.
+            // id_match (Arms 1-3), one pattern per field:
+            //   Arm 1: i + 4-7 digits + letter/_ + at most 15 token chars (e.g. i42693_logon.txt).
+            //          Must be preceded by start or a delimiter (space / \ = " ' : ; ( ), never - . _ or alnum,
+            //          so mkdtemp names like apt-dpkg-install-i9939n do not match.
+            //   Arm 2: anchored bare IDs (e.g. probe_i21481, artex-i42463).
+            //   Arm 3: bare ID directory under a scratch or web root
+            //          (temp, tmp, programdata, var, opt, shm, run, html, www), e.g. /var/www/html/i21481/.
+            //          Profile dirs (Users\i802668, /home/i802668) intentionally do not match.
+            // banner_echo: three or more echo "===section===" banners, each ending in ;.
+            //          Banner shape alone is common in benign agent sysadmin sessions, so this arm needs
+            //          at least one banner event AND 3+ distinct rules among matched rows in the same host/hour bucket.
+            // Thresholds are evaluated per host per 1h bucket (clock-aligned).
+            | eval cmd = to_lower(process.command_line),
+                   parent_cmd = to_lower(process.parent.command_line),
+                   exe = to_lower(process.executable),
+                   parent_exe = to_lower(process.parent.executable),
+                   fpath = to_lower(file.path)
+            | eval Esql.id_match =
+                    cmd rlike "(.*[ /\\\\=\"':;(])?i[0-9]{4,7}[a-z_][a-z0-9_]{0,15}([^a-z0-9_].*)?|.*(artex|pentest|probe|canary)[-_]?i[0-9]{4,7}([^a-z0-9].*)?|.*(temp|tmp|programdata|var|opt|shm|run|html|www)[/\\\\]i[0-9]{4,7}([/\\\\].*)?"
+                    or parent_cmd rlike "(.*[ /\\\\=\"':;(])?i[0-9]{4,7}[a-z_][a-z0-9_]{0,15}([^a-z0-9_].*)?|.*(artex|pentest|probe|canary)[-_]?i[0-9]{4,7}([^a-z0-9].*)?|.*(temp|tmp|programdata|var|opt|shm|run|html|www)[/\\\\]i[0-9]{4,7}([/\\\\].*)?"
+                    or exe rlike "(.*[ /\\\\=\"':;(])?i[0-9]{4,7}[a-z_][a-z0-9_]{0,15}([^a-z0-9_].*)?|.*(artex|pentest|probe|canary)[-_]?i[0-9]{4,7}([^a-z0-9].*)?|.*(temp|tmp|programdata|var|opt|shm|run|html|www)[/\\\\]i[0-9]{4,7}([/\\\\].*)?"
+                    or parent_exe rlike "(.*[ /\\\\=\"':;(])?i[0-9]{4,7}[a-z_][a-z0-9_]{0,15}([^a-z0-9_].*)?|.*(artex|pentest|probe|canary)[-_]?i[0-9]{4,7}([^a-z0-9].*)?|.*(temp|tmp|programdata|var|opt|shm|run|html|www)[/\\\\]i[0-9]{4,7}([/\\\\].*)?"
+                    or fpath rlike "(.*[ /\\\\=\"':;(])?i[0-9]{4,7}[a-z_][a-z0-9_]{0,15}([^a-z0-9_].*)?|.*(artex|pentest|probe|canary)[-_]?i[0-9]{4,7}([^a-z0-9].*)?|.*(temp|tmp|programdata|var|opt|shm|run|html|www)[/\\\\]i[0-9]{4,7}([/\\\\].*)?"
+            | eval Esql.banner_echo = cmd rlike "(.*echo[^a-z0-9\r\n]{0,3}={3}[^=\r\n]{1,80}={3}[^a-z0-9\r\n;]{0,3};.*){3}"
+            | where Esql.id_match or Esql.banner_echo
+            | stats Esql.alert_count = count(*),
+                    Esql.first_seen = min(@timestamp),
+                    Esql.last_seen = max(@timestamp),
+                    Esql.rule_count_distinct = count_distinct(rule.name),
+                    Esql.id_alert_count = count(*) where Esql.id_match,
+                    Esql.id_rule_count_distinct = count_distinct(rule.name) where Esql.id_match,
+                    Esql.banner_alert_count = count(*) where Esql.banner_echo,
+                    Esql.banner_rule_count_distinct = count_distinct(rule.name) where Esql.banner_echo,
+                    Esql.rule_name_values = values(rule.name),
+                    Esql.process_command_line_values = values(process.command_line),
+                    Esql.process_parent_command_line_values = values(process.parent.command_line),
+                    Esql.process_executable_values = values(process.executable),
+                    Esql.process_parent_executable_values = values(process.parent.executable),
+                    Esql.file_path_values = values(file.path),
+                    Esql.user_name_values = values(user.name)
+                by host.id, agent.id, Esql.time_window = DATE_TRUNC(1 hour, @timestamp)
+            | where (Esql.id_alert_count >= 10 or Esql.id_rule_count_distinct >= 2)
+                 or (Esql.banner_alert_count >= 1 and Esql.rule_count_distinct >= 3)
+            | eval process.command_line = mv_first(Esql.process_command_line_values),
+                   process.parent.command_line = mv_first(Esql.process_parent_command_line_values),
+                   process.executable = mv_first(Esql.process_executable_values),
+                   process.parent.executable = mv_first(Esql.process_parent_executable_values),
+                   file.path = mv_first(Esql.file_path_values),
+                   user.name = mv_first(Esql.user_name_values)
+            | keep host.id, agent.id, user.name, process.command_line, process.parent.command_line, process.executable, process.parent.executable, file.path, Esql.time_window, Esql.alert_count, Esql.first_seen, Esql.last_seen, Esql.rule_count_distinct, Esql.id_alert_count, Esql.id_rule_count_distinct, Esql.banner_alert_count, Esql.banner_rule_count_distinct, Esql.rule_name_values, Esql.process_command_line_values, Esql.process_parent_command_line_values, Esql.process_executable_values, Esql.process_parent_executable_values, Esql.file_path_values, Esql.user_name_values
+            | sort Esql.alert_count desc
+            | limit {{ consts.max_candidates | plus: 1 }}
+      - name: when_hunt_ok
+        type: if
+        condition: "not steps.find_matching_hosts.error: * and steps.find_matching_hosts.output.values: *"
+        steps:
+          - name: hosts_from_hunt
+            type: data.parseJson
+            source: |-
+              {%- assign comma = '' -%}
+              {"hosts":[
+              {%- for row in steps.find_matching_hosts.output.values limit: consts.max_candidates -%}
+              {{ comma }}{"agent_id":{{ row[1] | json }},"host_id":{{ row[0] | json }},"host_name":"","user_name":{{ row[2] | json }},"time_window":{{ row[8] | json }},"alert_count":{{ row[9] | json }},"first_seen":{{ row[10] | json }},"last_seen":{{ row[11] | json }},"rule_count":{{ row[12] | json }},"id_alert_count":{{ row[13] | json }},"id_rule_count":{{ row[14] | json }},"banner_alert_count":{{ row[15] | json }},"banner_rule_count":{{ row[16] | json }},"rule_names":{{ row[17] | json }},"command_lines":{{ row[18] | json }},"parent_command_lines":{{ row[19] | json }},"executables":{{ row[20] | json }},"parent_executables":{{ row[21] | json }},"file_paths":{{ row[22] | json }},"user_names":{{ row[23] | json }},"alert_id":"","alert_index":"","rule_id":"","rule_name":"","source":"hunt"}
+              {%- assign comma = ',' -%}
+              {%- endfor -%}
+              ]}
+          - name: use_hunt_hosts
+            type: data.set
+            with:
+              hosts: "${{ steps.hosts_from_hunt.output.hosts }}"
+              overflow: "{%- assign n = steps.find_matching_hosts.output.values | size | default: 0 -%}{%- if n > consts.max_candidates -%}yes{%- else -%}no{%- endif -%}"
+        else:
+          - name: remember_hunt_error
+            type: data.set
+            with:
+              hunt_error: "{{ steps.find_matching_hosts.error.message | default: 'The Defend alert query returned no rows.' }}"
+
+  - name: log_host_count
+    type: console
+    with:
+      message: "Agentic-attack hosts={{ variables.hosts | size }} lookback={{ consts.lookback }} isolate={{ steps.note_isolate_setting.output.isolate }} overflow={{ variables.overflow }}{% if variables.hunt_error != '' %} hunt_error={{ variables.hunt_error }}{% endif %}"
+
+  - name: when_hosts_found
+    type: if
+    condition: variables.hosts.length > 0
+    steps:
+      - name: per_host
+        type: foreach
+        foreach: "{{ variables.hosts | slice: 0, consts.max_candidates }}"
+        steps:
+          - name: set_host
+            type: data.set
+            with:
+              agent_id: |-
+                {%- assign agent = foreach.item.agent_id | default: '' | append: '' | strip -%}
+                {%- assign encoded = agent | url_encode -%}
+                {%- if agent == '' or encoded contains '%00' or encoded contains '%0A' or encoded contains '%5C' or agent contains '"' or agent contains ' ' -%}
+                {%- else -%}
+                {{- agent -}}
+                {%- endif -%}
+              host_id: "{{ foreach.item.host_id | default: '' | append: '' | strip }}"
+              host_name: "{{ foreach.item.host_name | default: '' | append: '' | strip }}"
+              user_name: "{{ foreach.item.user_name | json | truncate: 500, '' }}"
+              time_window: "{{ foreach.item.time_window | default: '' | append: '' }}"
+              first_seen: "{{ foreach.item.first_seen | default: '' | append: '' }}"
+              last_seen: "{{ foreach.item.last_seen | default: '' | append: '' }}"
+              alert_count: "{{ foreach.item.alert_count | default: '' | append: '' }}"
+              rule_count: "{{ foreach.item.rule_count | default: '' | append: '' }}"
+              id_alert_count: "{{ foreach.item.id_alert_count | default: '' | append: '' }}"
+              id_rule_count: "{{ foreach.item.id_rule_count | default: '' | append: '' }}"
+              banner_alert_count: "{{ foreach.item.banner_alert_count | default: '' | append: '' }}"
+              banner_rule_count: "{{ foreach.item.banner_rule_count | default: '' | append: '' }}"
+              rule_names: "{{ foreach.item.rule_names | json | truncate: 2000, '' }}"
+              command_lines: "{{ foreach.item.command_lines | json | truncate: 2000, '' }}"
+              parent_command_lines: "{{ foreach.item.parent_command_lines | json | truncate: 2000, '' }}"
+              executables: "{{ foreach.item.executables | json | truncate: 2000, '' }}"
+              parent_executables: "{{ foreach.item.parent_executables | json | truncate: 2000, '' }}"
+              file_paths: "{{ foreach.item.file_paths | json | truncate: 2000, '' }}"
+              user_names: "{{ foreach.item.user_names | json | truncate: 500, '' }}"
+              alert_id: "{{ foreach.item.alert_id | default: '' | append: '' | strip }}"
+              alert_index: "{{ foreach.item.alert_index | default: '' | append: '' | strip }}"
+              rule_id: "{{ foreach.item.rule_id | default: '' | append: '' | strip }}"
+              rule_name: "{{ foreach.item.rule_name | default: '' | append: '' | strip }}"
+              source: "{{ foreach.item.source | default: '' | append: '' }}"
+              case_tag: |-
+                {%- assign agent = foreach.item.agent_id | default: '' | append: '' | strip -%}
+                {%- assign hour = foreach.item.time_window | default: '' | append: '' | replace: ':', '' | replace: ' ', '' | slice: 0, 13 -%}
+                {%- if hour != '' -%}
+                agentic-intent-{{ agent }}-{{ hour }}
+                {%- else -%}
+                agentic-intent-{{ agent }}
+                {%- endif -%}
+
+          - name: when_agent_known
+            type: if
+            condition: 'steps.set_host.output.agent_id: * AND not steps.set_host.output.agent_id: ""'
+            steps:
+              # One open or in-progress case per agent and clock hour.
+              - name: find_open_case
+                type: cases.findCases
+                on-failure:
+                  continue: true
+                with:
+                  owner: [securitySolution]
+                  status: [open, in-progress]
+                  tags:
+                    - "{{ steps.set_host.output.case_tag }}"
+                  page: 1
+                  perPage: 1
+                  sortField: createdAt
+                  sortOrder: desc
+              - name: decide_respond
+                type: data.set
+                with:
+                  respond: |-
+                    {%- if steps.find_open_case.error -%}no
+                    {%- elsif steps.find_open_case.output.total > 0 -%}no
+                    {%- elsif steps.find_open_case.output.cases.size > 0 -%}no
+                    {%- else -%}yes
+                    {%- endif -%}
+
+              - name: when_new_host
+                type: if
+                condition: 'steps.decide_respond.output.respond: "yes"'
+                steps:
+                  - name: note_response_room
+                    type: data.set
+                    with:
+                      room: "{%- assign n = variables.new_responses | default: 0 | plus: 0 -%}{%- if n < consts.max_hosts -%}yes{%- else -%}no{%- endif -%}"
+                  - name: open_case
+                    if: 'steps.note_response_room.output.room: "yes"'
+                    type: cases.createCase
+                    on-failure:
+                      continue: true
+                    with:
+                      title: "Agentic attack indicators on {{ steps.set_host.output.host_id | default: steps.set_host.output.agent_id }}"
+                      owner: securitySolution
+                      severity: critical
+                      tags:
+                        - agentic-attack
+                        - "{{ steps.set_host.output.case_tag }}"
+                      settings:
+                        syncAlerts: false
+                      description: |
+                        Elastic Defend behavior alerts in this clock hour match an agentic-attack intent id, or the command line prints three or more `echo "===section===";` banners. Intent ids match at 10 alerts or 2 Defend rules. Banners match when the hour has at least one banner command and 3 or more distinct Defend rules among the matched alerts. Matching is case-insensitive. Scratch and web roots (temp, tmp, programdata, var, opt, shm, run, html, www) count. Names such as `apt-dpkg-install-i9939n` and profile directories do not count as intent ids.
+
+                        To release this host, open its endpoint response console and run `release`. You can also find the host under Endpoints and choose Take action, then Unisolate. The Host Isolation privilege is required.
+
+                        | Field | Value |
+                        | --- | --- |
+                        | **agent.id** | `{{ steps.set_host.output.agent_id }}` |
+                        | **host.id** | `{{ steps.set_host.output.host_id }}` |
+                        | **host.name** | `{{ steps.set_host.output.host_name }}` |
+                        | **user.name** | {{ steps.set_host.output.user_name }} |
+                        | **Hour bucket** | `{{ steps.set_host.output.time_window }}` |
+                        | **First seen** | `{{ steps.set_host.output.first_seen }}` |
+                        | **Last seen** | `{{ steps.set_host.output.last_seen }}` |
+                        | **Alerts in bucket** | {{ steps.set_host.output.alert_count }} |
+                        | **Distinct rules in bucket** | {{ steps.set_host.output.rule_count }} |
+                        | **Intent-id alerts** | {{ steps.set_host.output.id_alert_count }} |
+                        | **Intent-id rules** | {{ steps.set_host.output.id_rule_count }} |
+                        | **Banner alerts** | {{ steps.set_host.output.banner_alert_count }} |
+                        | **Banner rules** | {{ steps.set_host.output.banner_rule_count }} |
+                        | **Source** | {{ steps.set_host.output.source }} |
+                        | **Detection rule** | {{ steps.set_host.output.rule_name }} |
+                        | **Execution** | `{{ execution.id }}` |
+
+                        Defend rule names:
+
+                        ```
+                        {{ steps.set_host.output.rule_names }}
+                        ```
+
+                        Users:
+
+                        ```
+                        {{ steps.set_host.output.user_names }}
+                        ```
+
+                        Command lines:
+
+                        ```
+                        {{ steps.set_host.output.command_lines }}
+                        ```
+
+                        Parent command lines:
+
+                        ```
+                        {{ steps.set_host.output.parent_command_lines }}
+                        ```
+
+                        Executables:
+
+                        ```
+                        {{ steps.set_host.output.executables }}
+                        ```
+
+                        Parent executables:
+
+                        ```
+                        {{ steps.set_host.output.parent_executables }}
+                        ```
+
+                        File paths:
+
+                        ```
+                        {{ steps.set_host.output.file_paths }}
+                        ```
+
+                  - name: when_case_opened
+                    type: if
+                    condition: 'steps.note_response_room.output.room: "yes" AND not steps.open_case.error: * AND steps.open_case.output.case.id: *'
+                    steps:
+                      - name: when_isolate_enabled
+                        type: if
+                        condition: 'steps.note_isolate_setting.output.isolate: "yes"'
+                        steps:
+                          - name: isolate_host
+                            type: kibana.request
+                            on-failure:
+                              continue: true
+                            with:
+                              method: POST
+                              path: "{{ steps.set_kibana_space.output.api_root }}/api/endpoint/action/isolate"
+                              headers:
+                                kbn-xsrf: "true"
+                              body:
+                                agent_type: endpoint
+                                endpoint_ids:
+                                  - "{{ steps.set_host.output.agent_id }}"
+                                comment: "agentic-attack isolate agent {{ steps.set_host.output.agent_id }} host {{ steps.set_host.output.host_id }}"
+                          - name: note_isolation
+                            type: data.set
+                            with:
+                              detail: |-
+                                {%- assign action_id = steps.isolate_host.output.data.id | default: '' | append: '' -%}
+                                {%- if steps.isolate_host.error -%}
+                                Isolate was not accepted. {{ steps.isolate_host.error.message | truncate: 500, '' }}
+                                {%- elsif action_id != '' -%}
+                                Isolate submitted. Action id `{{ action_id }}`.
+                                {%- else -%}
+                                Isolate was not accepted.
+                                {%- endif -%}
+                        else:
+                          - name: note_isolation_skipped
+                            type: data.set
+                            with:
+                              detail: "Isolation was not submitted because enable_isolate is false."
+                      - name: isolation_text
+                        type: data.set
+                        with:
+                          detail: |-
+                            {%- assign submitted = steps.note_isolation.output.detail | default: '' -%}
+                            {%- if submitted != '' -%}
+                            {{ submitted }}
+                            {%- else -%}
+                            {{ steps.note_isolation_skipped.output.detail | default: 'Isolation was not submitted.' }}
+                            {%- endif -%}
+                      - name: record_isolation
+                        type: cases.addComment
+                        on-failure:
+                          continue: true
+                        with:
+                          case_id: "{{ steps.open_case.output.case.id }}"
+                          comment: "{{ steps.isolation_text.output.detail }}"
+                      - name: count_response
+                        type: data.set
+                        with:
+                          new_responses: "{{ variables.new_responses | default: 0 | plus: 1 }}"
+                      # The scheduled hunt has no SIEM alert id. An empty id still matches *,
+                      # and addAlerts then sends an index with no attachment id.
+                      - name: when_alert_known
+                        type: if
+                        condition: 'steps.set_host.output.source: "alert" AND steps.set_host.output.alert_id: * AND not steps.set_host.output.alert_id: "" AND steps.set_host.output.alert_index: * AND not steps.set_host.output.alert_index: ""'
+                        steps:
+                          - name: attach_alert
+                            type: cases.addAlerts
+                            on-failure:
+                              continue: true
+                            with:
+                              case_id: "{{ steps.open_case.output.case.id }}"
+                              alerts:
+                                - alertId: "{{ steps.set_host.output.alert_id }}"
+                                  index: "{{ steps.set_host.output.alert_index }}"
+                                  rule:
+                                    id: "{{ steps.set_host.output.rule_id }}"
+                                    name: "{{ steps.set_host.output.rule_name }}"
+                      - name: log_case_opened
+                        type: console
+                        with:
+                          message: "Opened case {{ steps.open_case.output.case.id }} for agent {{ steps.set_host.output.agent_id }} host {{ steps.set_host.output.host_id }}. {{ steps.isolation_text.output.detail }}"
+                    else:
+                      - name: log_case_failed
+                        type: console
+                        with:
+                          message: "{%- if steps.note_response_room.output.room == 'no' -%}Response cap {{ consts.max_hosts }} reached. Leaving agent {{ steps.set_host.output.agent_id }} for a later run.{%- else -%}Case was not opened for agent {{ steps.set_host.output.agent_id }}. Isolation was not submitted. {{ steps.open_case.error.message }}{%- endif -%}"
+                else:
+                  - name: log_existing_case
+                    type: console
+                    with:
+                      message: "Skipped agent {{ steps.set_host.output.agent_id }}. An open or in-progress case already exists, or the case lookup failed. {{ steps.find_open_case.error.message }}"
+            else:
+              - name: log_missing_agent
+                type: console
+                with:
+                  message: "Skipped a matching host with no usable agent.id. host.id={{ steps.set_host.output.host_id }}"
+    else:
+      - name: log_no_hosts
+        type: console
+        with:
+          message: "No host matched the agentic-attack alert query in the last {{ consts.lookback }}."
