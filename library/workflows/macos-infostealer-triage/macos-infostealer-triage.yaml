@@ -1,0 +1,1374 @@
+template-metadata:
+  slug: macos-infostealer-triage
+  version: "1.0.0"
+  availability: ">=9.5.0"
+  name: "macOS Infostealer Triage"
+  description: >-
+    Triage macOS credential-access alerts (Keychain dumping, browser
+    credential file access, fake password prompts via osascript) for the two
+    follow-ups of an infostealer, both from the alerting process tree: an
+    archive staged in /tmp or /Users/Shared, and a curl upload or outbound
+    connection. Archives that installers and other unrelated processes write
+    there are listed in the case but do not count and are not collected.
+    Every host gets a case that opens with the triage outcome and next
+    steps: high severity, with a link to isolate the host, when both are
+    seen within the correlation window; medium when one is seen; low when
+    neither is. The case gets the process tree, download links for the
+    staged archive and the stealer's executable, collected with get-file,
+    the other alerts raised on the same process tree, and a list of other
+    hosts that ran the same executable or reached or looked up the same
+    destinations. Attach it as an action on your macOS credential-access
+    detection rules. Requires Elastic Defend on
+    macOS with process, file, and network events, and permission to submit
+    the Get file response action.
+  solutions: [security]
+  categories: [response, case-management]
+  install:
+    form:
+      - name: correlation-window-minutes
+        label: "Correlation window (minutes)"
+        description: >-
+          How long after the first credential-access alert on a host to keep
+          looking for a staged archive and outbound activity. The workflow
+          stops watching early as soon as both are seen.
+        inputType: select
+        options:
+          - value: "5"
+            label: "5 minutes"
+          - value: "15"
+            label: "15 minutes"
+          - value: "30"
+            label: "30 minutes"
+          - value: "60"
+            label: "1 hour"
+          - value: "120"
+            label: "2 hours"
+        required: true
+        default: "15"
+
+name: macOS Infostealer Triage
+description: >
+  Run it as an action on macOS credential-access detection rules: Keychain
+  dumping, browser credential file access, and fake password prompts via
+  osascript. Alerts are grouped by host. For each macOS host the workflow
+  watches Elastic Defend events for consts.window_minutes after the first
+  alert on the alerting process tree, which can be an earlier alert than
+  the ones in the run, checking every consts.poll_seconds, for two
+  follow-ups from the
+  alerting process tree: an archive written under /tmp or /Users/Shared, and
+  a curl upload or outbound connection. The tree is each alerting process,
+  its ancestors that started at most consts.recent_ancestor_minutes before
+  the first alert, and all of their descendants. Archives written there by
+  processes outside the tree, such as installers, are listed in the case but
+  do not count and are not collected. Every host gets a case that opens with
+  the triage outcome and the next steps for the analyst. Both follow-ups
+  make it high severity, with a link to isolate the host, one medium, and
+  none low. When the event search fails, the case says the triage is
+  incomplete. Alerts without host.os.type macos or an agent.id get a
+  separate case marked not triaged. The case gets the alerts and the
+  process tree, with each process's connections and domain
+  lookups, attached. Other alerts on the host around the first alert, from
+  any rule, are listed too, and those on processes in the tree are attached.
+  Staged archives are collected with get-file as soon as they are seen,
+  because stealers delete them after the upload, and executables in the
+  tree outside the macOS system folders are collected once the case exists.
+  The case gets a download link for each file, and a list of other hosts
+  that, in the last consts.spread_lookback_days days, raised alerts or ran
+  processes with the same executable hash, connected to the same public
+  destination IPs, or looked up the same domains. An open case for the same
+  host is updated instead of opening a second one, and its severity is
+  raised but never lowered. Hosts in the same run are handled one after another.
+  Requires Elastic Defend on macOS with process, file, and network events.
+enabled: true
+tags:
+  - security
+  - macos
+  - elastic-defend
+  - infostealer
+  - response
+
+triggers:
+  - type: alert
+
+settings:
+  # Hosts are handled one after another, each taking up to the correlation
+  # window plus a few minutes to collect files.
+  timeout: 6h
+  concurrency:
+    # Runs for the same host wait for each other, so a second alert finds the
+    # case the first one opened instead of opening another.
+    key: "{{ workflow.id }}:{{ event.alerts[0].agent.id | default: 'no-agent' }}"
+    strategy: queue
+    max: 1
+
+consts:
+  window_minutes: __install__.correlation-window-minutes
+  # Edit these in the workflow body.
+  poll_seconds: 60
+  recent_ancestor_minutes: 15
+  # An alert's time can trail the events that raised it, such as a curl alert
+  # raised after the connection it reports. Follow-ups up to this long before
+  # the window start still count.
+  alert_lag_seconds: 30
+  max_alert_processes: 10
+  max_tree_rows: 200
+  shown_tree_rows: 40
+  # Files collected with get-file per host, for each of archives and
+  # executables.
+  max_collected_files: 3
+  # Other alerts on the host, of each kind, attached or listed in the case.
+  max_related_alerts: 20
+  # How far back, and with how many hashes, IPs, and domains, to look for the
+  # same activity on other hosts.
+  spread_lookback_days: 7
+  max_spread_indicators: 10
+  process_index: logs-endpoint.events.process-*
+  network_index: logs-endpoint.events.network-*
+  file_index: logs-endpoint.events.file-*
+
+steps:
+  # A run can carry several alerts. List each macOS host once, by agent.id.
+  - name: list_hosts
+    type: data.set
+    with:
+      agent_ids: |-
+        {%- assign ids = '' -%}
+        {%- for alert in event.alerts -%}
+        {%- assign os = alert.host.os.type | append: '' | downcase -%}
+        {%- assign id = alert.agent.id | append: '' | strip -%}
+        {%- assign seen = ',' | append: ids | append: ',' -%}
+        {%- assign needle = ',' | append: id | append: ',' -%}
+        {%- if os == 'macos' and id != '' -%}
+        {%- unless id contains ',' or seen contains needle -%}
+        {%- if ids != '' -%}{%- assign ids = ids | append: ',' -%}{%- endif -%}
+        {%- assign ids = ids | append: id -%}
+        {%- endunless -%}
+        {%- endif -%}
+        {%- endfor -%}
+        {{- ids -}}
+
+  - name: log_hosts
+    type: console
+    with:
+      message: "{{ event.alerts | size }} alert(s) from rule {{ event.rule.name }}. macOS hosts to triage: {{ steps.list_hosts.output.agent_ids | default: 'none (no alert has host.os.type macos and an agent.id)' }}"
+
+  # Alerts that cannot be triaged still get a case, so none is left without
+  # an outcome. records holds id|index|rule_uuid|rule_name records separated
+  # by ;;
+  - name: untriaged_alerts
+    type: data.set
+    with:
+      records: |-
+        {%- assign records = '' -%}
+        {%- for alert in event.alerts -%}
+        {%- assign os = alert.host.os.type | append: '' | downcase -%}
+        {%- assign id = alert.agent.id | append: '' | strip -%}
+        {%- assign triaged = false -%}
+        {%- if os == 'macos' and id != '' -%}{%- unless id contains ',' -%}{%- assign triaged = true -%}{%- endunless -%}{%- endif -%}
+        {%- unless triaged -%}
+        {%- if records != '' -%}{%- assign records = records | append: ';;' -%}{%- endif -%}
+        {%- capture record -%}{{ alert._id }}|{{ alert._index }}|{{ alert.kibana.alert.rule.uuid }}|{{ alert.kibana.alert.rule.name | append: '' | replace: '|', '/' | replace: ';;', ';' }}{%- endcapture -%}
+        {%- assign records = records | append: record -%}
+        {%- endunless -%}
+        {%- endfor -%}
+        {{- records -}}
+      lines: |-
+        {%- assign count = 0 -%}
+        {%- for alert in event.alerts -%}
+        {%- assign os = alert.host.os.type | append: '' | downcase -%}
+        {%- assign id = alert.agent.id | append: '' | strip -%}
+        {%- assign triaged = false -%}
+        {%- if os == 'macos' and id != '' -%}{%- unless id contains ',' -%}{%- assign triaged = true -%}{%- endunless -%}{%- endif -%}
+        {%- unless triaged -%}
+        {%- assign count = count | plus: 1 -%}
+        {%- if count <= 15 %}
+        - **{{ alert.kibana.alert.rule.name }}** at {{ alert.kibana.alert.original_time | default: alert['@timestamp'] }} on `{{ alert.host.name | default: 'unknown host' }}`: host.os.type `{{ alert.host.os.type | default: 'missing' }}`, agent.id `{{ alert.agent.id | default: 'missing' }}`
+        {%- endif -%}
+        {%- endunless -%}
+        {%- endfor -%}
+        {%- if count > 15 %}
+        - and {{ count | minus: 15 }} more alert(s)
+        {%- endif -%}
+
+  - name: untriaged_plan
+    type: data.set
+    with:
+      has_alerts: "{% if steps.untriaged_alerts.output.records != '' %}yes{% else %}no{% endif %}"
+
+  - name: when_untriaged_alerts
+    type: if
+    condition: 'steps.untriaged_plan.output.has_alerts: "yes"'
+    steps:
+      - name: create_untriaged_case
+        type: cases.createCase
+        on-failure:
+          retry:
+            max-attempts: 2
+            delay: 3s
+        with:
+          title: "macOS infostealer triage could not run on {{ event.rule.name }} alerts"
+          description: |
+            ## Outcome
+
+            **Not triaged.** These alerts have no `host.os.type` of `macos` or no `agent.id`, so the workflow could not look for a staged archive or outbound activity on their hosts.
+
+            **Next steps:** Triage these alerts by hand. If the rule also covers Windows or Linux hosts, run this workflow only from macOS credential-access rules. If the host is a Mac, check that Elastic Defend is installed on it and that the rule's alerts carry `agent.id`.
+
+            ## Alerts
+
+            {{ steps.untriaged_alerts.output.lines | strip }}
+          owner: securitySolution
+          severity: medium
+          tags:
+            - macos
+            - infostealer
+            - credential-access
+            - macos-infostealer-triage:not-triaged
+          settings:
+            syncAlerts: true
+
+      - name: attach_untriaged_alerts
+        type: foreach
+        foreach: "${{ steps.untriaged_alerts.output.records | split: ';;' }}"
+        steps:
+          - name: attach_untriaged_alert
+            type: cases.addAlerts
+            on-failure:
+              continue: true
+            with:
+              case_id: "{{ steps.create_untriaged_case.output.case.id }}"
+              alerts:
+                - alertId: "{% assign f = foreach.item | split: '|' %}{{ f[0] }}"
+                  index: "{% assign f = foreach.item | split: '|' %}{{ f[1] }}"
+                  rule:
+                    id: "{% assign f = foreach.item | split: '|' %}{{ f[2] }}"
+                    name: "{% assign f = foreach.item | split: '|' %}{{ f[3] }}"
+
+  - name: triage_hosts
+    type: foreach
+    foreach: "${{ steps.list_hosts.output.agent_ids | split: ',' }}"
+    steps:
+      # The correlation window starts at the earliest alert on this host.
+      # process_ids are the alerting processes, the starting points of the tree.
+      - name: host_context
+        type: data.set
+        with:
+          agent_id: "{{ foreach.item }}"
+          # Files submitted to get-file for this host, as kind|path|action_id
+          # records separated by ;;
+          collected_files: ""
+          case_tag: "macos-infostealer-triage:{{ foreach.item }}"
+          host_name: |-
+            {%- assign name = '' -%}
+            {%- for alert in event.alerts -%}
+            {%- assign id = alert.agent.id | append: '' | strip -%}
+            {%- if id == foreach.item and name == '' -%}{%- assign name = alert.host.name | append: '' | strip -%}{%- endif -%}
+            {%- endfor -%}
+            {{- name | default: foreach.item -}}
+          first_alert_time: |-
+            {%- assign first = '' -%}
+            {%- for alert in event.alerts -%}
+            {%- assign id = alert.agent.id | append: '' | strip -%}
+            {%- assign time = alert.kibana.alert.original_time | default: alert['@timestamp'] | append: '' | strip -%}
+            {%- if id == foreach.item and time != '' -%}
+            {%- if first == '' or time < first -%}{%- assign first = time -%}{%- endif -%}
+            {%- endif -%}
+            {%- endfor -%}
+            {{- first -}}
+          process_ids: |-
+            {%- assign ids = '' -%}
+            {%- assign count = 0 -%}
+            {%- for alert in event.alerts -%}
+            {%- assign id = alert.agent.id | append: '' | strip -%}
+            {%- assign process = alert.process.entity_id | append: '' | strip -%}
+            {%- assign seen = ',' | append: ids | append: ',' -%}
+            {%- assign needle = ',' | append: process | append: ',' -%}
+            {%- if id == foreach.item and process != '' and count < consts.max_alert_processes -%}
+            {%- unless process contains ',' or seen contains needle -%}
+            {%- if ids != '' -%}{%- assign ids = ids | append: ',' -%}{%- endif -%}
+            {%- assign ids = ids | append: process -%}
+            {%- assign count = count | plus: 1 -%}
+            {%- endunless -%}
+            {%- endif -%}
+            {%- endfor -%}
+            {{- ids | default: 'no-process-entity-id' -}}
+          rule_names: |-
+            {%- assign names = '' -%}
+            {%- for alert in event.alerts -%}
+            {%- assign id = alert.agent.id | append: '' | strip -%}
+            {%- assign rule = alert.kibana.alert.rule.name | append: '' | strip -%}
+            {%- assign seen = '|' | append: names | append: '|' -%}
+            {%- assign needle = '|' | append: rule | append: '|' -%}
+            {%- if id == foreach.item and rule != '' -%}
+            {%- unless seen contains needle -%}
+            {%- if names != '' -%}{%- assign names = names | append: '|' -%}{%- endif -%}
+            {%- assign names = names | append: rule -%}
+            {%- endunless -%}
+            {%- endif -%}
+            {%- endfor -%}
+            {{- names | replace: '|', ', ' -}}
+          alert_lines: |-
+            {%- assign count = 0 -%}
+            {%- for alert in event.alerts -%}
+            {%- assign id = alert.agent.id | append: '' | strip -%}
+            {%- if id == foreach.item -%}
+            {%- assign count = count | plus: 1 -%}
+            {%- if count <= 15 %}
+            - **{{ alert.kibana.alert.rule.name }}** at {{ alert.kibana.alert.original_time | default: alert['@timestamp'] }}: process `{{ alert.process.name | default: 'unknown' }}`{% if alert.process.pid %} (pid {{ alert.process.pid }}){% endif %}{% if alert.user.name %}, user `{{ alert.user.name }}`{% endif %}{% if alert.process.command_line %}, command `{{ alert.process.command_line | append: '' | strip_newlines | replace: '`', "'" | truncate: 200 }}`{% endif %}
+            {%- endif -%}
+            {%- endif -%}
+            {%- endfor -%}
+            {%- if count > 15 %}
+            - and {{ count | minus: 15 }} more alert(s) on this host
+            {%- endif -%}
+
+      # Ancestors of the alerting processes that started shortly before the
+      # first alert join the tree, so a keychain dump and a curl upload spawned
+      # by the same script are linked. A long-running ancestor (a login shell,
+      # Terminal, launchd) is left out because its descendants are unrelated.
+      # Rows keyed by an alerting process's ancestry meet rows keyed by a
+      # recently started process on the same id. Columns: [0] entity_id.
+      - name: find_recent_ancestors
+        type: elasticsearch.esql.query
+        on-failure:
+          retry:
+            max-attempts: 2
+            delay: 5s
+          continue: true
+        with:
+          params: "${{ steps.host_context.output.agent_id | append: ',' | append: steps.host_context.output.first_alert_time | append: ',' | append: steps.host_context.output.process_ids | split: ',' }}"
+          query: |
+            {%- assign processes = steps.host_context.output.process_ids | split: ',' -%}
+            FROM {{ consts.process_index }}
+            | WHERE agent.id == ?1
+                AND @timestamp >= TO_DATETIME(?2) - {{ consts.recent_ancestor_minutes }} minutes
+                AND @timestamp <= TO_DATETIME(?2) + {{ consts.window_minutes }} minutes
+            | EVAL action = MV_CONCAT(event.action, " ")
+            | WHERE action LIKE "*fork*" OR action LIKE "*exec*"
+            | EVAL is_alert_process = process.entity_id IN ({% for process in processes %}?{{ forloop.index | plus: 2 }}{% unless forloop.last %}, {% endunless %}{% endfor %})
+            | EVAL link = CASE(is_alert_process, process.Ext.ancestry, process.entity_id)
+            | MV_EXPAND link
+            | WHERE link IS NOT NULL
+            | STATS is_ancestor = MAX(CASE(is_alert_process, 1, 0)), is_recent = MAX(CASE(is_alert_process, 0, 1)) BY link
+            | WHERE is_ancestor == 1 AND is_recent == 1
+            | KEEP link
+            | LIMIT 20
+
+      - name: tree_roots
+        type: data.set
+        with:
+          ids: |-
+            {%- assign ids = steps.host_context.output.process_ids -%}
+            {%- for row in steps.find_recent_ancestors.output.values -%}
+            {%- assign id = row[0] | append: '' | strip -%}
+            {%- unless id == '' or id contains ',' -%}{%- assign ids = ids | append: ',' | append: id -%}{%- endunless -%}
+            {%- endfor -%}
+            {{- ids -}}
+
+      # The first check runs right away. Later checks run every
+      # consts.poll_seconds until both follow-ups are seen or the window ends.
+      - name: watch_for_follow_ups
+        type: while
+        condition: 'variables.keep_polling: "yes"'
+        # Must cover the longest correlation window option at
+        # consts.poll_seconds, plus the first check.
+        max-iterations:
+          limit: 130
+          on-limit: continue
+        steps:
+          # The window starts at the first alert on the tree, which can come
+          # before the alerts in this run: a run for a curl exfiltration
+          # alert starts at the keychain alert that preceded it. Alerts carry
+          # no ancestry, so an alert is on the tree when its process or its
+          # parent is a root. Checked again each time, because scheduled
+          # rules raise their alerts minutes after the event. Columns:
+          # [0] first_alert.
+          - name: find_tree_alerts
+            type: elasticsearch.esql.query
+            on-failure:
+              retry:
+                max-attempts: 2
+                delay: 5s
+              continue: true
+            with:
+              params: "${{ steps.host_context.output.agent_id | append: ',' | append: steps.host_context.output.first_alert_time | append: ',' | append: steps.tree_roots.output.ids | split: ',' }}"
+              query: |
+                {%- assign roots = steps.tree_roots.output.ids | split: ',' -%}
+                {%- capture root_refs -%}{% for root in roots %}?{{ forloop.index | plus: 2 }}{% unless forloop.last %}, {% endunless %}{% endfor %}{%- endcapture -%}
+                FROM .alerts-security.alerts-{{ workflow.spaceId | default: 'default' }}
+                | EVAL alert_time = COALESCE(kibana.alert.original_time, @timestamp)
+                | WHERE agent.id == ?1
+                    AND alert_time >= TO_DATETIME(?2) - {{ consts.recent_ancestor_minutes }} minutes
+                    AND alert_time <= TO_DATETIME(?2)
+                    AND kibana.alert.building_block_type IS NULL
+                    AND (process.entity_id IN ({{ root_refs }}) OR process.parent.entity_id IN ({{ root_refs }}))
+                | STATS first_alert = MIN(alert_time)
+
+          - name: window_start
+            type: data.set
+            with:
+              time: |-
+                {%- assign start = steps.host_context.output.first_alert_time -%}
+                {%- assign first = steps.find_tree_alerts.output.values[0][0] | append: '' | strip -%}
+                {%- if first != '' and first < start -%}{%- assign start = first -%}{%- endif -%}
+                {{- start -}}
+
+          # Archives written on the host inside the window. macOS reports /tmp
+          # as /private/tmp. Archives inside an app bundle are skipped because
+          # they are unpacked installers. File events carry no ancestry, so
+          # each writer is matched to the tree through its own process events.
+          # in_tree is 1 for archives written by the tree. Installers and
+          # updaters also write archives here, often dozens at once, so tree
+          # archives sort first to survive the row limit. Columns:
+          # [0] first_seen, [1] path, [2] writers, [3] in_tree.
+          - name: query_archives
+            type: elasticsearch.esql.query
+            on-failure:
+              retry:
+                max-attempts: 2
+                delay: 5s
+              continue: true
+            with:
+              params: "${{ steps.host_context.output.agent_id | append: ',' | append: steps.window_start.output.time | append: ',' | append: steps.tree_roots.output.ids | split: ',' }}"
+              query: |
+                {%- assign roots = steps.tree_roots.output.ids | split: ',' -%}
+                {%- capture root_refs -%}{% for root in roots %}?{{ forloop.index | plus: 2 }}{% unless forloop.last %}, {% endunless %}{% endfor %}{%- endcapture -%}
+                FROM {{ consts.process_index }}, {{ consts.file_index }}
+                | WHERE agent.id == ?1
+                    AND @timestamp >= TO_DATETIME(?2) - {{ consts.recent_ancestor_minutes }} minutes
+                    AND @timestamp <= TO_DATETIME(?2) + {{ consts.window_minutes }} minutes
+                | EVAL action = MV_CONCAT(event.action, " "), extension = TO_LOWER(file.extension)
+                | EVAL is_archive = COALESCE(@timestamp >= TO_DATETIME(?2) - {{ consts.alert_lag_seconds }} seconds
+                    AND (action LIKE "*creation*" OR action LIKE "*modification*" OR action LIKE "*rename*" OR action LIKE "*overwrite*")
+                    AND extension IN ("zip", "tar", "gz", "tgz", "bz2", "tbz2", "xz", "txz", "7z", "rar", "zst")
+                    AND (file.path LIKE "/tmp/*" OR file.path LIKE "/private/tmp/*" OR file.path LIKE "/Users/Shared/*")
+                    AND NOT file.path LIKE "*.app/*", false)
+                | WHERE is_archive OR action LIKE "*fork*" OR action LIKE "*exec*"
+                | EVAL in_tree = COALESCE(process.entity_id IN ({{ root_refs }}) OR process.parent.entity_id IN ({{ root_refs }}){% for root in roots %} OR MV_CONTAINS(process.Ext.ancestry, ?{{ forloop.index | plus: 2 }}){% endfor %}, false)
+                | INLINE STATS writer_in_tree = MAX(CASE(in_tree, 1, 0)) BY process.entity_id
+                | WHERE is_archive
+                | STATS first_seen = MIN(@timestamp), writers = VALUES(process.name), in_tree = MAX(COALESCE(writer_in_tree, 0)) BY file.path
+                | EVAL writers = COALESCE(MV_CONCAT(MV_SORT(writers), ", "), "unknown")
+                | KEEP first_seen, file.path, writers, in_tree
+                | SORT in_tree DESC, first_seen ASC
+                | LIMIT 20
+
+          # Archives written by the tree are collected as soon as they are
+          # seen, because stealers often delete them right after the upload.
+          # Each path is collected once, up to consts.max_collected_files per
+          # host.
+          - name: new_archives
+            type: data.set
+            with:
+              paths: |-
+                {%- assign done = 0 -%}
+                {%- assign records = variables.collected_files | append: '' | split: ';;' -%}
+                {%- for record in records -%}
+                {%- assign kind = record | split: '|' | first -%}
+                {%- if kind == 'archive' -%}{%- assign done = done | plus: 1 -%}{%- endif -%}
+                {%- endfor -%}
+                {%- assign paths = '' -%}
+                {%- for row in steps.query_archives.output.values -%}
+                {%- assign path = row[1] | append: '' | strip -%}
+                {%- assign needle = '|' | append: path | append: '|' -%}
+                {%- if row[3] == 1 and done < consts.max_collected_files and path != '' -%}
+                {%- unless path contains '|' or path contains ';;' or variables.collected_files contains needle -%}
+                {%- if paths != '' -%}{%- assign paths = paths | append: ';;' -%}{%- endif -%}
+                {%- assign paths = paths | append: path -%}
+                {%- assign done = done | plus: 1 -%}
+                {%- endunless -%}
+                {%- endif -%}
+                {%- endfor -%}
+                {{- paths -}}
+
+          - name: archive_plan
+            type: data.set
+            with:
+              has_new: "{% if steps.new_archives.output.paths != '' %}yes{% else %}no{% endif %}"
+
+          - name: when_new_archives
+            type: if
+            condition: 'steps.archive_plan.output.has_new: "yes"'
+            steps:
+              - name: collect_archives
+                type: foreach
+                foreach: "${{ steps.new_archives.output.paths | split: ';;' }}"
+                steps:
+                  # A failed request is reported in the case, not retried.
+                  - name: get_archive
+                    type: kibana.request
+                    on-failure:
+                      continue: true
+                    with:
+                      method: POST
+                      path: "{% if workflow.spaceId and workflow.spaceId != 'default' %}/s/{{ workflow.spaceId }}{% endif %}/api/endpoint/action/get_file"
+                      headers:
+                        kbn-xsrf: "true"
+                      body:
+                        agent_type: endpoint
+                        endpoint_ids:
+                          - "{{ steps.host_context.output.agent_id }}"
+                        comment: "macOS infostealer triage: staged archive after credential-access alerts ({{ steps.host_context.output.rule_names }})."
+                        parameters:
+                          path: "{{ foreach.item }}"
+
+                  - name: remember_archive
+                    type: data.set
+                    with:
+                      collected_files: "{{ variables.collected_files }}{% if variables.collected_files != '' %};;{% endif %}archive|{{ foreach.item }}|{{ steps.get_archive.output.data.id | default: '' }}"
+
+          # One row per process in the tree, with its curl uploads and outbound
+          # connections after the first alert. Network events carry no
+          # ancestry, so they are joined to the tree by process.entity_id.
+          # event.action can hold fork and exec together, and one process can
+          # exec more than once, hence the MV_CONCAT and VALUES. Flagged
+          # processes sort first so they survive the row limit. collect is 1
+          # for executables outside the SIP-protected macOS system folders,
+          # the ones worth collecting and searching for on other hosts.
+          # public_ips are connection destinations outside private ranges, and
+          # domains are the names the process looked up after the first alert.
+          # Columns: [0] started, [1] name, [2] pid, [3] parent_pid, [4] user,
+          # [5] command, [6] connections, [7] destinations, [8] uploads,
+          # [9] entity_id, [10] executable, [11] sha256, [12] collect,
+          # [13] public_ips, [14] domains.
+          - name: query_process_tree
+            type: elasticsearch.esql.query
+            on-failure:
+              retry:
+                max-attempts: 2
+                delay: 5s
+              continue: true
+            with:
+              params: "${{ steps.host_context.output.agent_id | append: ',' | append: steps.window_start.output.time | append: ',' | append: steps.tree_roots.output.ids | split: ',' }}"
+              query: |
+                {%- assign roots = steps.tree_roots.output.ids | split: ',' -%}
+                {%- capture root_refs -%}{% for root in roots %}?{{ forloop.index | plus: 2 }}{% unless forloop.last %}, {% endunless %}{% endfor %}{%- endcapture -%}
+                FROM {{ consts.process_index }}, {{ consts.network_index }}
+                | WHERE agent.id == ?1
+                    AND @timestamp >= TO_DATETIME(?2) - {{ consts.recent_ancestor_minutes }} minutes
+                    AND @timestamp <= TO_DATETIME(?2) + {{ consts.window_minutes }} minutes
+                | EVAL action = MV_CONCAT(event.action, " ")
+                | WHERE action LIKE "*fork*" OR action LIKE "*exec*" OR action LIKE "*connection_attempted*" OR action LIKE "*lookup_result*"
+                | EVAL command = COALESCE(process.command_line, MV_CONCAT(process.args, " ")),
+                    after_alert = @timestamp >= TO_DATETIME(?2) - {{ consts.alert_lag_seconds }} seconds
+                | EVAL in_tree = COALESCE(process.entity_id IN ({{ root_refs }}) OR process.parent.entity_id IN ({{ root_refs }}){% for root in roots %} OR MV_CONTAINS(process.Ext.ancestry, ?{{ forloop.index | plus: 2 }}){% endfor %}, false),
+                    is_lookup = after_alert AND action LIKE "*lookup_result*",
+                    is_connection = after_alert AND action LIKE "*connection_attempted*" AND network.direction == "egress" AND NOT CIDR_MATCH(destination.ip, "127.0.0.0/8", "::1/128"),
+                    is_upload = after_alert AND process.name == "curl" AND CONCAT(" ", command, " ") RLIKE """.* (-[sSkLfv]*[dFT][^ ]*|--data(-[a-z]+)?|--form(-string)?|--upload-file|--json|-X ?(POST|PUT)|POST|PUT|--request=(POST|PUT))[ =].*"""
+                | EVAL is_public = is_connection AND NOT CIDR_MATCH(destination.ip, "0.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "169.254.0.0/16", "224.0.0.0/4", "255.255.255.255/32", "fc00::/7", "fe80::/10", "ff00::/8")
+                | STATS tree = MAX(CASE(in_tree, 1, 0)),
+                    started = MIN(@timestamp),
+                    names = VALUES(process.name),
+                    commands = VALUES(command),
+                    pid = MAX(process.pid),
+                    parent_pid = MAX(process.parent.pid),
+                    user = MAX(user.name),
+                    connections = SUM(CASE(is_connection, 1, 0)),
+                    destinations = VALUES(CASE(is_connection, CONCAT(TO_STRING(destination.ip), ":", TO_STRING(destination.port)))),
+                    uploads = SUM(CASE(is_upload, 1, 0)),
+                    executables = VALUES(process.executable),
+                    hashes = VALUES(process.hash.sha256),
+                    public_ips = VALUES(CASE(is_public, destination.ip)),
+                    domains = VALUES(CASE(is_lookup, dns.question.name))
+                  BY entity_id = process.entity_id
+                | WHERE tree == 1
+                | EVAL name = COALESCE(MV_CONCAT(MV_SORT(names), "/"), "unknown"),
+                    command = COALESCE(SUBSTRING(MV_CONCAT(commands, " ; "), 1, 300), ""),
+                    destinations = COALESCE(MV_CONCAT(MV_SLICE(destinations, 0, 4), ", "), ""),
+                    pid = COALESCE(pid, 0),
+                    parent_pid = COALESCE(parent_pid, 0),
+                    user = COALESCE(user, ""),
+                    flagged = CASE(uploads > 0 OR connections > 0, 1, 0),
+                    executable = COALESCE(MV_MIN(executables), ""),
+                    sha256 = COALESCE(MV_MIN(hashes), ""),
+                    public_ips = COALESCE(MV_CONCAT(TO_STRING(public_ips), ","), ""),
+                    domains = COALESCE(MV_CONCAT(MV_SLICE(MV_SORT(domains), 0, 9), ","), "")
+                | EVAL collect = CASE(executable != "" AND NOT (executable LIKE "/System/*" OR executable LIKE "/usr/bin/*" OR executable LIKE "/usr/sbin/*" OR executable LIKE "/usr/libexec/*" OR executable LIKE "/bin/*" OR executable LIKE "/sbin/*" OR executable LIKE "/Library/Apple/*"), 1, 0)
+                | SORT flagged DESC, started ASC
+                | KEEP started, name, pid, parent_pid, user, command, connections, destinations, uploads, entity_id, executable, sha256, collect, public_ips, domains
+                | LIMIT {{ consts.max_tree_rows }}
+
+          - name: count_signals
+            type: data.set
+            with:
+              archives: "{% assign total = 0 %}{% for row in steps.query_archives.output.values %}{% if row[3] == 1 %}{% assign total = total | plus: 1 %}{% endif %}{% endfor %}{{ total }}"
+              other_archives: "{% assign total = 0 %}{% for row in steps.query_archives.output.values %}{% if row[3] != 1 %}{% assign total = total | plus: 1 %}{% endif %}{% endfor %}{{ total }}"
+              uploads: "{% assign total = 0 %}{% for row in steps.query_process_tree.output.values %}{% assign total = total | plus: row[8] %}{% endfor %}{{ total }}"
+              connections: "{% assign total = 0 %}{% for row in steps.query_process_tree.output.values %}{% assign total = total | plus: row[6] %}{% endfor %}{{ total }}"
+              # The last check decides, because every check searches the
+              # whole window.
+              search_failed: "{% if steps.find_recent_ancestors.error or steps.find_tree_alerts.error or steps.query_archives.error or steps.query_process_tree.error %}yes{% else %}no{% endif %}"
+
+          - name: assess
+            type: data.set
+            with:
+              verdict: |-
+                {%- assign archives = steps.count_signals.output.archives | plus: 0 -%}
+                {%- assign outbound = steps.count_signals.output.uploads | plus: steps.count_signals.output.connections -%}
+                {%- if archives > 0 and outbound > 0 -%}both
+                {%- elsif archives > 0 or outbound > 0 -%}one
+                {%- else -%}none
+                {%- endif -%}
+
+          # Stop when both follow-ups are seen, when the window has ended, or
+          # when the alert time cannot be read.
+          - name: plan_next_check
+            type: data.set
+            with:
+              keep_polling: |-
+                {%- assign now = 'now' | date: '%s' | plus: 0 -%}
+                {%- assign window_seconds = consts.window_minutes | times: 60 -%}
+                {%- assign deadline = steps.window_start.output.time | date: '%s' | plus: window_seconds -%}
+                {%- if steps.assess.output.verdict == 'both' -%}no
+                {%- elsif deadline > now -%}yes
+                {%- else -%}no
+                {%- endif -%}
+              wait_seconds: |-
+                {%- assign now = 'now' | date: '%s' | plus: 0 -%}
+                {%- assign window_seconds = consts.window_minutes | times: 60 -%}
+                {%- assign deadline = steps.window_start.output.time | date: '%s' | plus: window_seconds -%}
+                {%- assign remaining = deadline | minus: now -%}
+                {%- if remaining > consts.poll_seconds -%}{{ consts.poll_seconds }}
+                {%- elsif remaining > 1 -%}{{ remaining }}
+                {%- else -%}1
+                {%- endif -%}
+
+          - name: wait_before_next_check
+            type: wait
+            if: 'variables.keep_polling: "yes"'
+            with:
+              duration: "{{ steps.plan_next_check.output.wait_seconds }}s"
+
+      # One open case per host, found by a tag only this workflow sets.
+      - name: find_open_case
+        type: cases.findCases
+        on-failure:
+          retry:
+            max-attempts: 2
+            delay: 3s
+        with:
+          owner: securitySolution
+          tags:
+            - "{{ steps.host_context.output.case_tag }}"
+          status:
+            - open
+            - in-progress
+          sortField: createdAt
+          sortOrder: desc
+          perPage: 1
+
+      # Every host gets a case, so analysts get an outcome for every alert,
+      # including the ones with no follow-up. Both follow-ups make it high,
+      # one medium, none low, and none medium when the event search failed.
+      # An existing case is only ever raised, never lowered.
+      - name: case_plan
+        type: data.set
+        with:
+          case_action: "{% if steps.find_open_case.output.cases[0].id %}update{% else %}create{% endif %}"
+          existing_case_id: "{{ steps.find_open_case.output.cases[0].id | default: '' }}"
+          severity: "{% if steps.assess.output.verdict == 'both' %}high{% elsif steps.assess.output.verdict == 'one' or steps.count_signals.output.search_failed == 'yes' %}medium{% else %}low{% endif %}"
+          escalate: |-
+            {%- assign current = steps.find_open_case.output.cases[0].severity | default: 'low' -%}
+            {%- assign current_rank = 1 -%}
+            {%- if current == 'medium' -%}{%- assign current_rank = 2 -%}{%- elsif current == 'high' -%}{%- assign current_rank = 3 -%}{%- elsif current == 'critical' -%}{%- assign current_rank = 4 -%}{%- endif -%}
+            {%- assign new_rank = 1 -%}
+            {%- if steps.assess.output.verdict == 'both' -%}{%- assign new_rank = 3 -%}{%- elsif steps.assess.output.verdict == 'one' or steps.count_signals.output.search_failed == 'yes' -%}{%- assign new_rank = 2 -%}{%- endif -%}
+            {%- if new_rank > current_rank -%}yes{%- else -%}no{%- endif -%}
+          finding: "{% assign archives = steps.count_signals.output.archives | plus: 0 %}{% if steps.assess.output.verdict == 'both' %}a staged archive and outbound activity from the alerting process tree{% elsif steps.assess.output.verdict == 'one' and archives > 0 %}a staged archive from the alerting process tree, with no outbound activity{% elsif steps.assess.output.verdict == 'one' %}outbound activity from the alerting process tree, with no staged archive{% else %}no staged archive and no outbound activity from the alerting process tree{% endif %}"
+          outcome: |-
+            {%- assign archives = steps.count_signals.output.archives | plus: 0 -%}
+            {%- if steps.assess.output.verdict == 'both' -%}**Likely infostealer.** Within {{ consts.window_minutes }} minutes of the credential access, the alerting process tree staged an archive and sent data out.
+            {%- elsif steps.assess.output.verdict == 'one' and archives > 0 -%}**Suspicious, not confirmed.** Within {{ consts.window_minutes }} minutes of the credential access, the alerting process tree staged an archive, but no outbound activity from it was seen.
+            {%- elsif steps.assess.output.verdict == 'one' -%}**Suspicious, not confirmed.** Within {{ consts.window_minutes }} minutes of the credential access, the alerting process tree made outbound connections or curl uploads, but staged no archive.
+            {%- else -%}**No infostealer follow-up seen.** Within {{ consts.window_minutes }} minutes of the credential access, the alerting process tree staged no archive and made no outbound connection.
+            {%- endif -%}
+            {%- if steps.count_signals.output.search_failed == 'yes' %} **The triage is incomplete:** the Elastic Defend event search failed, so follow-ups may have been missed. The error is in the workflow execution.{%- endif -%}
+          next_steps: |-
+            {%- if steps.assess.output.verdict == 'both' -%}Isolate the host, download the staged archive to see what was taken, and reset the user's passwords, browser sessions, and keychain. Check the other hosts listed in the comments for the same activity.
+            {%- elsif steps.assess.output.verdict == 'one' -%}Review the process tree and the destinations in the comments to decide whether this is an infostealer. If it is, isolate the host and reset the user's passwords, browser sessions, and keychain. If it is not, close the case.
+            {%- else -%}Check the alerts and the process tree to confirm the credential access was expected, such as an admin script or a password manager reading the keychain. If it was, close the case. If it was not, investigate the host, because a stealer can also send data in ways this workflow does not watch for.
+            {%- endif -%}
+          outcome_label: "{% if steps.assess.output.verdict == 'both' %}likely infostealer{% elsif steps.assess.output.verdict == 'one' %}suspicious{% else %}no follow-up seen{% endif %}{% if steps.count_signals.output.search_failed == 'yes' %}, triage incomplete{% endif %}"
+
+      - name: open_or_update_case
+        type: if
+        condition: 'steps.case_plan.output.case_action: "create"'
+        steps:
+          - name: create_case
+            type: cases.createCase
+            on-failure:
+              retry:
+                max-attempts: 2
+                delay: 3s
+            with:
+              title: "macOS infostealer triage on {{ steps.host_context.output.host_name }}"
+              description: |
+                ## Outcome
+
+                {{ steps.case_plan.output.outcome }}
+
+                **Next steps:** {{ steps.case_plan.output.next_steps }}
+
+                Later alerts on this host update this case. The outcome of each triage is in the comments.
+
+                ## Details
+
+                - Host: `{{ steps.host_context.output.host_name }}` (agent.id `{{ steps.host_context.output.agent_id }}`)
+                - First alert on the process tree: {{ steps.window_start.output.time }}
+                - Archives staged in /tmp or /Users/Shared by the process tree: {{ steps.count_signals.output.archives }}
+                - curl uploads from the process tree: {{ steps.count_signals.output.uploads }}
+                - Outbound connections from the process tree: {{ steps.count_signals.output.connections }}
+
+                ## Alerts
+
+                {{ steps.host_context.output.alert_lines | strip }}
+
+                The archives, outbound activity, and process tree, the collected files, and other hosts with the same activity are in the comments.
+              owner: securitySolution
+              severity: "{{ steps.case_plan.output.severity }}"
+              tags:
+                - macos
+                - infostealer
+                - credential-access
+                - "{{ steps.host_context.output.case_tag }}"
+              settings:
+                syncAlerts: true
+        else:
+          - name: raise_severity
+            type: cases.setSeverity
+            if: 'steps.case_plan.output.escalate: "yes"'
+            on-failure:
+              retry:
+                max-attempts: 2
+                delay: 3s
+            with:
+              case_id: "{{ steps.case_plan.output.existing_case_id }}"
+              severity: "{{ steps.case_plan.output.severity }}"
+
+      - name: case_ref
+        type: data.set
+        with:
+          case_id: "{% if steps.case_plan.output.case_action == 'create' %}{{ steps.create_case.output.case.id }}{% else %}{{ steps.case_plan.output.existing_case_id }}{% endif %}"
+          case_url: "{{ kibanaUrl }}{% if workflow.spaceId and workflow.spaceId != 'default' %}/s/{{ workflow.spaceId }}{% endif %}/app/security/cases/{% if steps.case_plan.output.case_action == 'create' %}{{ steps.create_case.output.case.id }}{% else %}{{ steps.case_plan.output.existing_case_id }}{% endif %}"
+
+      # Optional: the case description already lists the alerts, so a
+      # failed attachment does not stop the triage.
+      - name: attach_alerts
+        type: foreach
+        foreach: "{{ event.alerts }}"
+        steps:
+          - name: attach_alert
+            type: cases.addAlerts
+            if: 'foreach.item.agent.id: "{{ steps.host_context.output.agent_id }}"'
+            on-failure:
+              continue: true
+            with:
+              case_id: "{{ steps.case_ref.output.case_id }}"
+              alerts:
+                - alertId: "{{ foreach.item._id }}"
+                  index: "{{ foreach.item._index }}"
+                  rule:
+                    id: "{{ foreach.item.kibana.alert.rule.uuid }}"
+                    name: "{{ foreach.item.kibana.alert.rule.name }}"
+
+      # Other alerts on this host from any rule around the first alert,
+      # such as Elastic Defend behavior alerts on the same processes.
+      # Building block alerts are left out, as in the Alerts table.
+      # Columns: [0] alert_time, [1] _id, [2] _index, [3] rule_name,
+      # [4] rule_uuid, [5] severity, [6] process_name, [7] entity_id,
+      # [8] parent_entity_id, [9] status.
+      - name: find_related_alerts
+        type: elasticsearch.esql.query
+        on-failure:
+          retry:
+            max-attempts: 2
+            delay: 5s
+          continue: true
+        with:
+          params:
+            - "{{ steps.host_context.output.agent_id }}"
+            - "{{ steps.host_context.output.first_alert_time }}"
+          query: |
+            FROM .alerts-security.alerts-{{ workflow.spaceId | default: 'default' }} METADATA _id, _index
+            | EVAL alert_time = COALESCE(kibana.alert.original_time, @timestamp)
+            | WHERE agent.id == ?1
+                AND alert_time >= TO_DATETIME(?2) - {{ consts.recent_ancestor_minutes }} minutes
+                AND alert_time <= TO_DATETIME(?2) + {{ consts.window_minutes }} minutes
+                AND kibana.alert.building_block_type IS NULL
+            | KEEP alert_time, _id, _index, kibana.alert.rule.name, kibana.alert.rule.uuid, kibana.alert.severity, process.name, process.entity_id, process.parent.entity_id, kibana.alert.workflow_status
+            | SORT alert_time ASC
+            | LIMIT 100
+
+      # An alert on a process in the tree, or on a child of one, is
+      # linked to the tree and attached to the case. The others only
+      # share the host and time, and are listed without being attached.
+      # Alerts in this run are already attached and are left out. Up to
+      # consts.max_related_alerts of each kind are kept, as
+      # kind|time|id|index|rule_uuid|severity|process|status|rule_name
+      # records separated by ;;
+      - name: related_alerts
+        type: data.set
+        with:
+          records: |-
+            {%- assign run_ids = ',' -%}
+            {%- for alert in event.alerts -%}{%- assign run_ids = run_ids | append: alert._id | append: ',' -%}{%- endfor -%}
+            {%- assign tree_ids = ',' -%}
+            {%- for row in steps.query_process_tree.output.values -%}{%- assign tree_ids = tree_ids | append: row[9] | append: ',' -%}{%- endfor -%}
+            {%- assign records = '' -%}
+            {%- assign linked_count = 0 -%}
+            {%- assign other_count = 0 -%}
+            {%- for row in steps.find_related_alerts.output.values -%}
+            {%- assign id = row[1] | append: '' | strip -%}
+            {%- assign entity = row[7] | append: '' | strip -%}
+            {%- assign parent = row[8] | append: '' | strip -%}
+            {%- assign id_needle = ',' | append: id | append: ',' -%}
+            {%- assign entity_needle = ',' | append: entity | append: ',' -%}
+            {%- assign parent_needle = ',' | append: parent | append: ',' -%}
+            {%- assign kind = 'other' -%}
+            {%- if entity != '' and tree_ids contains entity_needle -%}{%- assign kind = 'linked' -%}
+            {%- elsif parent != '' and tree_ids contains parent_needle -%}{%- assign kind = 'linked' -%}
+            {%- endif -%}
+            {%- assign keep = false -%}
+            {%- unless id == '' or run_ids contains id_needle -%}
+            {%- if kind == 'linked' and linked_count < consts.max_related_alerts -%}{%- assign keep = true -%}{%- assign linked_count = linked_count | plus: 1 -%}
+            {%- elsif kind == 'other' and other_count < consts.max_related_alerts -%}{%- assign keep = true -%}{%- assign other_count = other_count | plus: 1 -%}
+            {%- endif -%}
+            {%- endunless -%}
+            {%- if keep -%}
+            {%- if records != '' -%}{%- assign records = records | append: ';;' -%}{%- endif -%}
+            {%- capture record -%}{{ kind }}|{{ row[0] }}|{{ id }}|{{ row[2] }}|{{ row[4] }}|{{ row[5] }}|{{ row[6] | append: '' | replace: '|', '/' | replace: ';;', ';' }}|{{ row[9] }}|{{ row[3] | append: '' | replace: '|', '/' | replace: ';;', ';' }}{%- endcapture -%}
+            {%- assign records = records | append: record -%}
+            {%- endif -%}
+            {%- endfor -%}
+            {{- records -}}
+
+      - name: related_plan
+        type: data.set
+        with:
+          linked: "{% assign total = 0 %}{% assign records = steps.related_alerts.output.records | split: ';;' %}{% for record in records %}{% assign f = record | split: '|' %}{% if f[0] == 'linked' %}{% assign total = total | plus: 1 %}{% endif %}{% endfor %}{{ total }}"
+          other: "{% assign total = 0 %}{% assign records = steps.related_alerts.output.records | split: ';;' %}{% for record in records %}{% assign f = record | split: '|' %}{% if f[0] == 'other' %}{% assign total = total | plus: 1 %}{% endif %}{% endfor %}{{ total }}"
+          has_comment: "{% if steps.find_related_alerts.error or steps.related_alerts.output.records != '' %}yes{% else %}no{% endif %}"
+
+      # Optional, like attach_alerts: the comment below lists them too.
+      - name: attach_related_alerts
+        type: foreach
+        foreach: "${{ steps.related_alerts.output.records | split: ';;' }}"
+        steps:
+          - name: related_record
+            type: data.set
+            with:
+              kind: "{% assign f = foreach.item | split: '|' %}{{ f[0] }}"
+
+          - name: attach_related_alert
+            type: cases.addAlerts
+            if: 'steps.related_record.output.kind: "linked"'
+            on-failure:
+              continue: true
+            with:
+              case_id: "{{ steps.case_ref.output.case_id }}"
+              alerts:
+                - alertId: "{% assign f = foreach.item | split: '|' %}{{ f[2] }}"
+                  index: "{% assign f = foreach.item | split: '|' %}{{ f[3] }}"
+                  rule:
+                    id: "{% assign f = foreach.item | split: '|' %}{{ f[4] }}"
+                    name: "{% assign f = foreach.item | split: '|' %}{{ f[8] }}"
+
+      # Executables in the tree outside the macOS system folders: the
+      # stealer itself, or the app or script that launched it. Flagged
+      # processes come first in the tree, so their executables are
+      # preferred.
+      - name: executable_plan
+        type: data.set
+        with:
+          paths: |-
+            {%- assign paths = '' -%}
+            {%- assign count = 0 -%}
+            {%- for row in steps.query_process_tree.output.values -%}
+            {%- assign path = row[10] | append: '' | strip -%}
+            {%- assign seen = ';;' | append: paths | append: ';;' -%}
+            {%- assign needle = ';;' | append: path | append: ';;' -%}
+            {%- if row[12] == 1 and path != '' and count < consts.max_collected_files -%}
+            {%- unless path contains '|' or path contains ';;' or seen contains needle -%}
+            {%- if paths != '' -%}{%- assign paths = paths | append: ';;' -%}{%- endif -%}
+            {%- assign paths = paths | append: path -%}
+            {%- assign count = count | plus: 1 -%}
+            {%- endunless -%}
+            {%- endif -%}
+            {%- endfor -%}
+            {{- paths -}}
+
+      - name: executable_check
+        type: data.set
+        with:
+          has_paths: "{% if steps.executable_plan.output.paths != '' %}yes{% else %}no{% endif %}"
+
+      - name: when_executables
+        type: if
+        condition: 'steps.executable_check.output.has_paths: "yes"'
+        steps:
+          - name: collect_executables
+            type: foreach
+            foreach: "${{ steps.executable_plan.output.paths | split: ';;' }}"
+            steps:
+              - name: get_executable
+                type: kibana.request
+                on-failure:
+                  continue: true
+                with:
+                  method: POST
+                  path: /api/endpoint/action/get_file
+                  headers:
+                    kbn-xsrf: "true"
+                  body:
+                    agent_type: endpoint
+                    endpoint_ids:
+                      - "{{ steps.host_context.output.agent_id }}"
+                    case_ids:
+                      - "{{ steps.case_ref.output.case_id }}"
+                    comment: "macOS infostealer triage: executable from the alerting process tree ({{ steps.host_context.output.rule_names }})."
+                    parameters:
+                      path: "{{ foreach.item }}"
+
+              - name: remember_executable
+                type: data.set
+                with:
+                  collected_files: "{{ variables.collected_files }}{% if variables.collected_files != '' %};;{% endif %}executable|{{ foreach.item }}|{{ steps.get_executable.output.data.id | default: '' }}"
+
+      # get-file is asynchronous: the endpoint zips the file and uploads
+      # it to Elastic. Each check rebuilds file_report, one
+      # kind|path|status|sha256|size|action_id record per file, until no
+      # file is pending or 6 checks 30 seconds apart have run.
+      - name: files_status
+        type: data.set
+        with:
+          has_files: "{% if variables.collected_files != '' %}yes{% else %}no{% endif %}"
+          files_pending: "{% if variables.collected_files != '' %}yes{% else %}no{% endif %}"
+          file_report: ""
+          space_path: "{% if workflow.spaceId and workflow.spaceId != 'default' %}/s/{{ workflow.spaceId }}{% endif %}"
+
+      - name: wait_for_files
+        type: while
+        condition: 'variables.files_pending: "yes"'
+        max-iterations:
+          limit: 6
+          on-limit: continue
+        steps:
+          - name: wait_for_upload
+            type: wait
+            with:
+              duration: 30s
+
+          - name: reset_file_report
+            type: data.set
+            with:
+              file_report: ""
+
+          - name: check_files
+            type: foreach
+            foreach: "${{ variables.collected_files | split: ';;' }}"
+            steps:
+              - name: file_record
+                type: data.set
+                with:
+                  kind: "{% assign f = foreach.item | split: '|' %}{{ f[0] }}"
+                  path: "{% assign f = foreach.item | split: '|' %}{{ f[1] }}"
+                  action_id: "{% assign f = foreach.item | split: '|' %}{{ f[2] | default: '' }}"
+                  has_action: "{% assign f = foreach.item | split: '|' %}{% if f[2] and f[2] != '' %}yes{% else %}no{% endif %}"
+
+              - name: file_action
+                type: kibana.request
+                if: 'steps.file_record.output.has_action: "yes"'
+                on-failure:
+                  continue: true
+                with:
+                  method: GET
+                  path: "/api/endpoint/action/{{ steps.file_record.output.action_id }}"
+
+              # A failed status read counts as pending, so it is read
+              # again on the next check.
+              - name: append_file_report
+                type: data.set
+                with:
+                  file_report: |-
+                    {%- assign record = steps.file_record.output -%}
+                    {%- assign status = 'pending' -%}
+                    {%- assign sha256 = '' -%}
+                    {%- assign size = '' -%}
+                    {%- if record.has_action != 'yes' -%}
+                    {%- assign status = 'not-submitted' -%}
+                    {%- elsif steps.file_action.error == nil and steps.file_action.output.data.isCompleted == true -%}
+                    {%- assign data = steps.file_action.output.data -%}
+                    {%- assign content = data.outputs[steps.host_context.output.agent_id].content.contents[0] -%}
+                    {%- if data.wasSuccessful == true -%}{%- assign status = 'ready' -%}{%- else -%}{%- assign status = 'failed' -%}{%- endif -%}
+                    {%- assign sha256 = content.sha256 | append: '' | strip -%}
+                    {%- assign size = content.size | append: '' | strip -%}
+                    {%- endif -%}
+                    {%- if variables.file_report != '' -%}{{ variables.file_report }};;{%- endif -%}
+                    {{- record.kind }}|{{ record.path }}|{{ status }}|{{ sha256 }}|{{ size }}|{{ record.action_id -}}
+
+          - name: files_progress
+            type: data.set
+            with:
+              files_pending: "{% if variables.file_report contains '|pending|' %}yes{% else %}no{% endif %}"
+
+      # Indicators to look for on other hosts: hashes of the collectable
+      # executables (from process events, or from get-file when the events
+      # carry no hash), public destination IPs of the tree, and domains
+      # looked up by tree processes with outbound activity. Private
+      # ranges are left out, because a proxy or internal resolver would
+      # match every host, and so are the lookups of other tree processes,
+      # which are mostly OS and app traffic. The placeholders no-hash,
+      # no-domain, and 100:: (the IPv6 discard prefix, which no host
+      # connects to) keep the queries valid when a list is empty.
+      - name: spread_inputs
+        type: data.set
+        with:
+          hashes: |-
+            {%- assign list = '' -%}
+            {%- assign count = 0 -%}
+            {%- assign candidates = '' -%}
+            {%- for row in steps.query_process_tree.output.values -%}
+            {%- if row[12] == 1 -%}{%- assign candidates = candidates | append: ',' | append: row[11] -%}{%- endif -%}
+            {%- endfor -%}
+            {%- assign records = variables.file_report | append: '' | split: ';;' -%}
+            {%- for record in records -%}
+            {%- assign f = record | split: '|' -%}
+            {%- if f[0] == 'executable' -%}{%- assign candidates = candidates | append: ',' | append: f[3] -%}{%- endif -%}
+            {%- endfor -%}
+            {%- assign candidates = candidates | split: ',' -%}
+            {%- for candidate in candidates -%}
+            {%- assign hash = candidate | append: '' | strip | downcase -%}
+            {%- assign seen = ',' | append: list | append: ',' -%}
+            {%- assign needle = ',' | append: hash | append: ',' -%}
+            {%- if hash.size == 64 and count < consts.max_spread_indicators -%}
+            {%- unless seen contains needle -%}
+            {%- if list != '' -%}{%- assign list = list | append: ',' -%}{%- endif -%}
+            {%- assign list = list | append: hash -%}
+            {%- assign count = count | plus: 1 -%}
+            {%- endunless -%}
+            {%- endif -%}
+            {%- endfor -%}
+            {{- list | default: 'no-hash' -}}
+          ips: |-
+            {%- assign list = '' -%}
+            {%- assign count = 0 -%}
+            {%- for row in steps.query_process_tree.output.values -%}
+            {%- assign row_ips = row[13] | append: '' | split: ',' -%}
+            {%- for candidate in row_ips -%}
+            {%- assign ip = candidate | strip -%}
+            {%- assign seen = ',' | append: list | append: ',' -%}
+            {%- assign needle = ',' | append: ip | append: ',' -%}
+            {%- if ip != '' and count < consts.max_spread_indicators -%}
+            {%- unless seen contains needle -%}
+            {%- if list != '' -%}{%- assign list = list | append: ',' -%}{%- endif -%}
+            {%- assign list = list | append: ip -%}
+            {%- assign count = count | plus: 1 -%}
+            {%- endunless -%}
+            {%- endif -%}
+            {%- endfor -%}
+            {%- endfor -%}
+            {{- list | default: '100::' -}}
+          domains: |-
+            {%- assign list = '' -%}
+            {%- assign count = 0 -%}
+            {%- for row in steps.query_process_tree.output.values -%}
+            {%- if row[6] > 0 or row[8] > 0 -%}
+            {%- assign row_domains = row[14] | append: '' | split: ',' -%}
+            {%- for candidate in row_domains -%}
+            {%- assign domain = candidate | strip -%}
+            {%- assign seen = ',' | append: list | append: ',' -%}
+            {%- assign needle = ',' | append: domain | append: ',' -%}
+            {%- if domain != '' and count < consts.max_spread_indicators -%}
+            {%- unless seen contains needle -%}
+            {%- if list != '' -%}{%- assign list = list | append: ',' -%}{%- endif -%}
+            {%- assign list = list | append: domain -%}
+            {%- assign count = count | plus: 1 -%}
+            {%- endunless -%}
+            {%- endif -%}
+            {%- endfor -%}
+            {%- endif -%}
+            {%- endfor -%}
+            {{- list | default: 'no-domain' -}}
+
+      - name: spread_plan
+        type: data.set
+        with:
+          has_indicators: "{% if steps.spread_inputs.output.hashes != 'no-hash' or steps.spread_inputs.output.ips != '100::' or steps.spread_inputs.output.domains != 'no-domain' %}yes{% else %}no{% endif %}"
+
+      - name: when_indicators
+        type: if
+        condition: 'steps.spread_plan.output.has_indicators: "yes"'
+        steps:
+          # Alerts on other hosts in this space with the same executable
+          # hash, destination IP, or looked-up domain. Alerts without an
+          # agent.id (network or firewall rules) are kept. Columns:
+          # [0] host, [1] alerts, [2] rules, [3] hashes, [4] ips,
+          # [5] last_seen, [6] domains.
+          - name: find_spread_alerts
+            type: elasticsearch.esql.query
+            on-failure:
+              retry:
+                max-attempts: 2
+                delay: 5s
+              continue: true
+            with:
+              params: "${{ steps.host_context.output.agent_id | append: ',' | append: steps.spread_inputs.output.hashes | append: ',' | append: steps.spread_inputs.output.ips | append: ',' | append: steps.spread_inputs.output.domains | split: ',' }}"
+              query: |
+                {%- assign hashes = steps.spread_inputs.output.hashes | split: ',' -%}
+                {%- assign ips = steps.spread_inputs.output.ips | split: ',' -%}
+                {%- assign domains = steps.spread_inputs.output.domains | split: ',' -%}
+                {%- assign ip_start = hashes.size | plus: 1 -%}
+                {%- assign domain_start = hashes.size | plus: ips.size | plus: 1 -%}
+                {%- capture hash_refs -%}{% for hash in hashes %}?{{ forloop.index | plus: 1 }}{% unless forloop.last %}, {% endunless %}{% endfor %}{%- endcapture -%}
+                {%- capture ip_refs -%}{% for ip in ips %}TO_IP(?{{ forloop.index | plus: ip_start }}){% unless forloop.last %}, {% endunless %}{% endfor %}{%- endcapture -%}
+                {%- capture domain_refs -%}{% for domain in domains %}?{{ forloop.index | plus: domain_start }}{% unless forloop.last %}, {% endunless %}{% endfor %}{%- endcapture -%}
+                FROM .alerts-security.alerts-{{ workflow.spaceId | default: 'default' }}
+                | WHERE @timestamp >= NOW() - {{ consts.spread_lookback_days }} days
+                    AND (agent.id IS NULL OR agent.id != ?1)
+                    AND (process.hash.sha256 IN ({{ hash_refs }}) OR destination.ip IN ({{ ip_refs }}) OR dns.question.name IN ({{ domain_refs }}))
+                | EVAL matched_hash = CASE(process.hash.sha256 IN ({{ hash_refs }}), process.hash.sha256),
+                    matched_ip = CASE(destination.ip IN ({{ ip_refs }}), TO_STRING(destination.ip)),
+                    matched_domain = CASE(dns.question.name IN ({{ domain_refs }}), dns.question.name)
+                | STATS alerts = COUNT(*),
+                    rules = VALUES(kibana.alert.rule.name),
+                    hashes = VALUES(matched_hash),
+                    ips = VALUES(matched_ip),
+                    domains = VALUES(matched_domain),
+                    last_seen = MAX(@timestamp)
+                  BY host = COALESCE(host.name, "unknown host")
+                | EVAL rules = COALESCE(MV_CONCAT(MV_SLICE(MV_SORT(rules), 0, 2), ", "), ""),
+                    hashes = COALESCE(MV_CONCAT(hashes, ", "), ""),
+                    ips = COALESCE(MV_CONCAT(ips, ", "), ""),
+                    domains = COALESCE(MV_CONCAT(MV_SLICE(MV_SORT(domains), 0, 4), ", "), "")
+                | SORT alerts DESC
+                | KEEP host, alerts, rules, hashes, ips, last_seen, domains
+                | LIMIT 20
+
+          # Process and network events on other hosts with the same
+          # executable hash, destination IP, or domain lookup, which also
+          # finds hosts where the stealer ran without raising an alert.
+          # Columns: [0] host, [1] executions, [2] connections,
+          # [3] executables, [4] ips, [5] first_seen, [6] last_seen,
+          # [7] lookups, [8] domains.
+          - name: find_spread_events
+            type: elasticsearch.esql.query
+            on-failure:
+              retry:
+                max-attempts: 2
+                delay: 5s
+              continue: true
+            with:
+              params: "${{ steps.host_context.output.agent_id | append: ',' | append: steps.spread_inputs.output.hashes | append: ',' | append: steps.spread_inputs.output.ips | append: ',' | append: steps.spread_inputs.output.domains | split: ',' }}"
+              query: |
+                {%- assign hashes = steps.spread_inputs.output.hashes | split: ',' -%}
+                {%- assign ips = steps.spread_inputs.output.ips | split: ',' -%}
+                {%- assign domains = steps.spread_inputs.output.domains | split: ',' -%}
+                {%- assign ip_start = hashes.size | plus: 1 -%}
+                {%- assign domain_start = hashes.size | plus: ips.size | plus: 1 -%}
+                {%- capture hash_refs -%}{% for hash in hashes %}?{{ forloop.index | plus: 1 }}{% unless forloop.last %}, {% endunless %}{% endfor %}{%- endcapture -%}
+                {%- capture ip_refs -%}{% for ip in ips %}TO_IP(?{{ forloop.index | plus: ip_start }}){% unless forloop.last %}, {% endunless %}{% endfor %}{%- endcapture -%}
+                {%- capture domain_refs -%}{% for domain in domains %}?{{ forloop.index | plus: domain_start }}{% unless forloop.last %}, {% endunless %}{% endfor %}{%- endcapture -%}
+                FROM {{ consts.process_index }}, {{ consts.network_index }}
+                | WHERE @timestamp >= NOW() - {{ consts.spread_lookback_days }} days
+                    AND agent.id != ?1
+                    AND (process.hash.sha256 IN ({{ hash_refs }}) OR destination.ip IN ({{ ip_refs }}) OR dns.question.name IN ({{ domain_refs }}))
+                | EVAL is_hash = COALESCE(process.hash.sha256 IN ({{ hash_refs }}), false),
+                    is_ip = COALESCE(destination.ip IN ({{ ip_refs }}), false),
+                    is_domain = COALESCE(dns.question.name IN ({{ domain_refs }}), false)
+                | STATS executions = SUM(CASE(is_hash, 1, 0)),
+                    connections = SUM(CASE(is_ip, 1, 0)),
+                    lookups = SUM(CASE(is_domain, 1, 0)),
+                    executables = VALUES(CASE(is_hash, process.executable)),
+                    ips = VALUES(CASE(is_ip, TO_STRING(destination.ip))),
+                    domains = VALUES(CASE(is_domain, dns.question.name)),
+                    first_seen = MIN(@timestamp),
+                    last_seen = MAX(@timestamp)
+                  BY host = COALESCE(host.name, agent.id)
+                | EVAL executables = COALESCE(MV_CONCAT(MV_SLICE(MV_SORT(executables), 0, 1), ", "), ""),
+                    ips = COALESCE(MV_CONCAT(MV_SLICE(MV_SORT(ips), 0, 4), ", "), ""),
+                    domains = COALESCE(MV_CONCAT(MV_SLICE(MV_SORT(domains), 0, 4), ", "), "")
+                | SORT last_seen DESC
+                | KEEP host, executions, connections, executables, ips, first_seen, last_seen, lookups, domains
+                | LIMIT 25
+
+      - name: add_evidence
+        type: cases.addComment
+        on-failure:
+          retry:
+            max-attempts: 2
+            delay: 3s
+        with:
+          case_id: "{{ steps.case_ref.output.case_id }}"
+          comment: |
+            ## Triage outcome: {{ steps.case_plan.output.outcome_label }}
+
+            {{ steps.case_plan.output.outcome }}
+
+            **Next steps:** {{ steps.case_plan.output.next_steps }}
+
+            {{ steps.host_context.output.rule_names }} on `{{ steps.host_context.output.host_name }}`: {{ steps.case_plan.output.finding }}. Window: {{ consts.window_minutes }} minutes from {{ steps.window_start.output.time }}, the first alert on the process tree.
+
+            **Archives staged in /tmp or /Users/Shared by the process tree**
+
+            {% assign tree_archives = steps.count_signals.output.archives | plus: 0 -%}
+            {% assign other_archives = steps.count_signals.output.other_archives | plus: 0 -%}
+            {% if tree_archives > 0 -%}
+            {% for row in steps.query_archives.output.values -%}
+            {% if row[3] == 1 -%}
+            - `{{ row[1] | replace: '`', "'" }}` first written {{ row[0] | date: '%H:%M:%S', 0 }} UTC by {{ row[2] }}
+            {% endif -%}
+            {% endfor -%}
+            {% else -%}
+            None seen.
+            {% endif %}
+            {% if other_archives > 0 -%}
+            {% assign shown = 0 -%}
+            **Other archives written there**
+
+            Written by processes outside the alerting process tree, such as installers and updaters. They do not count as a follow-up and were not collected.{% if other_archives > 10 %} The first 10 are shown.{% endif %}
+
+            {% for row in steps.query_archives.output.values -%}
+            {% if row[3] != 1 and shown < 10 -%}
+            - `{{ row[1] | replace: '`', "'" }}` first written {{ row[0] | date: '%H:%M:%S', 0 }} UTC by {{ row[2] }}
+            {% assign shown = shown | plus: 1 -%}
+            {% endif -%}
+            {% endfor %}
+            {% endif -%}
+            **Outbound activity from the process tree**
+
+            {{ steps.count_signals.output.uploads }} curl upload(s) and {{ steps.count_signals.output.connections }} outbound connection(s). Loopback destinations are not counted.
+            {% if steps.assess.output.verdict == 'both' %}
+            **Consider isolating the host**
+
+            A staged archive followed by outbound activity is how an infostealer sends what it collected, so consider isolating `{{ steps.host_context.output.host_name }}` from the network. Isolation keeps the host connected to Elastic and blocks every other connection until it is released. [Isolate this host]({{ kibanaUrl }}{% if workflow.spaceId and workflow.spaceId != 'default' %}/s/{{ workflow.spaceId }}{% endif %}/app/security/administration/endpoints?selected_endpoint={{ steps.host_context.output.agent_id }}&show=isolate) from Security → Endpoints, or with **Take action → Isolate host** on one of the attached alerts. See [Isolate a host](https://www.elastic.co/docs/solutions/security/endpoint-response-actions/isolate-host) in the Elastic documentation.
+            {% endif %}
+            **Process tree**
+
+            {% if steps.query_process_tree.output.values.size > 0 -%}
+            {{ steps.query_process_tree.output.values | size }} process(es) found, up to {{ consts.shown_tree_rows }} shown: those with outbound activity first (marked `!`), then by start time (UTC).
+
+            ```
+            {% for row in steps.query_process_tree.output.values limit: consts.shown_tree_rows -%}
+            {% if row[6] > 0 or row[8] > 0 %}!{% else %} {% endif %} {{ row[0] | date: '%H:%M:%S', 0 }} pid {{ row[2] }} (parent {{ row[3] }}) {{ row[4] }} {{ row[1] }}{% if row[8] > 0 %} [curl upload]{% endif %}{% if row[6] > 0 %} [{{ row[6] }} connection(s): {{ row[7] }}]{% endif %}{% if row[14] != '' %} [looked up: {{ row[14] | replace: ',', ', ' }}]{% endif %}  {{ row[5] | strip_newlines | replace: '```', "'''" }}
+            {% endfor -%}
+            ```
+            {% else -%}
+            No process events were found for the alerting processes or their recent ancestors.
+            {% endif %}
+
+      - name: add_related_alerts
+        type: cases.addComment
+        if: 'steps.related_plan.output.has_comment: "yes"'
+        on-failure:
+          retry:
+            max-attempts: 2
+            delay: 3s
+        with:
+          case_id: "{{ steps.case_ref.output.case_id }}"
+          comment: |
+            ## Other alerts on this host
+
+            Alerts on `{{ steps.host_context.output.host_name }}` from {{ consts.recent_ancestor_minutes }} minutes before the first alert to the end of the {{ consts.window_minutes }}-minute window, other than the ones that started this run.
+
+            {% if steps.find_related_alerts.error -%}
+            The alert search failed: {{ steps.find_related_alerts.error.message | default: steps.find_related_alerts.error }}
+            {% else -%}
+            {% assign records = steps.related_alerts.output.records | split: ';;' -%}
+            **On processes in the alerting process tree**, attached to this case
+
+            {% if steps.related_plan.output.linked != '0' -%}
+            {% for record in records -%}
+            {% assign f = record | split: '|' -%}
+            {% if f[0] == 'linked' -%}
+            - **{{ f[8] }}** ({{ f[5] }}, {{ f[7] }}) at {{ f[1] | date: '%H:%M:%S', 0 }} UTC on `{{ f[6] | default: 'unknown' | replace: '`', "'" }}`
+            {% endif -%}
+            {% endfor -%}
+            {% else -%}
+            None.
+            {% endif %}
+            **On the same host and time only**, not attached
+
+            {% if steps.related_plan.output.other != '0' -%}
+            {% for record in records -%}
+            {% assign f = record | split: '|' -%}
+            {% if f[0] == 'other' -%}
+            - **{{ f[8] }}** ({{ f[5] }}, {{ f[7] }}) at {{ f[1] | date: '%H:%M:%S', 0 }} UTC on `{{ f[6] | default: 'unknown' | replace: '`', "'" }}`
+            {% endif -%}
+            {% endfor -%}
+            {% else -%}
+            None.
+            {% endif -%}
+            {% endif %}
+
+      # The download link serves the zip that get-file stored in Elastic.
+      - name: add_collected_files
+        type: cases.addComment
+        if: 'steps.files_status.output.has_files: "yes"'
+        on-failure:
+          retry:
+            max-attempts: 2
+            delay: 3s
+        with:
+          case_id: "{{ steps.case_ref.output.case_id }}"
+          comment: |
+            {%- assign history = kibanaUrl | append: steps.files_status.output.space_path | append: '/app/security/administration/response_actions_history' -%}
+            ## Collected files
+
+            Collected from `{{ steps.host_context.output.host_name }}` with Elastic Defend get-file. Each download is a zip archive protected with the password `elastic`.{% if variables.file_report contains 'archive|' %} **The staged archives hold what the stealer gathered, typically saved passwords, browser cookies, and keychain data. Handle them as credentials, and reset the user's passwords and sessions.**{% endif %}
+
+            {% assign records = variables.file_report | split: ';;' -%}
+            {% for record in records -%}
+            {%- assign f = record | split: '|' -%}
+            - {% if f[0] == 'archive' %}Staged archive{% else %}Executable{% endif %} `{{ f[1] | replace: '`', "'" }}`: {% case f[2] %}{% when 'ready' %}[download zip]({{ kibanaUrl }}{{ steps.files_status.output.space_path }}/api/endpoint/action/{{ f[5] }}/file/{{ f[5] }}.{{ steps.host_context.output.agent_id }}/download){% if f[3] != '' %}, SHA-256 `{{ f[3] }}`{% endif %}{% if f[4] != '' %}, {{ f[4] }} bytes{% endif %}{% when 'failed' %}collection failed, often because the file was already deleted or its disk image unmounted. The reason is in [response actions history]({{ history }}).{% when 'pending' %}still uploading. Download it from [response actions history]({{ history }}) when it finishes.{% else %}the get-file request was not accepted. Collect the file from Security → Endpoints.{% endcase %}
+            {% endfor %}
+
+      - name: add_spread
+        type: cases.addComment
+        on-failure:
+          retry:
+            max-attempts: 2
+            delay: 3s
+        with:
+          case_id: "{{ steps.case_ref.output.case_id }}"
+          comment: |
+            ## Same activity on other hosts
+
+            {% if steps.spread_plan.output.has_indicators != 'yes' -%}
+            No executable outside the macOS system folders, public destination IP, or domain looked up by a process with outbound activity was found in the process tree, so other hosts were not checked.
+            {%- else -%}
+            Other hosts in the last {{ consts.spread_lookback_days }} days with the stealer's executable or its destinations.
+
+            - Executable SHA-256: {% if steps.spread_inputs.output.hashes == 'no-hash' %}none found{% else %}{% assign hashes = steps.spread_inputs.output.hashes | split: ',' %}{% for hash in hashes %}`{{ hash }}`{% unless forloop.last %}, {% endunless %}{% endfor %}{% endif %}
+            - Public destination IPs: {% if steps.spread_inputs.output.ips == '100::' %}none found{% else %}{% assign ips = steps.spread_inputs.output.ips | split: ',' %}{% for ip in ips %}`{{ ip }}`{% unless forloop.last %}, {% endunless %}{% endfor %}{% endif %}
+            - Domains looked up by processes with outbound activity: {% if steps.spread_inputs.output.domains == 'no-domain' %}none found{% else %}{% assign domains = steps.spread_inputs.output.domains | split: ',' %}{% for domain in domains %}`{{ domain }}`{% unless forloop.last %}, {% endunless %}{% endfor %}{% endif %}
+
+            **Alerts on other hosts**
+
+            {% if steps.find_spread_alerts.error -%}
+            The alert search failed: {{ steps.find_spread_alerts.error.message | default: steps.find_spread_alerts.error }}
+            {% elsif steps.find_spread_alerts.output.values.size > 0 -%}
+            {% for row in steps.find_spread_alerts.output.values -%}
+            - `{{ row[0] }}`: {{ row[1] }} alert(s), last {{ row[5] | date: '%Y-%m-%d %H:%M', 0 }} UTC. Rules: {{ row[2] }}.{% if row[3] != '' %} Hash: `{{ row[3] }}`.{% endif %}{% if row[4] != '' %} Destination: {{ row[4] }}.{% endif %}{% if row[6] != '' %} Domain: {{ row[6] }}.{% endif %}
+            {% endfor -%}
+            {% else -%}
+            None.
+            {% endif %}
+            **Process and network events on other hosts**
+
+            These include hosts where the same executable ran, or the same destinations were reached or looked up, without raising an alert.
+
+            {% if steps.find_spread_events.error -%}
+            The event search failed: {{ steps.find_spread_events.error.message | default: steps.find_spread_events.error }}
+            {% elsif steps.find_spread_events.output.values.size > 0 -%}
+            {% for row in steps.find_spread_events.output.values -%}
+            - `{{ row[0] }}`, {{ row[5] | date: '%Y-%m-%d %H:%M', 0 }} to {{ row[6] | date: '%Y-%m-%d %H:%M', 0 }} UTC:{% if row[1] > 0 %} {{ row[1] }} event(s) for the executable{% if row[3] != '' %} `{{ row[3] | replace: '`', "'" }}`{% endif %}.{% endif %}{% if row[2] > 0 %} {{ row[2] }} connection(s) to {{ row[4] }}.{% endif %}{% if row[7] > 0 %} {{ row[7] }} lookup(s) of {{ row[8] }}.{% endif %}
+            {% endfor -%}
+            {% else -%}
+            None.
+            {% endif %}
+            {%- endif %}
+
+      - name: log_case
+        type: console
+        with:
+          message: "{{ steps.host_context.output.host_name }}: {{ steps.case_plan.output.outcome_label }} ({{ steps.case_plan.output.finding }}). Case {{ steps.case_plan.output.case_action }}d: {{ steps.case_ref.output.case_url }}"
