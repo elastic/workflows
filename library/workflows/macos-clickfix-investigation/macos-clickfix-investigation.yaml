@@ -79,8 +79,8 @@ template-metadata:
 #
 # Blocking runs the Block IP or Domain on macOS Firewall (pf) workflow whose
 # ID is in consts.block_workflow_id, after an analyst approves. It is
-# offered when the case is opened and when a later alert adds new hosts to
-# it. That workflow submits the Elastic Defend execute response action,
+# offered when the case is opened, when a later alert adds new hosts to
+# it, and on the next alert after an offer nobody answered. That workflow submits the Elastic Defend execute response action,
 # which needs the Execute response action privilege and an Enterprise
 # license. Its own consts decide how a domain is blocked (/etc/hosts, pf on
 # the resolved addresses, or both) and how long a block lasts by default.
@@ -1068,7 +1068,7 @@ steps:
                     {%- capture j -%}{"destination":{{ dest | json }},"first_seen":{{ n[1] | append: "" | json }},"events":{{ n[2] | default: 0 }},"connection_events":{{ n_connections }},"dns_lookup_only":{% if n_connections > 0 %}false{% else %}true{% endif %},"common_or_private":{% if n_notable == 0 %}true{% else %}false{% endif %},"processes":{{ n[3] | join: ", " | json }},"ips":{{ n[4] | join: ", " | json }}}{%- endcapture -%}
                     {%- assign net_json = net_json | push: j -%}
                     {%- assign digits_removed = dest | remove: "0" | remove: "1" | remove: "2" | remove: "3" | remove: "4" | remove: "5" | remove: "6" | remove: "7" | remove: "8" | remove: "9" | remove: "." -%}
-                    {%- unless digits_removed == "" or dest contains ":" or n_notable == 0 -%}
+                    {%- unless digits_removed == "" or dest contains ":" or n_notable == 0 or n_connections == 0 -%}
                       {%- assign follow_domains = follow_domains | push: dest -%}
                     {%- endunless -%}
                   {%- endfor -%}
@@ -1902,8 +1902,11 @@ steps:
           # with a DNS lookup only is included: it resolved the name and may
           # connect later. It is offered when the case is opened and when a
           # later alert adds hosts to it, so an alert that adds nothing new
-          # does not ask again. The block workflow decides how a domain is
-          # blocked and when the block expires.
+          # does not ask again after an analyst answered. An offer with no
+          # answer within 20 minutes tags the case block-offer:unanswered,
+          # and the next alert offers it again; an answer removes the tag.
+          # The block workflow decides how a domain is blocked and when the
+          # block expires.
           - name: plan_block
             type: data.parseJson
             source: |
@@ -1933,18 +1936,29 @@ steps:
                   {%- assign names = names | push: name -%}
                 {%- endif -%}
               {%- endfor -%}
+              {%- assign unanswered_tag = "block-offer:unanswered" -%}
+              {%- assign pending_offer = false -%}
+              {%- assign tags_answered = "" | split: "" -%}
+              {%- for t in steps.build_case.output.update_tags -%}
+                {%- if t == unanswered_tag -%}
+                  {%- if steps.plan_scope.output.state == "update" -%}{%- assign pending_offer = true -%}{%- endif -%}
+                {%- else -%}
+                  {%- assign tags_answered = tags_answered | push: t -%}
+                {%- endif -%}
+              {%- endfor -%}
+              {%- assign tags_unanswered = tags_answered | push: unanswered_tag -%}
               {%- assign reason = "" -%}
               {%- assign note = "no" -%}
               {%- if workflow_id == "" -%}
                 {%- assign reason = "blocking is off, consts.block_workflow_id is empty" -%}
-              {%- elsif steps.plan_scope.output.state == "update" and steps.plan_scope.output.new_hosts == 0 -%}
+              {%- elsif steps.plan_scope.output.state == "update" and steps.plan_scope.output.new_hosts == 0 and pending_offer == false -%}
                 {%- assign reason = "no new host on the case since the last offer" -%}
               {%- elsif agent_ids.size == 0 -%}
                 {%- assign reason = "no macOS host with an Elastic Defend agent contacted the indicator" -%}
                 {%- assign note = "yes" -%}
               {%- endif -%}
               {%- assign hours = steps.read_settings.output.block_hours -%}
-              {"note":{{ note | json }},"ready":{% if reason == "" %}"yes"{% else %}"no"{% endif %},"reason":{{ reason | json }},"workflow_id":{{ workflow_id | json }},"agent_ids":{{ agent_ids | join: "," | json }},"target_count":{{ agent_ids.size }},"target_names":{{ names | json }},"other_os":{{ other_os }},"no_agent":{{ no_agent }},"over_cap":{{ over_cap }},"domain":{% if ind.kind == "domain" %}{{ ind.indicator | json }}{% else %}""{% endif %},"destination_ip":{% if ind.kind == "ip" %}{{ ind.indicator | json }}{% else %}""{% endif %},"duration_hours":{{ hours | json }}}
+              {"note":{{ note | json }},"ready":{% if reason == "" %}"yes"{% else %}"no"{% endif %},"reason":{{ reason | json }},"pending_offer":{% if pending_offer %}"yes"{% else %}"no"{% endif %},"tags_answered":{{ tags_answered | json }},"tags_unanswered":{{ tags_unanswered | json }},"workflow_id":{{ workflow_id | json }},"agent_ids":{{ agent_ids | join: "," | json }},"target_count":{{ agent_ids.size }},"target_names":{{ names | json }},"other_os":{{ other_os }},"no_agent":{{ no_agent }},"over_cap":{{ over_cap }},"domain":{% if ind.kind == "domain" %}{{ ind.indicator | json }}{% else %}""{% endif %},"destination_ip":{% if ind.kind == "ip" %}{{ ind.indicator | json }}{% else %}""{% endif %},"duration_hours":{{ hours | json }}}
 
           - name: when_block_ready
             type: if
@@ -1970,6 +1984,27 @@ steps:
                 type: data.set
                 with:
                   block_approved: "{% if steps.approve_block.error %}no{% elsif steps.approve_block.output.response.approved == true %}yes{% else %}no{% endif %}"
+                  offer_tag: "{% if steps.approve_block.error %}{% if steps.plan_block.output.pending_offer == 'no' %}add{% endif %}{% elsif steps.plan_block.output.pending_offer == 'yes' %}remove{% endif %}"
+
+              - name: tag_block_offer_unanswered
+                type: cases.updateCase
+                if: 'steps.block_decision.output.offer_tag: "add"'
+                on-failure:
+                  continue: true
+                with:
+                  case_id: "{{ steps.set_case.output.case_id }}"
+                  updates:
+                    tags: "${{ steps.plan_block.output.tags_unanswered }}"
+
+              - name: untag_block_offer_unanswered
+                type: cases.updateCase
+                if: 'steps.block_decision.output.offer_tag: "remove"'
+                on-failure:
+                  continue: true
+                with:
+                  case_id: "{{ steps.set_case.output.case_id }}"
+                  updates:
+                    tags: "${{ steps.plan_block.output.tags_answered }}"
 
               - name: when_block_approved
                 type: if
@@ -2029,7 +2064,7 @@ steps:
                     type: cases.addComment
                     with:
                       case_id: "{{ steps.set_case.output.case_id }}"
-                      comment: "Blocking `{{ steps.set_indicator.output.indicator }}` on {{ steps.plan_block.output.target_count }} Mac(s) was offered and **not approved** ({% if steps.approve_block.error %}no response within 20 minutes{% else %}declined by {{ steps.approve_block.output.respondedBy | default: 'an analyst' }}{% endif %}). Nothing was changed on the hosts."
+                      comment: "Blocking `{{ steps.set_indicator.output.indicator }}` on {{ steps.plan_block.output.target_count }} Mac(s) was offered and **not approved** ({% if steps.approve_block.error %}no response within 20 minutes{% else %}declined by {{ steps.approve_block.output.respondedBy | default: 'an analyst' }}{% endif %}). Nothing was changed on the hosts.{% if steps.approve_block.error %} The block is offered again on the next alert for `{{ steps.set_indicator.output.indicator }}`.{% endif %}"
             else:
               - name: comment_block_not_possible
                 type: cases.addComment
