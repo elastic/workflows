@@ -28,8 +28,10 @@ description: >
   scored per clock hour. Intent ids match at 10 alerts or 2 Defend rules.
   Banners match when that hour has at least one banner command and 3 or more
   distinct Defend rules among the matched alerts. Isolate that agent.id and open
-  a Security case with the commands, paths, and rule names. An open case for
-  the same agent and hour is left as-is, including a case moved to in progress.
+  a Security case with the commands, paths, and rule names. A case for the
+  same agent and hour is left as-is, including after it is closed, so releasing
+  the host does not isolate that hour again. The next clock hour still gets a
+  new case.
   Set enable_isolate to false in consts to open the case without isolating.
   To release a host, open its endpoint response console and run
   `release --comment "Reviewed the agentic-attack case"`. You can also find
@@ -294,27 +296,56 @@ steps:
             type: if
             condition: 'steps.set_host.output.agent_id: * AND not steps.set_host.output.agent_id: ""'
             steps:
-              # One open or in-progress case per agent and clock hour.
-              - name: find_open_case
-                type: cases.findCases
-                on-failure:
-                  continue: true
+              # The tag includes the clock hour. A closed case for that hour must
+              # count, or the next run isolates the host the analyst just released.
+              # A tag with no hour only suppresses while the case is still open.
+              - name: note_hour_scope
+                type: data.set
                 with:
-                  owner: [securitySolution]
-                  status: [open, in-progress]
-                  tags:
-                    - "{{ steps.set_host.output.case_tag }}"
-                  page: 1
-                  perPage: 1
-                  sortField: createdAt
-                  sortOrder: desc
+                  hour_scoped: "{%- assign hour = steps.set_host.output.time_window | default: '' | append: '' | replace: ':', '' | replace: ' ', '' | slice: 0, 13 -%}{%- if hour != '' -%}yes{%- else -%}no{%- endif -%}"
+              - name: when_hour_scoped
+                type: if
+                condition: 'steps.note_hour_scope.output.hour_scoped: "yes"'
+                steps:
+                  - name: find_hour_case
+                    type: cases.findCases
+                    on-failure:
+                      continue: true
+                    with:
+                      owner: [securitySolution]
+                      status: [open, in-progress, closed]
+                      tags:
+                        - "{{ steps.set_host.output.case_tag }}"
+                      page: 1
+                      perPage: 1
+                      sortField: createdAt
+                      sortOrder: desc
+                else:
+                  - name: find_agent_case
+                    type: cases.findCases
+                    on-failure:
+                      continue: true
+                    with:
+                      owner: [securitySolution]
+                      status: [open, in-progress]
+                      tags:
+                        - "{{ steps.set_host.output.case_tag }}"
+                      page: 1
+                      perPage: 1
+                      sortField: createdAt
+                      sortOrder: desc
               - name: decide_respond
                 type: data.set
                 with:
                   respond: |-
-                    {%- if steps.find_open_case.error -%}no
-                    {%- elsif steps.find_open_case.output.total > 0 -%}no
-                    {%- elsif steps.find_open_case.output.cases.size > 0 -%}no
+                    {%- assign hour_total = steps.find_hour_case.output.total | default: 0 | plus: 0 -%}
+                    {%- assign agent_total = steps.find_agent_case.output.total | default: 0 | plus: 0 -%}
+                    {%- assign hour_cases = steps.find_hour_case.output.cases.size | default: 0 | plus: 0 -%}
+                    {%- assign agent_cases = steps.find_agent_case.output.cases.size | default: 0 | plus: 0 -%}
+                    {%- if steps.find_hour_case.error -%}no
+                    {%- elsif steps.find_agent_case.error -%}no
+                    {%- elsif hour_total > 0 or agent_total > 0 -%}no
+                    {%- elsif hour_cases > 0 or agent_cases > 0 -%}no
                     {%- else -%}yes
                     {%- endif -%}
 
@@ -497,7 +528,7 @@ steps:
                   - name: log_existing_case
                     type: console
                     with:
-                      message: "Skipped agent {{ steps.set_host.output.agent_id }}. An open or in-progress case already exists, or the case lookup failed. {{ steps.find_open_case.error.message }}"
+                      message: "Skipped agent {{ steps.set_host.output.agent_id }}. A case for this agent and hour already exists, or the case lookup failed. {{ steps.find_hour_case.error.message }}{{ steps.find_agent_case.error.message }}"
             else:
               - name: log_missing_agent
                 type: console
