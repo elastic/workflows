@@ -733,6 +733,21 @@ steps:
                 - "{{ steps.host_context.output.case_tag }}"
               settings:
                 syncAlerts: true
+
+          - name: recheck_open_case
+            type: cases.findCases
+            on-failure:
+              continue: true
+            with:
+              owner: securitySolution
+              tags:
+                - "{{ steps.host_context.output.case_tag }}"
+              status:
+                - open
+                - in-progress
+              sortField: createdAt
+              sortOrder: asc
+              perPage: 1
         else:
           - name: raise_severity
             type: cases.setSeverity
@@ -745,11 +760,54 @@ steps:
               case_id: "{{ steps.case_plan.output.existing_case_id }}"
               severity: "{{ steps.case_plan.output.severity }}"
 
+      - name: case_dedupe
+        type: data.set
+        with:
+          duplicate: "{% assign oldest = steps.recheck_open_case.output.cases[0].id | default: '' %}{% if steps.case_plan.output.case_action == 'create' and oldest != '' and oldest != steps.create_case.output.case.id %}yes{% else %}no{% endif %}"
+          case_id: "{% assign oldest = steps.recheck_open_case.output.cases[0].id | default: '' %}{% if steps.case_plan.output.case_action != 'create' %}{{ steps.case_plan.output.existing_case_id }}{% elsif oldest != '' and oldest != steps.create_case.output.case.id %}{{ oldest }}{% else %}{{ steps.create_case.output.case.id }}{% endif %}"
+          escalate_kept: |-
+            {%- assign current = steps.recheck_open_case.output.cases[0].severity | default: 'low' -%}
+            {%- assign current_rank = 1 -%}
+            {%- if current == 'medium' -%}{%- assign current_rank = 2 -%}{%- elsif current == 'high' -%}{%- assign current_rank = 3 -%}{%- elsif current == 'critical' -%}{%- assign current_rank = 4 -%}{%- endif -%}
+            {%- assign new_rank = 1 -%}
+            {%- if steps.case_plan.output.severity == 'medium' -%}{%- assign new_rank = 2 -%}{%- elsif steps.case_plan.output.severity == 'high' -%}{%- assign new_rank = 3 -%}{%- endif -%}
+            {%- if new_rank > current_rank -%}yes{%- else -%}no{%- endif -%}
+
       - name: case_ref
         type: data.set
         with:
-          case_id: "{% if steps.case_plan.output.case_action == 'create' %}{{ steps.create_case.output.case.id }}{% else %}{{ steps.case_plan.output.existing_case_id }}{% endif %}"
-          case_url: "{{ kibanaUrl }}{% if workflow.spaceId and workflow.spaceId != 'default' %}/s/{{ workflow.spaceId }}{% endif %}/app/security/cases/{% if steps.case_plan.output.case_action == 'create' %}{{ steps.create_case.output.case.id }}{% else %}{{ steps.case_plan.output.existing_case_id }}{% endif %}"
+          case_id: "{{ steps.case_dedupe.output.case_id }}"
+          case_url: "{{ kibanaUrl }}{% if workflow.spaceId and workflow.spaceId != 'default' %}/s/{{ workflow.spaceId }}{% endif %}/app/security/cases/{{ steps.case_dedupe.output.case_id }}"
+
+      - name: when_duplicate_case
+        type: if
+        condition: 'steps.case_dedupe.output.duplicate: "yes"'
+        steps:
+          - name: comment_duplicate_case
+            type: cases.addComment
+            on-failure:
+              continue: true
+            with:
+              case_id: "{{ steps.create_case.output.case.id }}"
+              comment: "Closed as a duplicate. Another run opened [a case for this host]({{ steps.case_ref.output.case_url }}) at the same time, and this triage continues there."
+
+          - name: close_duplicate_case
+            type: cases.closeCase
+            on-failure:
+              continue: true
+            with:
+              case_id: "{{ steps.create_case.output.case.id }}"
+
+          - name: raise_kept_severity
+            type: cases.setSeverity
+            if: 'steps.case_dedupe.output.escalate_kept: "yes"'
+            on-failure:
+              retry:
+                max-attempts: 2
+                delay: 3s
+            with:
+              case_id: "{{ steps.case_ref.output.case_id }}"
+              severity: "{{ steps.case_plan.output.severity }}"
 
       # Optional: the case description already lists the alerts, so a
       # failed attachment does not stop the triage.
@@ -916,7 +974,7 @@ steps:
                   continue: true
                 with:
                   method: POST
-                  path: /api/endpoint/action/get_file
+                  path: "{% if workflow.spaceId and workflow.spaceId != 'default' %}/s/{{ workflow.spaceId }}{% endif %}/api/endpoint/action/get_file"
                   headers:
                     kbn-xsrf: "true"
                   body:
@@ -982,7 +1040,7 @@ steps:
                   continue: true
                 with:
                   method: GET
-                  path: "/api/endpoint/action/{{ steps.file_record.output.action_id }}"
+                  path: "{{ variables.space_path }}/api/endpoint/action/{{ steps.file_record.output.action_id }}"
 
               # A failed status read counts as pending, so it is read
               # again on the next check.
@@ -1371,4 +1429,4 @@ steps:
       - name: log_case
         type: console
         with:
-          message: "{{ steps.host_context.output.host_name }}: {{ steps.case_plan.output.outcome_label }} ({{ steps.case_plan.output.finding }}). Case {{ steps.case_plan.output.case_action }}d: {{ steps.case_ref.output.case_url }}"
+          message: "{{ steps.host_context.output.host_name }}: {{ steps.case_plan.output.outcome_label }} ({{ steps.case_plan.output.finding }}). Case {% if steps.case_dedupe.output.duplicate == 'yes' %}opened as a duplicate and closed, updated the earlier one{% else %}{{ steps.case_plan.output.case_action }}d{% endif %}: {{ steps.case_ref.output.case_url }}"
