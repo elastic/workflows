@@ -1,0 +1,1504 @@
+template-metadata:
+  slug: kubernetes-container-escape-response
+  version: "1.0.0"
+  availability: ">=9.6.0"
+  name: "Kubernetes Container Escape Response"
+  description: >-
+    Reconstruct what happened in a Kubernetes pod and on its node before and
+    after a container escape alert, from logs only, and keep it in one
+    Security case per pod. Add it as an action to the Defend for Containers
+    escape rules (release_agent and notify_on_release modification, nsenter,
+    mount, and debugfs execution) and to Kubernetes Pod Exec Potential Reverse
+    Shell. From 30 minutes before the alert to 60 minutes after, the case
+    timeline joins the Kubernetes audit log (who created and exec'd into the
+    pod, the calls its service account made, and identities that first called
+    the API from the node's IP after the alert), the processes in the pod from
+    Defend for Containers, what the container's processes did on the node,
+    programs first run on the node after the alert, and changes to sensitive
+    node paths from Elastic Defend, node logins from System auth logs, and the
+    alerts on the pod and node. The case also gets ES|QL queries for Discover,
+    filled in for the escape, to dig further. Nothing in the cluster is
+    changed. Each data source is optional and the report says which ones had
+    nothing.
+  solutions: [security]
+  categories: [enrichment, case-management]
+
+name: Kubernetes Container Escape Response
+description: |
+  Answers what was done before and after a container escape, from logs only.
+  Add this workflow as an action on these detection rules: Potential
+  release_agent Container Escape Detected via Defend for Containers,
+  Potential notify_on_release Container Escape Detected via Defend for
+  Containers, Nsenter Execution with Target Flag Inside Container, Mount
+  Execution Detected via Defend for Containers, DebugFS Execution Detected
+  via Defend for Containers, and Kubernetes Pod Exec Potential Reverse Shell.
+
+  Alerts are grouped by pod. The earliest alert on the pod is the escape
+  time, and every source is read from consts.before_minutes before it to
+  consts.after_minutes after it:
+  - Kubernetes audit logs: who created the pod (up to consts.baseline_hours
+    earlier), who exec'd into it and with which command, the calls its
+    service account made, and identities that called the API from the node's
+    IP after the escape but not in the consts.baseline_hours before it, such
+    as a stolen node or workload credential.
+  - Defend for Containers: the processes started in the pod.
+  - Elastic Defend on the node: the processes, file changes, and network
+    connections that descend from the container's runc calls, programs that
+    first ran on the node after the escape, and changes under
+    consts.watched_paths.
+  - System auth logs: SSH logins and su or sudo sessions on the node.
+  - Security alerts on the pod or the node.
+  The node and its IP come from the runtime alert or, for audit log alerts,
+  from Kubernetes state metrics.
+
+  The report goes into one open Security case per pod, found again by the
+  tag k8s-pod:<namespace>/<pod>. The Kubernetes Pod Exec Runtime Timeline
+  workflow uses the same tag, so the exec sessions on the pod and this report
+  share a case. The first run opens the case with the report as the
+  description. Later runs add their report as a comment, attach the pod's
+  alerts the case does not have yet, and raise the severity to at least high.
+  Every run also adds a comment with ES|QL queries for Discover, filled in
+  with the escape time, pod, node, and container, to look past the report's
+  row limits. Manual runs take a pod and a time and only log the report and
+  the queries.
+
+  Nothing in the cluster is changed. Audit logs carry no cluster name, so two
+  clusters with the same namespace and pod name share a case.
+tags:
+  - security
+  - kubernetes
+  - defend-for-containers
+  - investigation
+
+triggers:
+  - type: alert
+  - type: manual
+    # No input is required, so running the workflow from an alert starts it
+    # straight away with the alert. Runs without an alert check that
+    # namespace and pod_name are set.
+    inputs:
+      - name: namespace
+        type: string
+        description: Kubernetes namespace of the pod. Needed when the run has no alert.
+        default: ""
+      - name: pod_name
+        type: string
+        description: Name of the pod. Needed when the run has no alert.
+        default: ""
+      - name: time
+        type: string
+        description: >-
+          Time of the escape, in ISO 8601 UTC (for example
+          2026-01-31T14:05:00Z). Leave empty to use the current time.
+        default: ""
+
+settings:
+  timeout: 10m
+  # Runs wait for each other, so two alerts for the same pod can't both find
+  # no open case and each open one.
+  concurrency:
+    key: "{{ workflow.id }}"
+    strategy: queue
+    max: 1
+
+consts:
+  audit_index: "logs-kubernetes.audit_logs-*"
+  runtime_index: "logs-cloud_defend.process-*"
+  endpoint_process_index: "logs-endpoint.events.process-*"
+  endpoint_file_index: "logs-endpoint.events.file-*"
+  endpoint_network_index: "logs-endpoint.events.network-*"
+  auth_index: "logs-system.auth-*"
+  pod_state_index: "metrics-kubernetes.state_pod-*,metrics-kubernetes.state_container-*"
+  before_minutes: 30
+  after_minutes: 60
+  # How far before the escape to look for the pod's creation and the
+  # container start, and how long an identity or a program must have been
+  # absent from the node before the escape to count as new after it.
+  baseline_hours: 24
+  # Node path prefixes whose changes are listed, from any process.
+  watched_paths:
+    - /etc/
+    - /root/
+    - /home/
+    - /var/spool/cron/
+    - /usr/local/bin/
+    - /usr/local/sbin/
+    - /usr/lib/systemd/system/
+    - /lib/systemd/system/
+    - /var/lib/kubelet/pki/
+  max_targets: 5
+  max_api_rows: 30
+  max_identity_rows: 10
+  max_container_events: 80
+  # Most runc process IDs for the container. Processes descending from
+  # others are not followed.
+  max_runc_ids: 500
+  max_node_events: 80
+  max_new_programs: 15
+  max_file_rows: 20
+  max_login_rows: 15
+  max_alerts: 50
+  # cases.addAlerts accepts at most 100 alerts. This run's alerts are kept first.
+  max_case_alerts: 100
+  # Most runc process IDs written into the Discover query for the node. With
+  # more, the case gives a query that lists them to paste in instead.
+  max_query_ids: 100
+  # Longest timeline block. With the summary and the notes it keeps the case
+  # text inside the 30,000-character limit. Rows farthest from the escape are
+  # left out first.
+  max_timeline_chars: 20000
+
+steps:
+  # One target per pod on the alerts, or one from the manual inputs. Reads
+  # from runtime alerts: orchestrator.namespace, orchestrator.resource.name,
+  # orchestrator.cluster.name, host.name, container.id and
+  # kibana.alert.original_time. Reads from audit log alerts:
+  # kubernetes.audit.objectRef.* and requestReceivedTimestamp; their host.name
+  # is the host that wrote the log, not the pod's node.
+  - name: build_targets
+    type: data.parseJson
+    source: |
+      {%- assign items = "" | split: "" -%}
+      {%- assign targets = "" | split: "" -%}
+      {%- assign valid_count = 0 -%}
+      {%- assign dropped = 0 -%}
+      {%- assign max_targets = consts.max_targets | plus: 0 -%}
+      {%- if event.alerts and event.alerts.size > 0 -%}
+        {%- for alert in event.alerts -%}
+          {%- assign audit = alert.kubernetes.audit -%}
+          {%- assign source = "runtime" -%}
+          {%- assign namespace = alert.orchestrator.namespace | default: "" -%}
+          {%- assign pod = alert.orchestrator.resource.name | default: "" -%}
+          {%- assign cluster = alert.orchestrator.cluster.name | default: "" -%}
+          {%- assign node = alert.host.name | default: "" -%}
+          {%- assign container_id = alert.container.id | default: "" -%}
+          {%- assign anchor = alert.kibana.alert.original_time | default: alert['@timestamp'] | default: "" -%}
+          {%- if audit -%}
+            {%- assign source = "audit" -%}
+            {%- assign namespace = audit.objectRef.namespace | default: namespace -%}
+            {%- assign pod = audit.objectRef.name | default: pod -%}
+            {%- assign node = "" -%}
+            {%- assign container_id = "" -%}
+            {%- assign anchor = audit.requestReceivedTimestamp | default: anchor -%}
+          {%- endif -%}
+          {%- if anchor != "" -%}{%- assign anchor = anchor | date: "%Y-%m-%dT%H:%M:%S.%LZ", 0 -%}{%- endif -%}
+          {%- assign skip_reason = "" -%}
+          {%- if namespace == "" or pod == "" -%}
+            {%- assign skip_reason = "the alert has no Kubernetes namespace and pod name" -%}
+          {%- elsif anchor == "" -%}
+            {%- assign skip_reason = "the alert has no event time" -%}
+          {%- endif -%}
+          {%- assign alert_id = alert._id | default: alert.kibana.alert.uuid | default: "" -%}
+          {%- assign rule_name = alert.kibana.alert.rule.name | default: event.rule.name | default: "" -%}
+          {%- assign rule_id = alert.kibana.alert.rule.uuid | default: event.rule.id | default: "" -%}
+          {%- capture key -%}{% if skip_reason != "" %}skipped|{{ alert_id }}{% else %}{{ namespace }}|{{ pod }}{% endif %}{%- endcapture -%}
+          {%- capture item_json -%}{"key":{{ key | json }},"skip_reason":{{ skip_reason | json }},"source":{{ source | json }},"alert_id":{{ alert_id | json }},"rule_name":{{ rule_name | json }},"severity":{{ alert.kibana.alert.severity | default: "" | json }},"alert_ref":{"alertId":{{ alert_id | json }},"index":{{ alert._index | default: "" | json }},"rule":{"id":{{ rule_id | json }},"name":{{ rule_name | json }}}},"namespace":{{ namespace | json }},"pod":{{ pod | json }},"cluster":{{ cluster | json }},"node":{{ node | json }},"container_id":{{ container_id | json }},"anchor":{{ anchor | json }}}{%- endcapture -%}
+          {%- assign item = item_json | json_parse -%}
+          {%- assign items = items | push: item -%}
+        {%- endfor -%}
+        {%- assign keys = items | map: "key" | uniq -%}
+        {%- for key in keys -%}
+          {%- assign members = items | where: "key", key | sort: "anchor" -%}
+          {%- assign first = members | first -%}
+          {%- if first.skip_reason == "" -%}
+            {%- if valid_count >= max_targets -%}
+              {%- assign dropped = dropped | plus: 1 -%}
+              {%- continue -%}
+            {%- endif -%}
+            {%- assign valid_count = valid_count | plus: 1 -%}
+          {%- endif -%}
+          {%- assign nodes = "" | split: "" -%}
+          {%- assign container_ids = "" | split: "" -%}
+          {%- assign sources = "" | split: "" -%}
+          {%- assign cluster = "" -%}
+          {%- for member in members -%}
+            {%- if member.node != "" -%}{%- unless nodes contains member.node -%}{%- assign nodes = nodes | push: member.node -%}{%- endunless -%}{%- endif -%}
+            {%- if member.container_id != "" -%}{%- unless container_ids contains member.container_id -%}{%- assign container_ids = container_ids | push: member.container_id -%}{%- endunless -%}{%- endif -%}
+            {%- unless sources contains member.source -%}{%- assign sources = sources | push: member.source -%}{%- endunless -%}
+            {%- if cluster == "" -%}{%- assign cluster = member.cluster -%}{%- endif -%}
+          {%- endfor -%}
+          {%- assign case_tag = first.namespace | append: "/" | append: first.pod | slice: 0, 200 | prepend: "k8s-pod:" -%}
+          {%- capture case_title -%}Possible container escape from {{ first.namespace }}/{{ first.pod }}{% if cluster != "" %} in cluster {{ cluster }}{% endif %}{%- endcapture -%}
+          {%- assign case_title = case_title | strip | truncate: 160 -%}
+          {%- capture target_json -%}{"valid":{% if first.skip_reason == "" %}true{% else %}false{% endif %},"skip_reason":{{ first.skip_reason | json }},"source":"alert","sources":{{ sources | json }},"alert_id":{{ first.alert_id | json }},"rule_name":{{ members | map: "rule_name" | uniq | join: ", " | json }},"members":{{ members | json }},"namespace":{{ first.namespace | json }},"pod":{{ first.pod | json }},"cluster":{{ cluster | json }},"nodes":{{ nodes | json }},"container_ids":{{ container_ids | json }},"anchor":{{ first.anchor | json }},"case_tag":{{ case_tag | json }},"case_title":{{ case_title | json }}}{%- endcapture -%}
+          {%- assign target = target_json | json_parse -%}
+          {%- assign targets = targets | push: target -%}
+        {%- endfor -%}
+      {%- else -%}
+        {%- assign namespace = inputs.namespace | default: "" | strip -%}
+        {%- assign pod = inputs.pod_name | default: "" | strip -%}
+        {%- assign anchor = inputs.time | default: "" | strip -%}
+        {%- if anchor == "" -%}{%- assign anchor = "now" -%}{%- endif -%}
+        {%- assign anchor = anchor | date: "%Y-%m-%dT%H:%M:%S.%LZ", 0 -%}
+        {%- assign skip_reason = "" -%}
+        {%- if namespace == "" or pod == "" -%}
+          {%- assign skip_reason = "namespace and pod_name are required" -%}
+        {%- else -%}
+          {%- assign valid_count = 1 -%}
+        {%- endif -%}
+        {%- assign case_tag = namespace | append: "/" | append: pod | slice: 0, 200 | prepend: "k8s-pod:" -%}
+        {%- capture target_json -%}{"valid":{% if skip_reason == "" %}true{% else %}false{% endif %},"skip_reason":{{ skip_reason | json }},"source":"manual","sources":[],"alert_id":"","rule_name":"","members":[],"namespace":{{ namespace | json }},"pod":{{ pod | json }},"cluster":"","nodes":[],"container_ids":[],"anchor":{{ anchor | json }},"case_tag":{{ case_tag | json }},"case_title":""}{%- endcapture -%}
+        {%- assign target = target_json | json_parse -%}
+        {%- assign targets = targets | push: target -%}
+      {%- endif -%}
+      {"valid_count":{{ valid_count }},"dropped":{{ dropped }},"targets":{{ targets | json }}}
+
+  # A run where nothing identifies a pod is a misconfiguration (for example the
+  # workflow is attached to a rule without pod fields), so it fails visibly.
+  - name: stop_without_pod
+    type: if
+    condition: "${{ steps.build_targets.output.valid_count == 0 }}"
+    steps:
+      - name: fail_without_pod
+        type: workflow.fail
+        with:
+          message: >-
+            No pod to investigate:
+            {{ steps.build_targets.output.targets | map: "skip_reason" | uniq | join: "; " }}.
+
+  - name: process_targets
+    type: foreach
+    foreach: "${{ steps.build_targets.output.targets }}"
+    steps:
+      - name: check_target
+        type: if
+        condition: "${{ foreach.item.valid == true }}"
+        steps:
+          # The pod's node, host IP, and container IDs from Kubernetes state
+          # metrics. Audit log alerts carry no node, so this is where they get
+          # one. last_seen tells whether the pod is still reported.
+          - name: read_pod_state
+            type: elasticsearch.esql.query
+            on-failure:
+              continue: true
+            with:
+              query: |
+                SET unmapped_fields="nullify";
+                FROM {{ consts.pod_state_index }}
+                | WHERE @timestamp >= TO_DATETIME(?3) - {{ consts.before_minutes }} minutes
+                  AND kubernetes.namespace == ?1 AND kubernetes.pod.name == ?2
+                  AND (?4 == "" OR orchestrator.cluster.name IS NULL OR orchestrator.cluster.name == ?4)
+                | STATS first_seen = MIN(@timestamp),
+                        last_seen = MAX(@timestamp),
+                        nodes = VALUES(kubernetes.node.name),
+                        host_ips = VALUES(TO_STRING(kubernetes.pod.host_ip)),
+                        container_ids = VALUES(kubernetes.container.id),
+                        containers = VALUES(kubernetes.container.name),
+                        restarts = MAX(TO_LONG(kubernetes.container.status.restarts)),
+                        clusters = VALUES(orchestrator.cluster.name)
+                | EVAL nodes = COALESCE(nodes, ""), host_ips = COALESCE(host_ips, ""), container_ids = COALESCE(container_ids, ""),
+                       containers = COALESCE(containers, ""), restarts = COALESCE(restarts, 0), clusters = COALESCE(clusters, "")
+              params:
+                - "{{ foreach.item.namespace }}"
+                - "{{ foreach.item.pod }}"
+                - "{{ foreach.item.anchor }}"
+                - "{{ foreach.item.cluster }}"
+
+          # The node is the runtime alert's host.name, else the node in the
+          # state metrics. Also builds the search filters, so every search
+          # uses the same window.
+          - name: resolve_target
+            type: data.parseJson
+            source: |
+              {%- assign target = foreach.item -%}
+              {%- assign state_nodes = "" | split: "" -%}
+              {%- assign host_ips = "" | split: "" -%}
+              {%- assign state_containers = "" | split: "" -%}
+              {%- assign state_clusters = "" | split: "" -%}
+              {%- assign container_ids = target.container_ids -%}
+              {%- assign first_seen = "" -%}
+              {%- assign last_seen = "" -%}
+              {%- assign restarts = 0 -%}
+              {%- assign state_found = false -%}
+              {%- unless steps.read_pod_state.error -%}
+                {%- assign row = steps.read_pod_state.output.values | first -%}
+                {%- if row and row[0] -%}
+                  {%- assign state_found = true -%}
+                  {%- assign first_seen = row[0] -%}
+                  {%- assign last_seen = row[1] -%}
+                  {%- assign state_nodes = row[2] | join: "," | split: "," -%}
+                  {%- assign host_ips = row[3] | join: "," | split: "," -%}
+                  {%- assign state_ids = row[4] | join: "," | split: "," -%}
+                  {%- for id in state_ids -%}
+                    {%- assign plain = id | split: "://" | last -%}
+                    {%- unless container_ids contains plain -%}{%- assign container_ids = container_ids | push: plain -%}{%- endunless -%}
+                  {%- endfor -%}
+                  {%- assign state_containers = row[5] | join: "," | split: "," -%}
+                  {%- assign restarts = row[6] | default: 0 -%}
+                  {%- assign state_clusters = row[7] | join: "," | split: "," -%}
+                {%- endif -%}
+              {%- endunless -%}
+              {%- assign node = target.nodes | first | default: "" -%}
+              {%- assign node_source = "the alert" -%}
+              {%- if node == "" -%}
+                {%- assign node = state_nodes | first | default: "" -%}
+                {%- assign node_source = "Kubernetes state metrics" -%}
+              {%- endif -%}
+              {%- assign host_ip = host_ips | first | default: "" -%}
+              {%- assign from = target.anchor | append: "||-" | append: consts.before_minutes | append: "m" -%}
+              {%- assign to = target.anchor | append: "||+" | append: consts.after_minutes | append: "m" -%}
+              {%- assign baseline = target.anchor | append: "||-" | append: consts.baseline_hours | append: "h" -%}
+              {
+                "node": {{ node | json }},
+                "node_source": {{ node_source | json }},
+                "has_node": {% if node != "" %}"yes"{% else %}"no"{% endif %},
+                "other_nodes": {{ target.nodes | concat: state_nodes | uniq | json }},
+                "host_ip": {{ host_ip | json }},
+                "has_host_ip": {% if host_ip != "" %}"yes"{% else %}"no"{% endif %},
+                "container_ids": {{ container_ids | json }},
+                "has_containers": {% if node != "" and container_ids.size > 0 %}"yes"{% else %}"no"{% endif %},
+                "state_found": {{ state_found }},
+                "first_seen": {{ first_seen | json }},
+                "last_seen": {{ last_seen | json }},
+                "restarts": {{ restarts | json }},
+                "containers": {{ state_containers | json }},
+                "clusters": {{ state_clusters | json }},
+                "runtime_filters": [
+                  {"term": {"orchestrator.namespace": {{ target.namespace | json }}}},
+                  {"term": {"orchestrator.resource.name": {{ target.pod | json }}}},
+                  {"term": {"event.action": "exec"}},
+                  {%- if target.cluster != "" %}{"term": {"orchestrator.cluster.name": {{ target.cluster | json }}}},{% endif %}
+                  {"range": {"process.start": {"gte": {{ from | json }}, "lte": {{ to | json }}}}}
+                ],
+                "runc_filters": [
+                  {"term": {"host.name": {{ node | json }}}},
+                  {"term": {"process.name": "runc"}},
+                  {"terms": {"event.action": ["fork", "exec"]}},
+                  {"terms": {"process.args": {{ container_ids | json }}}},
+                  {"range": {"@timestamp": {"gte": {{ baseline | json }}, "lte": {{ to | json }}}}},
+                  {"bool": {"minimum_should_match": 1, "should": [
+                    {"range": {"@timestamp": {"gte": {{ from | json }}}}},
+                    {"terms": {"process.args": ["create", "run"]}}
+                  ]}}
+                ],
+                "alert_filters": [
+                  {"range": {"kibana.alert.original_time": {"gte": {{ from | json }}, "lte": {{ to | json }}}}},
+                  {"bool": {"minimum_should_match": 1, "should": [
+                    {%- if node != "" %}{"term": {"host.name": {{ node | json }}}},{% endif %}
+                    {"bool": {"filter": [
+                      {"term": {"orchestrator.namespace": {{ target.namespace | json }}}},
+                      {"term": {"orchestrator.resource.name": {{ target.pod | json }}}}
+                    ]}}
+                  ]}}
+                ]
+              }
+
+          # Kubernetes API activity on the pod and from it: who created it (up
+          # to baseline_hours earlier), who exec'd into it and with which
+          # command, and the calls its service account made, matched on the
+          # pod-name extra. A stolen service account token used from elsewhere
+          # still carries the pod name, so its source IP shows where it was
+          # used. Requests are timed when received, so an exec opened before
+          # the escape counts as before even if it closed after.
+          - name: find_api_activity
+            type: elasticsearch.esql.query
+            on-failure:
+              continue: true
+            with:
+              query: |
+                SET unmapped_fields="nullify";
+                FROM {{ consts.audit_index }}
+                | WHERE @timestamp >= TO_DATETIME(?3) - {{ consts.baseline_hours }} hours
+                  AND @timestamp <= TO_DATETIME(?3) + {{ consts.after_minutes }} minutes
+                  AND kubernetes.audit.stage == "ResponseComplete"
+                  AND (
+                    (kubernetes.audit.objectRef.resource == "pods"
+                      AND kubernetes.audit.objectRef.namespace == ?1
+                      AND kubernetes.audit.objectRef.name == ?2
+                      AND ((kubernetes.audit.verb == "create" AND kubernetes.audit.objectRef.subresource IS NULL)
+                        OR kubernetes.audit.objectRef.subresource IN ("exec", "attach", "ephemeralcontainers", "portforward")))
+                    OR (`kubernetes.audit.user.extra.authentication.kubernetes.io/pod-name` == ?2
+                      AND STARTS_WITH(kubernetes.audit.user.username, CONCAT("system:serviceaccount:", ?1, ":")))
+                  )
+                | EVAL received = COALESCE(kubernetes.audit.requestReceivedTimestamp, @timestamp),
+                       on_pod = COALESCE(kubernetes.audit.objectRef.resource == "pods" AND kubernetes.audit.objectRef.namespace == ?1 AND kubernetes.audit.objectRef.name == ?2, false),
+                       created = COALESCE(on_pod AND kubernetes.audit.verb == "create" AND kubernetes.audit.objectRef.subresource IS NULL, false)
+                | WHERE created OR received >= TO_DATETIME(?3) - {{ consts.before_minutes }} minutes
+                | EVAL phase = CASE(received < TO_DATETIME(?3), "before", "after"),
+                    activity = CASE(
+                      on_pod AND kubernetes.audit.objectRef.subresource == "exec", "exec into the pod",
+                      on_pod AND kubernetes.audit.objectRef.subresource IS NOT NULL, CONCAT(kubernetes.audit.objectRef.subresource, " on the pod"),
+                      created, "pod created",
+                      CONCAT("call from the pod's service account: ", COALESCE(kubernetes.audit.verb, "?"), " ", COALESCE(kubernetes.audit.objectRef.resource, "?"))
+                    ),
+                    query = CASE(on_pod AND kubernetes.audit.objectRef.subresource == "exec", SUBSTRING(kubernetes.audit.requestURI, LOCATE(kubernetes.audit.requestURI, "?") + 1)),
+                    command = TRIM(URL_DECODE(REPLACE(REPLACE(REPLACE(query, "(^|&)(container|stdin|stdout|stderr|tty)=[^&]*", ""), "&?command=", " "), "\\+", "%20"))),
+                    spec = TRIM(CONCAT(
+                      CASE(MV_MAX(kubernetes.audit.requestObject.spec.containers.securityContext.privileged), "privileged ", ""),
+                      CASE(kubernetes.audit.requestObject.spec.hostPID, "hostPID ", ""),
+                      CASE(kubernetes.audit.requestObject.spec.hostNetwork, "hostNetwork ", ""),
+                      CASE(kubernetes.audit.requestObject.spec.hostIPC, "hostIPC ", "")
+                    )),
+                    detail = COALESCE(command, CASE(spec != "", CONCAT("spec: ", spec)), "-")
+                | STATS calls = COUNT(*),
+                        denied = COUNT(*) WHERE `kubernetes.audit.annotations.authorization_k8s_io/decision` == "forbid",
+                        first_seen = MIN(received),
+                        last_seen = MAX(received)
+                  BY phase, activity, detail,
+                     user = COALESCE(kubernetes.audit.user.username, "unknown"),
+                     client = COALESCE(user_agent.original, "unknown"),
+                     source_ip = COALESCE(MV_FIRST(kubernetes.audit.sourceIPs), "unknown")
+                | EVAL priority = CASE(activity == "pod created", 0, 1),
+                       distance = ABS(DATE_DIFF("millisecond", first_seen, TO_DATETIME(?3)))
+                | SORT priority ASC, distance ASC
+                | KEEP first_seen, phase, activity, detail, user, client, source_ip, calls, denied, last_seen
+                | LIMIT {{ consts.max_api_rows }}
+              params:
+                - "{{ foreach.item.namespace }}"
+                - "{{ foreach.item.pod }}"
+                - "{{ foreach.item.anchor }}"
+
+          # Identities that called the API from the node's IP after the escape
+          # and not in the baseline_hours before it, such as kubelet or
+          # workload credentials read from the node. The kubelet's own
+          # identity is left out. Pods on the host network share the node's
+          # IP, so a host-network workload that starts after the escape is
+          # listed too.
+          - name: find_node_identities
+            type: elasticsearch.esql.query
+            if: 'steps.resolve_target.output.has_host_ip: "yes"'
+            on-failure:
+              continue: true
+            with:
+              query: |
+                SET unmapped_fields="nullify";
+                FROM {{ consts.audit_index }}
+                | WHERE @timestamp >= TO_DATETIME(?1) - {{ consts.baseline_hours }} hours
+                  AND @timestamp <= TO_DATETIME(?1) + {{ consts.after_minutes }} minutes
+                  AND kubernetes.audit.stage == "ResponseComplete"
+                  AND kubernetes.audit.sourceIPs : ?2
+                  AND NOT STARTS_WITH(COALESCE(kubernetes.audit.user.username, ""), "system:node:")
+                | EVAL received = COALESCE(kubernetes.audit.requestReceivedTimestamp, @timestamp),
+                       after = received >= TO_DATETIME(?1),
+                       action = CONCAT(COALESCE(kubernetes.audit.verb, "?"), " ", COALESCE(kubernetes.audit.objectRef.resource, "?"))
+                | STATS calls_before = COUNT(*) WHERE NOT after,
+                        calls_after = COUNT(*) WHERE after,
+                        first_after = MIN(received) WHERE after,
+                        actions = VALUES(action) WHERE after,
+                        denied = COUNT(*) WHERE after AND `kubernetes.audit.annotations.authorization_k8s_io/decision` == "forbid"
+                  BY user = COALESCE(kubernetes.audit.user.username, "unknown"),
+                     client = COALESCE(user_agent.original, "unknown")
+                | WHERE calls_before == 0 AND calls_after > 0
+                | EVAL actions = MV_SLICE(MV_SORT(actions), 0, 5)
+                | SORT first_after ASC
+                | KEEP first_after, user, client, calls_after, denied, actions
+                | LIMIT {{ consts.max_identity_rows }}
+              params:
+                - "{{ foreach.item.anchor }}"
+                - "{{ steps.resolve_target.output.host_ip }}"
+
+          # Process starts in the pod, in every container. When there are more
+          # than max_container_events, the score keeps the ones closest to the
+          # escape. _source keeps process.args in order, which ES|QL does not.
+          # Defend for Containers writes most process events when the process
+          # ends, so the window and order use process.start.
+          - name: find_container_processes
+            type: elasticsearch.search
+            on-failure:
+              continue: true
+            with:
+              index: "{{ consts.runtime_index }}"
+              ignore_unavailable: true
+              allow_no_indices: true
+              size: "${{ consts.max_container_events }}"
+              track_total_hits: true
+              sort:
+                - _score
+                - process.start:
+                    order: asc
+                    unmapped_type: date
+              _source:
+                - "@timestamp"
+                - process.start
+                - process.pid
+                - process.parent.pid
+                - process.args
+                - process.executable
+                - process.interactive
+                - process.exit_code
+                - process.user.id
+                - container.name
+              query:
+                bool:
+                  must:
+                    - distance_feature:
+                        field: process.start
+                        origin: "{{ foreach.item.anchor }}"
+                        pivot: 5m
+                  filter: "${{ steps.resolve_target.output.runtime_filters }}"
+
+          # Elastic Defend on the node records the runc calls for the
+          # container with its ID in process.args, and the process runc
+          # becomes keeps runc's entity ID. Calls from the window, plus the
+          # create or run that started the container, give the IDs whose
+          # descendants are followed below.
+          - name: find_runc_calls
+            type: elasticsearch.search
+            if: 'steps.resolve_target.output.has_containers: "yes"'
+            on-failure:
+              continue: true
+            with:
+              index: "{{ consts.endpoint_process_index }}"
+              ignore_unavailable: true
+              allow_no_indices: true
+              size: 0
+              query:
+                bool:
+                  filter: "${{ steps.resolve_target.output.runc_filters }}"
+              aggs:
+                ids:
+                  terms:
+                    field: process.entity_id
+                    size: "${{ consts.max_runc_ids }}"
+
+          - name: plan_node_lookup
+            type: data.parseJson
+            source: |
+              {%- assign ids = steps.find_runc_calls.output.aggregations.ids.buckets | map: "key" -%}
+              {%- assign from = foreach.item.anchor | append: "||-" | append: consts.before_minutes | append: "m" -%}
+              {%- assign to = foreach.item.anchor | append: "||+" | append: consts.after_minutes | append: "m" -%}
+              {
+                "count": {{ ids.size | default: 0 }},
+                "has_ids": {% if ids.size > 0 %}"yes"{% else %}"no"{% endif %},
+                "filters": [
+                  {"term": {"host.name": {{ steps.resolve_target.output.node | json }}}},
+                  {"range": {"@timestamp": {"gte": {{ from | json }}, "lte": {{ to | json }}}}},
+                  {"bool": {"minimum_should_match": 1, "should": [
+                    {"terms": {"process.entity_id": {{ ids | json }}}},
+                    {"terms": {"process.Ext.ancestry": {{ ids | json }}}}
+                  ]}},
+                  {"bool": {"minimum_should_match": 1, "should": [
+                    {"bool": {"filter": [{"term": {"event.category": "process"}}, {"term": {"event.action": "exec"}}]}},
+                    {"bool": {"filter": [{"term": {"event.category": "file"}}, {"terms": {"event.action": ["creation", "modification", "deletion", "rename", "overwrite"]}}]}},
+                    {"bool": {"filter": [{"term": {"event.category": "network"}}, {"terms": {"event.action": ["connection_attempted", "connection_accepted"]}}]}}
+                  ]}},
+                  {"bool": {"must_not": [{"term": {"process.name": "runc"}}]}}
+                ]
+              }
+
+          # Processes, file changes, and network connections on the node that
+          # descend from the container's runc calls. process.Ext.ancestry holds
+          # the nearest parents only, so deep descendants are missed.
+          - name: find_node_activity
+            type: elasticsearch.search
+            if: 'steps.plan_node_lookup.output.has_ids: "yes"'
+            on-failure:
+              continue: true
+            with:
+              index: "{{ consts.endpoint_process_index }},{{ consts.endpoint_file_index }},{{ consts.endpoint_network_index }}"
+              ignore_unavailable: true
+              allow_no_indices: true
+              size: "${{ consts.max_node_events }}"
+              track_total_hits: true
+              sort:
+                - _score
+                - "@timestamp": asc
+              _source:
+                - "@timestamp"
+                - event.category
+                - event.action
+                - process.pid
+                - process.name
+                - process.command_line
+                - process.parent.name
+                - user.name
+                - file.path
+                - destination.ip
+                - destination.port
+                - source.ip
+                - source.port
+                - network.transport
+              query:
+                bool:
+                  must:
+                    - distance_feature:
+                        field: "@timestamp"
+                        origin: "{{ foreach.item.anchor }}"
+                        pivot: 5m
+                  filter: "${{ steps.plan_node_lookup.output.filters }}"
+
+          # Programs that ran on the node after the escape and not in the
+          # baseline_hours before it, from any parent. A release_agent or
+          # notify_on_release payload runs under the kernel, not under the
+          # container's runc calls, so it is only found here.
+          - name: find_new_programs
+            type: elasticsearch.esql.query
+            if: 'steps.resolve_target.output.has_node: "yes"'
+            on-failure:
+              continue: true
+            with:
+              query: |
+                SET unmapped_fields="nullify";
+                FROM {{ consts.endpoint_process_index }}
+                | WHERE @timestamp >= TO_DATETIME(?1) - {{ consts.baseline_hours }} hours
+                  AND @timestamp <= TO_DATETIME(?1) + {{ consts.after_minutes }} minutes
+                  AND host.name == ?2 AND event.action : "exec"
+                | EVAL after = @timestamp >= TO_DATETIME(?1)
+                | STATS runs_before = COUNT(*) WHERE NOT after,
+                        runs_after = COUNT(*) WHERE after,
+                        first_after = MIN(@timestamp) WHERE after,
+                        users = VALUES(user.name) WHERE after,
+                        parents = VALUES(process.parent.name) WHERE after,
+                        commands = VALUES(process.command_line) WHERE after
+                  BY executable = COALESCE(process.executable, process.name, "unknown")
+                | WHERE runs_before == 0 AND runs_after > 0
+                | EVAL users = COALESCE(MV_SLICE(MV_SORT(users), 0, 2), "?"),
+                       parents = COALESCE(MV_SLICE(MV_SORT(parents), 0, 2), "?"),
+                       command = COALESCE(MV_FIRST(commands), "")
+                | SORT first_after ASC
+                | KEEP first_after, executable, runs_after, users, parents, command
+                | LIMIT {{ consts.max_new_programs }}
+              params:
+                - "{{ foreach.item.anchor }}"
+                - "{{ steps.resolve_target.output.node }}"
+
+          # Changes under watched_paths on the node, from any process.
+          - name: find_file_changes
+            type: elasticsearch.esql.query
+            if: 'steps.resolve_target.output.has_node: "yes"'
+            on-failure:
+              continue: true
+            with:
+              query: |
+                SET unmapped_fields="nullify";
+                FROM {{ consts.endpoint_file_index }}
+                | WHERE @timestamp >= TO_DATETIME(?1) - {{ consts.before_minutes }} minutes
+                  AND @timestamp <= TO_DATETIME(?1) + {{ consts.after_minutes }} minutes
+                  AND host.name == ?2
+                  AND event.action IN ("creation", "modification", "rename", "deletion", "overwrite")
+                  AND ({% for path in consts.watched_paths %}STARTS_WITH(file.path, {{ path | json }}){% unless forloop.last %} OR {% endunless %}{% endfor %})
+                | EVAL phase = CASE(@timestamp < TO_DATETIME(?1), "before", "after")
+                | STATS changes = COUNT(*), first_seen = MIN(@timestamp)
+                  BY phase, path = file.path, action = event.action, program = COALESCE(process.executable, process.name, "unknown")
+                | EVAL distance = ABS(DATE_DIFF("millisecond", first_seen, TO_DATETIME(?1)))
+                | SORT distance ASC
+                | KEEP first_seen, phase, path, action, program, changes
+                | LIMIT {{ consts.max_file_rows }}
+              params:
+                - "{{ foreach.item.anchor }}"
+                - "{{ steps.resolve_target.output.node }}"
+
+          # SSH logins and su or sudo sessions on the node. Failed SSH logins
+          # and cron sessions are left out.
+          - name: find_node_logins
+            type: elasticsearch.esql.query
+            if: 'steps.resolve_target.output.has_node: "yes"'
+            on-failure:
+              continue: true
+            with:
+              query: |
+                SET unmapped_fields="nullify";
+                FROM {{ consts.auth_index }}
+                | WHERE @timestamp >= TO_DATETIME(?1) - {{ consts.before_minutes }} minutes
+                  AND @timestamp <= TO_DATETIME(?1) + {{ consts.after_minutes }} minutes
+                  AND host.name == ?2
+                  AND ((event.action == "ssh_login" AND event.outcome == "success")
+                    OR (process.name IN ("su", "sudo") AND event.action == "logged-on")
+                    OR system.auth.sudo.command IS NOT NULL)
+                | EVAL phase = CASE(@timestamp < TO_DATETIME(?1), "before", "after"),
+                       distance = ABS(DATE_DIFF("millisecond", @timestamp, TO_DATETIME(?1)))
+                | SORT distance ASC
+                | KEEP @timestamp, phase, process.name, user.name, source.ip, message
+                | LIMIT {{ consts.max_login_rows }}
+              params:
+                - "{{ foreach.item.anchor }}"
+                - "{{ steps.resolve_target.output.node }}"
+
+          # Security alerts on the pod or the node in the window. The pod's
+          # alerts are attached to the case.
+          - name: find_alerts
+            type: elasticsearch.search
+            on-failure:
+              continue: true
+            with:
+              index: ".alerts-security.alerts-{{ workflow.spaceId | default: 'default' }}"
+              size: "${{ consts.max_alerts }}"
+              _source: false
+              fields:
+                - field: kibana.alert.rule.name
+                - field: kibana.alert.rule.uuid
+                - field: kibana.alert.severity
+                - field: kibana.alert.original_time
+                - field: "@timestamp"
+                - field: host.name
+                - field: orchestrator.namespace
+                - field: orchestrator.resource.name
+              sort:
+                - kibana.alert.original_time:
+                    order: asc
+                    unmapped_type: date
+              query:
+                bool:
+                  filter: "${{ steps.resolve_target.output.alert_filters }}"
+
+          # The report: what is known about the pod, what happened after the
+          # escape, the merged timeline, and the gaps. Everything that a
+          # client, a process, or a workload controls (commands, user names,
+          # user agents, paths) is in the fenced timeline, or in inline code
+          # with backticks and line breaks removed, so it cannot inject
+          # Markdown into the case.
+          - name: build_report
+            type: data.set
+            with:
+              text: |
+                {%- assign target = foreach.item -%}
+                {%- assign place = steps.resolve_target.output -%}
+                {%- assign anchor_ms = target.anchor | date: "%s%L" | plus: 0 -%}
+                {%- assign day = target.anchor | date: "%Y-%m-%d", 0 -%}
+                {%- assign budget = consts.max_timeline_chars | plus: 0 -%}
+                {%- assign rows = "" | split: "" -%}
+                {%- assign cut = "" | split: "" -%}
+                {%- assign api_before = 0 -%}{%- assign api_after = 0 -%}
+                {%- assign pod_before = 0 -%}{%- assign pod_after = 0 -%}
+                {%- assign node_before = 0 -%}{%- assign node_after = 0 -%}
+                {%- assign file_before = 0 -%}{%- assign file_after = 0 -%}
+                {%- assign login_before = 0 -%}{%- assign login_after = 0 -%}
+                {%- assign alert_before = 0 -%}{%- assign alert_after = 0 -%}
+                {%- assign execs_after = "" | split: "" -%}
+                {%- assign connections_after = "" | split: "" -%}
+                {%- assign created_by = "" -%}
+
+                {%- comment -%}The escape marker. Pushed first so it sorts before rows at the same millisecond.{%- endcomment -%}
+                {%- capture line -%}{{ target.anchor | date: "%H:%M:%S.%L", 0 }}  ======  ESCAPE ALERT{% if target.rule_name != "" %}: {{ target.rule_name | truncate: 200 }}{% endif %}  ======{%- endcapture -%}
+                {%- assign line = line | replace: "\r", " " | replace: "\n", " " | replace: "~~~", "~ ~ ~" -%}
+                {%- assign budget = budget | minus: line.size | minus: 1 -%}
+                {%- capture row_json -%}{"t":{{ anchor_ms }},"line":{{ line | json }}}{%- endcapture -%}
+                {%- assign row = row_json | json_parse -%}
+                {%- assign rows = rows | push: row -%}
+
+                {%- comment -%}Alerts. Each alert on this pod is a row. Alerts elsewhere on the node are grouped by rule and place, at the first one, so another workload's alerts don't crowd out the pod's activity.{%- endcomment -%}
+                {%- assign alert_entries = "" | split: "" -%}
+                {%- for hit in steps.find_alerts.output.hits.hits -%}
+                  {%- assign when = hit.fields['kibana.alert.original_time'] | default: hit.fields['@timestamp'] | first -%}
+                  {%- assign when_ms = when | date: "%s%L" | plus: 0 -%}
+                  {%- if when_ms < anchor_ms -%}{%- assign alert_before = alert_before | plus: 1 -%}{%- else -%}{%- assign alert_after = alert_after | plus: 1 -%}{%- endif -%}
+                  {%- assign alert_namespace = hit.fields['orchestrator.namespace'] | first | default: "" -%}
+                  {%- assign alert_pod = hit.fields['orchestrator.resource.name'] | first | default: "" -%}
+                  {%- assign alert_host = hit.fields['host.name'] | first | default: "" -%}
+                  {%- capture text -%}{{ hit.fields['kibana.alert.severity'] | first | default: "?" }}: {{ hit.fields['kibana.alert.rule.name'] | first | default: "unknown rule" | truncate: 120 }}{% if alert_pod != "" %} (pod {{ alert_namespace }}/{{ alert_pod }}){% elsif alert_host != "" %} (host {{ alert_host }}){% endif %}{%- endcapture -%}
+                  {%- capture key -%}{% if alert_namespace == target.namespace and alert_pod == target.pod %}{{ hit._id }}{% else %}{{ text }}{% endif %}{%- endcapture -%}
+                  {%- capture entry_json -%}{"key":{{ key | json }},"t":{{ when_ms }},"when":{{ when | json }},"text":{{ text | json }}}{%- endcapture -%}
+                  {%- assign entry = entry_json | json_parse -%}
+                  {%- assign alert_entries = alert_entries | push: entry -%}
+                {%- endfor -%}
+                {%- assign alert_keys = alert_entries | map: "key" | uniq -%}
+                {%- for key in alert_keys -%}
+                  {%- assign group = alert_entries | where: "key", key -%}
+                  {%- assign first_alert = group | first -%}
+                  {%- assign last_alert = group | last -%}
+                  {%- assign stamp = first_alert.when | date: "%H:%M:%S.%L", 0 -%}
+                  {%- assign row_day = first_alert.when | date: "%Y-%m-%d", 0 -%}
+                  {%- if row_day != day -%}{%- assign stamp = row_day | append: " " | append: stamp -%}{%- endif -%}
+                  {%- capture line -%}{{ stamp }}  ALERT   {{ first_alert.text }}{% if group.size > 1 %}, {{ group.size }} alerts until {{ last_alert.when | date: "%H:%M:%S", 0 }}{% endif %}{%- endcapture -%}
+                  {%- assign line = line | replace: "\r", " " | replace: "\n", " " | replace: "~~~", "~ ~ ~" -%}
+                  {%- assign cost = line.size | plus: 1 -%}
+                  {%- if cost > budget -%}{%- assign cut = cut | push: "alerts" -%}{%- break -%}{%- endif -%}
+                  {%- assign budget = budget | minus: cost -%}
+                  {%- capture row_json -%}{"t":{{ first_alert.t }},"line":{{ line | json }}}{%- endcapture -%}
+                  {%- assign row = row_json | json_parse -%}
+                  {%- assign rows = rows | push: row -%}
+                {%- endfor -%}
+
+                {%- comment -%}PID and program of each process in the pod, to leave out the same exec reported by Elastic Defend.{%- endcomment -%}
+                {%- assign pod_processes = "" | split: "" -%}
+                {%- for hit in steps.find_container_processes.output.hits.hits -%}
+                  {%- capture pod_process -%}{{ hit._source.process.pid }}|{{ hit._source.process.executable | default: "" | split: "/" | last }}{%- endcapture -%}
+                  {%- assign pod_processes = pod_processes | push: pod_process -%}
+                {%- endfor -%}
+
+                {%- comment -%}Kubernetes API activity on and from the pod.{%- endcomment -%}
+                {%- for record in steps.find_api_activity.output.values -%}
+                  {%- assign when = record[0] -%}
+                  {%- if record[2] == "pod created" -%}{%- assign when = record[9] -%}{%- endif -%}
+                  {%- assign when_ms = when | date: "%s%L" | plus: 0 -%}
+                  {%- if record[1] == "before" -%}{%- assign api_before = api_before | plus: record[7] -%}{%- else -%}{%- assign api_after = api_after | plus: record[7] -%}{%- endif -%}
+                  {%- if record[2] == "pod created" and record[1] == "before" -%}
+                    {%- capture created_by -%}`{{ record[4] | replace: "`", "'" | truncate: 80 }}` at {{ when | date: "%Y-%m-%d %H:%M:%S", 0 }} UTC from `{{ record[6] }}`{% if record[7] > 1 %}, the latest of {{ record[7] }} creates under this name{% endif %}{% if record[3] != "-" %} ({{ record[3] }}){% endif %}{%- endcapture -%}
+                  {%- endif -%}
+                  {%- if record[2] == "exec into the pod" and record[1] == "after" -%}
+                    {%- capture exec_text -%}`{{ record[3] | replace: "`", "'" | replace: "\r", " " | replace: "\n", " " | truncate: 100 }}` by `{{ record[4] | replace: "`", "'" | truncate: 60 }}`{%- endcapture -%}
+                    {%- assign execs_after = execs_after | push: exec_text -%}
+                  {%- endif -%}
+                  {%- assign stamp = when | date: "%H:%M:%S.%L", 0 -%}
+                  {%- assign row_day = when | date: "%Y-%m-%d", 0 -%}
+                  {%- if row_day != day -%}{%- assign stamp = row_day | append: " " | append: stamp -%}{%- endif -%}
+                  {%- capture line -%}{{ stamp }}  API     {{ record[2] }}{% if record[3] != "-" %}: {{ record[3] | truncate: 200 }}{% endif %} by {{ record[4] | truncate: 80 }} from {{ record[6] }} ({{ record[5] | truncate: 50 }}){% if record[7] > 1 %}, {{ record[7] }} calls{% endif %}{% if record[8] > 0 %}, {{ record[8] }} denied{% endif %}{%- endcapture -%}
+                  {%- assign line = line | replace: "\r", " " | replace: "\n", " " | replace: "~~~", "~ ~ ~" -%}
+                  {%- assign cost = line.size | plus: 1 -%}
+                  {%- if cost > budget -%}{%- assign cut = cut | push: "API activity" -%}{%- break -%}{%- endif -%}
+                  {%- assign budget = budget | minus: cost -%}
+                  {%- capture row_json -%}{"t":{{ when_ms }},"line":{{ line | json }}}{%- endcapture -%}
+                  {%- assign row = row_json | json_parse -%}
+                  {%- assign rows = rows | push: row -%}
+                {%- endfor -%}
+
+                {%- comment -%}Identities new from the node's IP after the escape.{%- endcomment -%}
+                {%- for record in steps.find_node_identities.output.values -%}
+                  {%- assign when_ms = record[0] | date: "%s%L" | plus: 0 -%}
+                  {%- capture line -%}{{ record[0] | date: "%H:%M:%S.%L", 0 }}  NEWID   {{ record[1] | truncate: 80 }} first called the API from the node IP {{ place.host_ip }} with {{ record[2] | truncate: 50 }}: {{ record[5] | join: ", " | truncate: 160 }}, {{ record[3] }} call{% if record[3] != 1 %}s{% endif %}{% if record[4] > 0 %}, {{ record[4] }} denied{% endif %}{%- endcapture -%}
+                  {%- assign line = line | replace: "\r", " " | replace: "\n", " " | replace: "~~~", "~ ~ ~" -%}
+                  {%- assign cost = line.size | plus: 1 -%}
+                  {%- if cost > budget -%}{%- assign cut = cut | push: "new identities" -%}{%- break -%}{%- endif -%}
+                  {%- assign budget = budget | minus: cost -%}
+                  {%- capture row_json -%}{"t":{{ when_ms }},"line":{{ line | json }}}{%- endcapture -%}
+                  {%- assign row = row_json | json_parse -%}
+                  {%- assign rows = rows | push: row -%}
+                {%- endfor -%}
+
+                {%- comment -%}Node logins.{%- endcomment -%}
+                {%- for record in steps.find_node_logins.output.values -%}
+                  {%- assign when_ms = record[0] | date: "%s%L" | plus: 0 -%}
+                  {%- if record[1] == "before" -%}{%- assign login_before = login_before | plus: 1 -%}{%- else -%}{%- assign login_after = login_after | plus: 1 -%}{%- endif -%}
+                  {%- capture line -%}{{ record[0] | date: "%H:%M:%S.%L", 0 }}  LOGIN   {{ record[2] | default: "?" }}{% if record[4] %} from {{ record[4] }}{% endif %}: {{ record[5] | default: record[3] | default: "" | truncate: 160 }}{%- endcapture -%}
+                  {%- assign line = line | replace: "\r", " " | replace: "\n", " " | replace: "~~~", "~ ~ ~" -%}
+                  {%- assign cost = line.size | plus: 1 -%}
+                  {%- if cost > budget -%}{%- assign cut = cut | push: "node logins" -%}{%- break -%}{%- endif -%}
+                  {%- assign budget = budget | minus: cost -%}
+                  {%- capture row_json -%}{"t":{{ when_ms }},"line":{{ line | json }}}{%- endcapture -%}
+                  {%- assign row = row_json | json_parse -%}
+                  {%- assign rows = rows | push: row -%}
+                {%- endfor -%}
+
+                {%- comment -%}Changes under the watched node paths.{%- endcomment -%}
+                {%- for record in steps.find_file_changes.output.values -%}
+                  {%- assign when_ms = record[0] | date: "%s%L" | plus: 0 -%}
+                  {%- if record[1] == "before" -%}{%- assign file_before = file_before | plus: record[5] -%}{%- else -%}{%- assign file_after = file_after | plus: record[5] -%}{%- endif -%}
+                  {%- capture line -%}{{ record[0] | date: "%H:%M:%S.%L", 0 }}  FILE    {{ record[3] }} {{ record[2] | truncate: 160 }} by {{ record[4] | truncate: 80 }}{% if record[5] > 1 %}, {{ record[5] }} times{% endif %}{%- endcapture -%}
+                  {%- assign line = line | replace: "\r", " " | replace: "\n", " " | replace: "~~~", "~ ~ ~" -%}
+                  {%- assign cost = line.size | plus: 1 -%}
+                  {%- if cost > budget -%}{%- assign cut = cut | push: "file changes" -%}{%- break -%}{%- endif -%}
+                  {%- assign budget = budget | minus: cost -%}
+                  {%- capture row_json -%}{"t":{{ when_ms }},"line":{{ line | json }}}{%- endcapture -%}
+                  {%- assign row = row_json | json_parse -%}
+                  {%- assign rows = rows | push: row -%}
+                {%- endfor -%}
+
+                {%- comment -%}Programs first run on the node after the escape.{%- endcomment -%}
+                {%- for record in steps.find_new_programs.output.values -%}
+                  {%- assign when_ms = record[0] | date: "%s%L" | plus: 0 -%}
+                  {%- capture line -%}{{ record[0] | date: "%H:%M:%S.%L", 0 }}  NEWBIN  first run on the node: {{ record[1] | truncate: 120 }}, {{ record[2] }} run{% if record[2] != 1 %}s{% endif %} by {{ record[3] | join: ", " | truncate: 60 }}, parent {{ record[4] | join: ", " | truncate: 60 }}{% if record[5] != "" %}: {{ record[5] | truncate: 200 }}{% endif %}{%- endcapture -%}
+                  {%- assign line = line | replace: "\r", " " | replace: "\n", " " | replace: "~~~", "~ ~ ~" -%}
+                  {%- assign cost = line.size | plus: 1 -%}
+                  {%- if cost > budget -%}{%- assign cut = cut | push: "new programs" -%}{%- break -%}{%- endif -%}
+                  {%- assign budget = budget | minus: cost -%}
+                  {%- capture row_json -%}{"t":{{ when_ms }},"line":{{ line | json }}}{%- endcapture -%}
+                  {%- assign row = row_json | json_parse -%}
+                  {%- assign rows = rows | push: row -%}
+                {%- endfor -%}
+
+                {%- comment -%}What the container's processes did on the node. Hits come closest to the escape first.{%- endcomment -%}
+                {%- for hit in steps.find_node_activity.output.hits.hits -%}
+                  {%- assign record = hit._source -%}
+                  {%- assign when_ms = record['@timestamp'] | date: "%s%L" | plus: 0 -%}
+                  {%- if when_ms < anchor_ms -%}{%- assign node_before = node_before | plus: 1 -%}{%- else -%}{%- assign node_after = node_after | plus: 1 -%}{%- endif -%}
+                  {%- assign category = record.event.category | join: "," -%}
+                  {%- assign action = record.event.action | join: "," -%}
+                  {%- assign process_name = record.process.name | default: "?" -%}
+                  {%- if category contains "network" -%}
+                    {%- if action contains "accepted" -%}
+                      {%- capture what -%}{{ process_name }} accepted {{ record.source.ip }}:{{ record.source.port }} on port {{ record.destination.port }}{%- endcapture -%}
+                    {%- else -%}
+                      {%- capture what -%}{{ process_name }} → {{ record.destination.ip }}:{{ record.destination.port }}{%- endcapture -%}
+                      {%- if when_ms >= anchor_ms -%}
+                        {%- capture peer -%}`{{ record.destination.ip }}:{{ record.destination.port }}`{%- endcapture -%}
+                        {%- unless connections_after contains peer -%}{%- assign connections_after = connections_after | push: peer -%}{%- endunless -%}
+                      {%- endif -%}
+                    {%- endif -%}
+                    {%- if record.network.transport %}{%- assign what = what | append: " " | append: record.network.transport -%}{%- endif -%}
+                  {%- elsif category contains "file" -%}
+                    {%- capture what -%}{{ process_name }} {{ action }} {{ record.file.path | truncate: 160 }}{%- endcapture -%}
+                  {%- else -%}
+                    {%- capture node_process -%}{{ record.process.pid }}|{{ process_name }}{%- endcapture -%}
+                    {%- if pod_processes contains node_process -%}{%- continue -%}{%- endif -%}
+                    {%- capture what -%}exec {{ record.process.command_line | default: process_name | truncate: 200 }}{% if record.user.name %} ({{ record.user.name }}){% endif %}{%- endcapture -%}
+                  {%- endif -%}
+                  {%- assign stamp = record['@timestamp'] | date: "%H:%M:%S.%L", 0 -%}
+                  {%- capture line -%}{{ stamp }}  NODE    pid {{ record.process.pid }} {{ what }}{%- endcapture -%}
+                  {%- assign line = line | replace: "\r", " " | replace: "\n", " " | replace: "~~~", "~ ~ ~" -%}
+                  {%- assign cost = line.size | plus: 1 -%}
+                  {%- if cost > budget -%}{%- assign cut = cut | push: "node activity" -%}{%- break -%}{%- endif -%}
+                  {%- assign budget = budget | minus: cost -%}
+                  {%- capture row_json -%}{"t":{{ when_ms }},"line":{{ line | json }}}{%- endcapture -%}
+                  {%- assign row = row_json | json_parse -%}
+                  {%- assign rows = rows | push: row -%}
+                {%- endfor -%}
+
+                {%- comment -%}Processes in the pod. Hits come closest to the escape first.{%- endcomment -%}
+                {%- for hit in steps.find_container_processes.output.hits.hits -%}
+                  {%- assign process = hit._source.process -%}
+                  {%- assign started = process.start | default: hit._source['@timestamp'] -%}
+                  {%- assign when_ms = started | date: "%s%L" | plus: 0 -%}
+                  {%- if when_ms < anchor_ms -%}{%- assign pod_before = pod_before | plus: 1 -%}{%- else -%}{%- assign pod_after = pod_after | plus: 1 -%}{%- endif -%}
+                  {%- assign args = "" | split: "" -%}
+                  {%- assign process_args = process.args -%}
+                  {%- for value in process_args -%}
+                    {%- assign arg = value -%}
+                    {%- if arg == "" or arg contains " " or arg contains "\n" -%}
+                      {%- if arg contains '"' -%}{%- capture arg -%}'{{ value }}'{%- endcapture -%}{%- else -%}{%- capture arg -%}"{{ value }}"{%- endcapture -%}{%- endif -%}
+                    {%- endif -%}
+                    {%- assign args = args | push: arg -%}
+                  {%- endfor -%}
+                  {%- assign command = args | join: " " | default: process.executable | default: "?" | truncate: 200 -%}
+                  {%- assign uid = process.user.id | append: "" -%}
+                  {%- capture line -%}{{ started | date: "%H:%M:%S.%L", 0 }}  POD     pid {{ process.pid }}{% if process.parent.pid %} (parent {{ process.parent.pid }}){% endif %}, {% if uid == "0" %}root{% elsif uid == "" %}uid ?{% else %}uid {{ uid }}{% endif %}{% if process.interactive %}, tty{% endif %}{% if hit._source.container.name %}, {{ hit._source.container.name }}{% endif %}: {{ command }}{%- endcapture -%}
+                  {%- assign line = line | replace: "\r", " " | replace: "\n", " " | replace: "~~~", "~ ~ ~" -%}
+                  {%- assign cost = line.size | plus: 1 -%}
+                  {%- if cost > budget -%}{%- assign cut = cut | push: "pod processes" -%}{%- break -%}{%- endif -%}
+                  {%- assign budget = budget | minus: cost -%}
+                  {%- capture row_json -%}{"t":{{ when_ms }},"line":{{ line | json }}}{%- endcapture -%}
+                  {%- assign row = row_json | json_parse -%}
+                  {%- assign rows = rows | push: row -%}
+                {%- endfor -%}
+
+                {%- assign rows = rows | sort: "t" -%}
+                {%- assign lines = rows | map: "line" | join: "\n" -%}
+                {%- assign pod_total = steps.find_container_processes.output.hits.total.value | default: 0 -%}
+                {%- assign node_total = steps.find_node_activity.output.hits.total.value | default: 0 -%}
+                {%- assign new_ids = steps.find_node_identities.output.values -%}
+                {%- assign new_programs = steps.find_new_programs.output.values -%}
+
+                {%- comment -%}Report.{%- endcomment -%}
+                {%- assign md = "" | split: "" -%}
+                {%- capture line -%}**Before and after the container escape in `{{ target.namespace }}/{{ target.pod }}`**{%- endcapture -%}
+                {%- assign md = md | push: line | push: "" -%}
+                {%- capture line -%}- Escape alert: {{ target.anchor | date: "%Y-%m-%d %H:%M:%S.%L", 0 }} UTC{% if target.rule_name != "" %}, {{ target.rule_name | replace: "`", "'" | truncate: 300 }}{% endif %}{% if target.members.size > 1 %} ({{ target.members.size }} alerts in this run){% endif %}{%- endcapture -%}
+                {%- assign md = md | push: line -%}
+                {%- capture line -%}- Window: {{ consts.before_minutes }} minutes before to {{ consts.after_minutes }} minutes after{%- endcapture -%}
+                {%- assign md = md | push: line -%}
+                {%- capture line -%}- Node: {% if place.node != "" %}`{{ place.node }}` (from {{ place.node_source }}){% if place.host_ip != "" %}, IP `{{ place.host_ip }}`{% endif %}{% else %}unknown{% endif %}{%- endcapture -%}
+                {%- assign md = md | push: line -%}
+                {%- capture line -%}- Pod: {% if place.state_found %}reported from {{ place.first_seen | date: "%H:%M:%S", 0 }} to {{ place.last_seen | date: "%Y-%m-%d %H:%M:%S", 0 }} UTC by Kubernetes state metrics{% if place.containers.size > 0 %}, container{% if place.containers.size > 1 %}s{% endif %} `{{ place.containers | join: "`, `" }}`{% endif %}{% if place.restarts > 0 %}, {{ place.restarts }} restart{% if place.restarts != 1 %}s{% endif %}{% endif %}{% else %}not in Kubernetes state metrics{% endif %}{% if place.container_ids.size > 0 %}; container ID{% if place.container_ids.size > 1 %}s{% endif %} `{{ place.container_ids | join: "`, `" | slice: 0, 300 }}`{% endif %}{%- endcapture -%}
+                {%- assign md = md | push: line -%}
+                {%- capture line -%}- Created by: {% if created_by != "" %}{{ created_by }}{% else %}not found in the audit log in the {{ consts.baseline_hours }} hours before{% endif %}{%- endcapture -%}
+                {%- assign md = md | push: line -%}
+
+                {%- assign md = md | push: "" | push: "**Activity before and after the escape**" | push: "" | push: "| Source | Before | After |" | push: "| --- | --- | --- |" -%}
+                {%- capture line -%}| Kubernetes API calls on or from the pod | {{ api_before }} | {{ api_after }} |{%- endcapture -%}
+                {%- assign md = md | push: line -%}
+                {%- capture line -%}| Processes in the pod (Defend for Containers) | {{ pod_before }} | {{ pod_after }} |{%- endcapture -%}
+                {%- assign md = md | push: line -%}
+                {%- capture line -%}| Node events from the container's processes (Elastic Defend) | {{ node_before }} | {{ node_after }} |{%- endcapture -%}
+                {%- assign md = md | push: line -%}
+                {%- capture line -%}| Changes under watched node paths | {{ file_before }} | {{ file_after }} |{%- endcapture -%}
+                {%- assign md = md | push: line -%}
+                {%- capture line -%}| Node logins and su or sudo sessions | {{ login_before }} | {{ login_after }} |{%- endcapture -%}
+                {%- assign md = md | push: line -%}
+                {%- capture line -%}| Alerts on the pod or the node | {{ alert_before }} | {{ alert_after }} |{%- endcapture -%}
+                {%- assign md = md | push: line -%}
+                {%- capture line -%}| Identities new from the node IP | - | {{ new_ids.size | default: 0 }} |{%- endcapture -%}
+                {%- assign md = md | push: line -%}
+                {%- capture line -%}| Programs first run on the node | - | {{ new_programs.size | default: 0 }} |{%- endcapture -%}
+                {%- assign md = md | push: line -%}
+
+                {%- assign findings = "" | split: "" -%}
+                {%- if new_ids.size > 0 -%}
+                  {%- capture finding -%}- **New identities from the node IP:** {% for record in new_ids limit: 5 %}`{{ record[1] | replace: "`", "'" | truncate: 80 }}`{% unless forloop.last %}, {% endunless %}{% endfor %}{% if new_ids.size > 5 %}, and more{% endif %}. They called the API from `{{ place.host_ip }}` after the escape and not in the {{ consts.baseline_hours }} hours before. Check for stolen kubelet or workload credentials.{%- endcapture -%}
+                  {%- assign findings = findings | push: finding -%}
+                {%- endif -%}
+                {%- if new_programs.size > 0 -%}
+                  {%- capture finding -%}- **Programs first run on the node:** {% for record in new_programs limit: 5 %}`{{ record[1] | replace: "`", "'" | truncate: 80 }}`{% unless forloop.last %}, {% endunless %}{% endfor %}{% if new_programs.size > 5 %}, and more{% endif %}.{%- endcapture -%}
+                  {%- assign findings = findings | push: finding -%}
+                {%- endif -%}
+                {%- if file_after > 0 -%}
+                  {%- capture finding -%}- **Changes under watched node paths after the escape:** {{ file_after }}. See the `FILE` rows.{%- endcapture -%}
+                  {%- assign findings = findings | push: finding -%}
+                {%- endif -%}
+                {%- if login_after > 0 -%}
+                  {%- capture finding -%}- **Node logins after the escape:** {{ login_after }}. See the `LOGIN` rows.{%- endcapture -%}
+                  {%- assign findings = findings | push: finding -%}
+                {%- endif -%}
+                {%- if execs_after.size > 0 -%}
+                  {%- capture finding -%}- **Exec into the pod after the escape:** {{ execs_after | uniq | slice: 0, 5 | join: "; " }}{% if execs_after.size > 5 %}; and more{% endif %}.{%- endcapture -%}
+                  {%- assign findings = findings | push: finding -%}
+                {%- endif -%}
+                {%- if connections_after.size > 0 -%}
+                  {%- capture finding -%}- **Connections from the container's processes after the escape:** {{ connections_after | slice: 0, 8 | join: ", " }}{% if connections_after.size > 8 %}, and more{% endif %}.{%- endcapture -%}
+                  {%- assign findings = findings | push: finding -%}
+                {%- endif -%}
+                {%- assign md = md | push: "" | push: "**After the escape, look here first**" | push: "" -%}
+                {%- if findings.size > 0 -%}
+                  {%- assign md = md | concat: findings -%}
+                {%- else -%}
+                  {%- assign md = md | push: "- Nothing stands out after the escape in the sources that had data. Check the notes for sources with no data." -%}
+                {%- endif -%}
+
+                {%- capture line -%}**Timeline** (UTC, {{ day }}){%- endcapture -%}
+                {%- assign md = md | push: "" | push: line | push: "" | push: "~~~text" -%}
+                {%- assign md = md | push: lines | push: "~~~" | push: "" -%}
+                {%- assign md = md | push: "`API` is the Kubernetes audit log and `NEWID` an identity first seen from the node's IP after the escape. `POD` is a process in the pod from Defend for Containers. `NODE` is an event on the node from a process descending from the container's runc calls, `NEWBIN` a program first run on the node after the escape, and `FILE` a change under a watched node path, all from Elastic Defend. `LOGIN` is the node's auth log and `ALERT` a security alert on the pod, or a group of alerts elsewhere on the node. Defend for Containers and Elastic Defend report the same host PIDs: a `NODE` exec is left out when the `POD` row with its PID shows the same program, and kept when they differ, such as a wrapper like `nsenter` on the node and the program it ran in the pod." -%}
+
+                {%- assign notes = "" | split: "" -%}
+                {%- if place.node == "" -%}
+                  {%- assign notes = notes | push: "- **Node unknown.** The alerts carry no node and Kubernetes state metrics have none for this pod, so the node, file, login, and new-program sections are empty." -%}
+                {%- endif -%}
+                {%- if place.other_nodes.size > 1 -%}
+                  {%- capture note -%}- **More than one node.** The pod was seen on `{{ place.other_nodes | join: "`, `" }}`. Only `{{ place.node }}` was searched.{%- endcapture -%}
+                  {%- assign notes = notes | push: note -%}
+                {%- endif -%}
+                {%- if place.clusters.size > 1 -%}
+                  {%- capture note -%}- **More than one cluster.** Kubernetes state metrics for this namespace and pod come from `{{ place.clusters | join: "`, `" }}`. Audit logs do not name the cluster, so check which one the activity belongs to.{%- endcapture -%}
+                  {%- assign notes = notes | push: note -%}
+                {%- endif -%}
+                {%- assign failures = "" | split: "" -%}
+                {%- if steps.read_pod_state.error -%}{%- capture failure -%}Kubernetes state metrics: {{ steps.read_pod_state.error.message }}{%- endcapture -%}{%- assign failures = failures | push: failure -%}{%- endif -%}
+                {%- if steps.find_api_activity.error -%}{%- capture failure -%}audit log activity: {{ steps.find_api_activity.error.message }}{%- endcapture -%}{%- assign failures = failures | push: failure -%}{%- endif -%}
+                {%- if steps.find_node_identities.error -%}{%- capture failure -%}identities from the node IP: {{ steps.find_node_identities.error.message }}{%- endcapture -%}{%- assign failures = failures | push: failure -%}{%- endif -%}
+                {%- if steps.find_container_processes.error -%}{%- capture failure -%}pod processes: {{ steps.find_container_processes.error.message }}{%- endcapture -%}{%- assign failures = failures | push: failure -%}{%- endif -%}
+                {%- if steps.find_runc_calls.error -%}{%- capture failure -%}runc calls: {{ steps.find_runc_calls.error.message }}{%- endcapture -%}{%- assign failures = failures | push: failure -%}{%- endif -%}
+                {%- if steps.find_node_activity.error -%}{%- capture failure -%}node activity: {{ steps.find_node_activity.error.message }}{%- endcapture -%}{%- assign failures = failures | push: failure -%}{%- endif -%}
+                {%- if steps.find_new_programs.error -%}{%- capture failure -%}new programs: {{ steps.find_new_programs.error.message }}{%- endcapture -%}{%- assign failures = failures | push: failure -%}{%- endif -%}
+                {%- if steps.find_file_changes.error -%}{%- capture failure -%}file changes: {{ steps.find_file_changes.error.message }}{%- endcapture -%}{%- assign failures = failures | push: failure -%}{%- endif -%}
+                {%- if steps.find_node_logins.error -%}{%- capture failure -%}node logins: {{ steps.find_node_logins.error.message }}{%- endcapture -%}{%- assign failures = failures | push: failure -%}{%- endif -%}
+                {%- if steps.find_alerts.error -%}{%- capture failure -%}alerts: {{ steps.find_alerts.error.message }}{%- endcapture -%}{%- assign failures = failures | push: failure -%}{%- endif -%}
+                {%- for failure in failures -%}
+                  {%- capture note -%}- **Search failed**, {{ failure | strip_newlines | replace: "`", "'" | truncate: 300 }}{%- endcapture -%}
+                  {%- assign notes = notes | push: note -%}
+                {%- endfor -%}
+                {%- if steps.find_api_activity.output.values.size == 0 and steps.find_api_activity.error == nil -%}
+                  {%- capture note -%}- **No audit log activity** for this pod in `{{ consts.audit_index }}`. Audit logs may not be collected for this cluster.{%- endcapture -%}
+                  {%- assign notes = notes | push: note -%}
+                {%- endif -%}
+                {%- if place.host_ip == "" -%}
+                  {%- assign notes = notes | push: "- **Node IP unknown.** Kubernetes state metrics have no host IP for this pod, so identities new from the node's IP were not searched." -%}
+                {%- endif -%}
+                {%- if pod_total == 0 and steps.find_container_processes.error == nil -%}
+                  {%- capture note -%}- **No processes in the pod** in `{{ consts.runtime_index }}`. Check that Defend for Containers runs on the pod's node.{%- endcapture -%}
+                  {%- assign notes = notes | push: note -%}
+                {%- endif -%}
+                {%- if place.has_containers == "yes" and steps.plan_node_lookup.output.has_ids != "yes" and steps.find_runc_calls.error == nil -%}
+                  {%- capture note -%}- **No runc calls for the container on the node.** Without Elastic Defend on `{{ place.node }}`, the `NODE` rows are missing.{%- endcapture -%}
+                  {%- assign notes = notes | push: note -%}
+                {%- elsif place.has_containers != "yes" and place.node != "" -%}
+                  {%- assign notes = notes | push: "- **No container ID.** Neither the alerts nor Kubernetes state metrics give one, so what the container's processes did on the node was not searched." -%}
+                {%- endif -%}
+                {%- if steps.plan_node_lookup.output.count >= consts.max_runc_ids -%}
+                  {%- capture note -%}- **runc calls capped** at {{ consts.max_runc_ids }} process IDs. Processes descending from the others are missing. Raise `max_runc_ids` in consts.{%- endcapture -%}
+                  {%- assign notes = notes | push: note -%}
+                {%- endif -%}
+                {%- assign pod_shown = pod_before | plus: pod_after -%}
+                {%- assign node_shown = node_before | plus: node_after -%}
+                {%- if pod_total > pod_shown -%}
+                  {%- capture note -%}- **Pod processes truncated.** Showing the {{ pod_shown }} closest to the escape, of {{ pod_total }} in the window.{%- endcapture -%}
+                  {%- assign notes = notes | push: note -%}
+                {%- endif -%}
+                {%- if node_total > node_shown -%}
+                  {%- capture note -%}- **Node events truncated.** Showing the {{ node_shown }} closest to the escape, of {{ node_total }} in the window.{%- endcapture -%}
+                  {%- assign notes = notes | push: note -%}
+                {%- endif -%}
+                {%- if cut.size > 0 -%}
+                  {%- capture note -%}- **Timeline cut to fit the case.** Rows left out from: {{ cut | uniq | join: ", " }}. The counts above only include the rows shown.{%- endcapture -%}
+                  {%- assign notes = notes | push: note -%}
+                {%- endif -%}
+                {%- capture note -%}- **Coverage.** `NODE` rows follow process.Ext.ancestry, which holds only the nearest parents, so deep descendants of the container's processes are missed. A release_agent or notify_on_release payload runs outside the container's process tree; look for it in `NEWBIN` and `FILE`.{%- endcapture -%}
+                {%- assign notes = notes | push: note -%}
+                {%- assign md = md | push: "" | push: "**Notes**" | push: "" | concat: notes -%}
+                {{ md | join: "\n" }}
+
+          # ES|QL queries for Discover with this escape's values filled in, to
+          # look past the report's row limits. Values are written as JSON
+          # strings, which are valid ES|QL string literals, and the code is
+          # fenced with tildes, so names cannot break out of it.
+          - name: build_queries
+            type: data.set
+            with:
+              text: |
+                {%- assign target = foreach.item -%}
+                {%- assign place = steps.resolve_target.output -%}
+                {%- assign at = target.anchor | json -%}
+                {%- assign ns = target.namespace | json -%}
+                {%- assign pod = target.pod | json -%}
+                {%- assign node = place.node | json -%}
+                {%- assign space = workflow.spaceId | default: "default" -%}
+                {%- assign alerts_index = ".alerts-security.alerts-" | append: space -%}
+                {%- assign late_minutes = consts.after_minutes | plus: 10 -%}
+                {%- assign anchor_s = target.anchor | date: "%s" | plus: 0 -%}
+                {%- assign picker_from = consts.baseline_hours | times: -3600 | plus: anchor_s | date: "%Y-%m-%d %H:%M", 0 -%}
+                {%- assign picker_to = late_minutes | plus: 1 | times: 60 | plus: anchor_s | date: "%Y-%m-%d %H:%M", 0 -%}
+                {%- assign ids = steps.find_runc_calls.output.aggregations.ids.buckets | map: "key" -%}
+                {%- assign id_count = ids.size | default: 0 -%}
+                {%- assign max_query_ids = consts.max_query_ids | plus: 0 -%}
+                {%- assign md = "" | split: "" -%}
+
+                {%- capture line -%}**Discover queries for the escape alert at {{ target.anchor | date: "%Y-%m-%d %H:%M:%S", 0 }} UTC in `{{ target.namespace }}/{{ target.pod }}`**{%- endcapture -%}
+                {%- assign md = md | push: line | push: "" -%}
+                {%- capture line -%}Paste a query into Discover in ES|QL mode. Discover also filters ES|QL results by its time picker, so set it to at least {{ picker_from }} to {{ picker_to }} UTC. ES|QL lists `process.args` sorted, not in the order they were given.{%- endcapture -%}
+                {%- assign md = md | push: line -%}
+
+                {%- capture query -%}
+                SET unmapped_fields="nullify";
+                FROM {{ consts.audit_index }}, {{ consts.runtime_index }}, {{ alerts_index }}
+                | WHERE @timestamp >= TO_DATETIME({{ at }}) - {{ consts.baseline_hours }} hours AND @timestamp <= TO_DATETIME({{ at }}) + {{ late_minutes }} minutes
+                | EVAL source = CASE(kibana.alert.uuid IS NOT NULL, "ALERT", kubernetes.audit.stage IS NOT NULL, "API", "POD")
+                | WHERE (source == "API" AND kubernetes.audit.stage == "ResponseComplete" AND (
+                          (kubernetes.audit.objectRef.resource == "pods" AND kubernetes.audit.objectRef.namespace == {{ ns }} AND kubernetes.audit.objectRef.name == {{ pod }}
+                            AND (kubernetes.audit.objectRef.subresource IN ("exec", "attach", "ephemeralcontainers", "portforward")
+                              OR (kubernetes.audit.objectRef.subresource IS NULL AND kubernetes.audit.verb IN ("create", "update", "patch", "delete"))))
+                          OR (`kubernetes.audit.user.extra.authentication.kubernetes.io/pod-name` == {{ pod }}
+                            AND STARTS_WITH(kubernetes.audit.user.username, CONCAT("system:serviceaccount:", {{ ns }}, ":")))))
+                     OR (source == "POD" AND orchestrator.namespace == {{ ns }} AND orchestrator.resource.name == {{ pod }} AND event.action : "exec")
+                     OR (source == "ALERT" AND ((orchestrator.namespace == {{ ns }} AND orchestrator.resource.name == {{ pod }}){% if place.node != "" %} OR host.name == {{ node }}{% endif %}))
+                | EVAL time = COALESCE(kibana.alert.original_time, process.start, kubernetes.audit.requestReceivedTimestamp, @timestamp),
+                       phase = CASE(time < TO_DATETIME({{ at }}), "before", "after"),
+                       created = COALESCE(source == "API" AND kubernetes.audit.objectRef.resource == "pods" AND kubernetes.audit.verb == "create" AND kubernetes.audit.objectRef.subresource IS NULL, false),
+                       exec_query = CASE(kubernetes.audit.objectRef.subresource == "exec", SUBSTRING(kubernetes.audit.requestURI, LOCATE(kubernetes.audit.requestURI, "?") + 1)),
+                       exec_command = TRIM(URL_DECODE(REPLACE(REPLACE(REPLACE(exec_query, "(^|&)(container|stdin|stdout|stderr|tty)=[^&]*", ""), "&?command=", " "), "\\+", "%20"))),
+                       summary = CASE(
+                         source == "ALERT", CONCAT(COALESCE(kibana.alert.severity, "?"), ": ", COALESCE(kibana.alert.rule.name, "?"), " (", COALESCE(orchestrator.resource.name, host.name, "?"), ")"),
+                         source == "API", CONCAT(COALESCE(kubernetes.audit.verb, "?"), " ", COALESCE(kubernetes.audit.objectRef.resource, "?"), COALESCE(CONCAT("/", kubernetes.audit.objectRef.subresource), ""), COALESCE(CONCAT(": ", exec_command), ""), " -> ", COALESCE(TO_STRING(kubernetes.audit.responseStatus.code), "?")),
+                         CONCAT("pid ", COALESCE(TO_STRING(process.pid), "?"), " ", COALESCE(process.name, "?"), " [args: ", COALESCE(MV_CONCAT(process.args, " | "), ""), "]")),
+                       actor = CASE(source == "API", kubernetes.audit.user.username, source == "POD", CONCAT("uid ", COALESCE(TO_STRING(process.user.id), "?")), ""),
+                       from_ip = COALESCE(MV_FIRST(kubernetes.audit.sourceIPs), "")
+                | WHERE created OR (time >= TO_DATETIME({{ at }}) - {{ consts.before_minutes }} minutes AND time <= TO_DATETIME({{ at }}) + {{ consts.after_minutes }} minutes)
+                | KEEP time, phase, source, summary, actor, from_ip
+                | SORT time ASC
+                | LIMIT 1000
+                {%- endcapture -%}
+                {%- assign md = md | push: "" | push: "**1. Pod timeline.** Kubernetes API calls on the pod and from its service account, processes in the pod, and alerts on the pod or the node. A service account call whose `from_ip` is not the pod's IP points to a stolen token." | push: "" | push: "~~~esql" | push: query | push: "~~~" -%}
+
+                {%- if place.node == "" -%}
+                  {%- assign md = md | push: "" | push: "_The node is unknown, so there are no queries for the node._" -%}
+                {%- else -%}
+                  {%- assign node_events = consts.endpoint_process_index | append: ", " | append: consts.endpoint_file_index | append: ", " | append: consts.endpoint_network_index -%}
+                  {%- capture node_tail -%}
+                | EVAL phase = CASE(@timestamp < TO_DATETIME({{ at }}), "before", "after"),
+                       summary = CASE(
+                         event.category == "file", CONCAT(COALESCE(process.name, "?"), " ", COALESCE(MV_FIRST(event.action), "?"), " ", COALESCE(file.path, "?")),
+                         event.category == "network", CONCAT(COALESCE(process.name, "?"), " -> ", COALESCE(TO_STRING(destination.ip), "?"), ":", COALESCE(TO_STRING(destination.port), "?")),
+                         CONCAT("exec ", COALESCE(process.command_line, process.name, "?")))
+                | KEEP @timestamp, phase, process.pid, summary, process.parent.name, user.name, process.entity_id
+                | SORT @timestamp ASC
+                | LIMIT 1000
+                  {%- endcapture -%}
+                  {%- capture node_filter -%}
+                  AND COALESCE(process.name, "") != "runc"
+                  AND (event.action : "exec" OR event.category == "file" OR event.action IN ("connection_attempted", "connection_accepted"))
+                  {%- endcapture -%}
+                  {%- if id_count > 0 and id_count <= max_query_ids -%}
+                    {%- capture kql_ids -%}{% for id in ids %}\"{{ id }}\"{% unless forloop.last %} or {% endunless %}{% endfor %}{%- endcapture -%}
+                    {%- capture query -%}
+                SET unmapped_fields="nullify";
+                FROM {{ node_events }}
+                | WHERE @timestamp >= TO_DATETIME({{ at }}) - {{ consts.before_minutes }} minutes AND @timestamp <= TO_DATETIME({{ at }}) + {{ consts.after_minutes }} minutes
+                  AND host.name == {{ node }}
+                  AND KQL("process.entity_id:({{ kql_ids }}) or process.Ext.ancestry:({{ kql_ids }})")
+                  {{ node_filter }}
+                {{ node_tail }}
+                    {%- endcapture -%}
+                    {%- capture line -%}**2. What the container's processes did on the node.** Processes, file changes, and connections on `{{ place.node }}` descending from the container's {{ id_count }} runc calls.{%- endcapture -%}
+                    {%- assign md = md | push: "" | push: line | push: "" | push: "~~~esql" | push: query | push: "~~~" -%}
+                  {%- elsif id_count > max_query_ids -%}
+                    {%- capture query -%}
+                SET unmapped_fields="nullify";
+                FROM {{ consts.endpoint_process_index }}
+                | WHERE @timestamp >= TO_DATETIME({{ at }}) - {{ consts.baseline_hours }} hours AND @timestamp <= TO_DATETIME({{ at }}) + {{ consts.after_minutes }} minutes
+                  AND host.name == {{ node }} AND process.name == "runc" AND (event.action : "fork" OR event.action : "exec")
+                  AND ({% for id in place.container_ids %}process.args : {{ id | json }}{% unless forloop.last %} OR {% endunless %}{% endfor %})
+                  AND (@timestamp >= TO_DATETIME({{ at }}) - {{ consts.before_minutes }} minutes OR process.args : "create" OR process.args : "run")
+                | STATS runc_calls = COUNT(*), ids = VALUES(process.entity_id)
+                | EVAL kql_ids = CONCAT("\\\"", MV_CONCAT(ids, "\\\" or \\\""), "\\\"")
+                | KEEP runc_calls, kql_ids
+                    {%- endcapture -%}
+                    {%- capture line -%}**2. What the container's processes did on the node.** The container has {{ id_count }} runc calls on `{{ place.node }}`, too many to list here. First run this query and copy `kql_ids`:{%- endcapture -%}
+                    {%- assign md = md | push: "" | push: line | push: "" | push: "~~~esql" | push: query | push: "~~~" -%}
+                    {%- capture query -%}
+                SET unmapped_fields="nullify";
+                FROM {{ node_events }}
+                | WHERE @timestamp >= TO_DATETIME({{ at }}) - {{ consts.before_minutes }} minutes AND @timestamp <= TO_DATETIME({{ at }}) + {{ consts.after_minutes }} minutes
+                  AND host.name == {{ node }}
+                  AND KQL("process.entity_id:(<kql_ids>) or process.Ext.ancestry:(<kql_ids>)")
+                  {{ node_filter }}
+                {{ node_tail }}
+                    {%- endcapture -%}
+                    {%- assign md = md | push: "" | push: "Then paste it in both places marked `<kql_ids>`:" | push: "" | push: "~~~esql" | push: query | push: "~~~" -%}
+                  {%- else -%}
+                    {%- assign md = md | push: "" | push: "_No runc calls for the container were found on the node, so there is no query for what its processes did there._" -%}
+                  {%- endif -%}
+
+                  {%- capture query -%}
+                SET unmapped_fields="nullify";
+                FROM {{ consts.endpoint_file_index }}, {{ consts.auth_index }}
+                | WHERE @timestamp >= TO_DATETIME({{ at }}) - {{ consts.before_minutes }} minutes AND @timestamp <= TO_DATETIME({{ at }}) + {{ consts.after_minutes }} minutes
+                  AND host.name == {{ node }}
+                  AND ((event.category == "file" AND event.action IN ("creation", "modification", "rename", "deletion", "overwrite")
+                      AND ({% for path in consts.watched_paths %}STARTS_WITH(file.path, {{ path | json }}){% unless forloop.last %} OR {% endunless %}{% endfor %}))
+                    OR (event.action == "ssh_login" AND event.outcome == "success")
+                    OR (process.name IN ("su", "sudo") AND event.action == "logged-on")
+                    OR system.auth.sudo.command IS NOT NULL)
+                | EVAL phase = CASE(@timestamp < TO_DATETIME({{ at }}), "before", "after"),
+                       source = CASE(event.category == "file", "FILE", "LOGIN"),
+                       summary = CASE(source == "FILE", CONCAT(event.action, " ", file.path, " by ", COALESCE(process.executable, process.name, "?"), " (pid ", COALESCE(TO_STRING(process.pid), "?"), ")"),
+                                      CONCAT(COALESCE(process.name, "?"), COALESCE(CONCAT(" from ", TO_STRING(source.ip)), ""), ": ", COALESCE(system.auth.sudo.command, message, "")))
+                | KEEP @timestamp, phase, source, summary, user.name
+                | SORT @timestamp ASC
+                | LIMIT 1000
+                  {%- endcapture -%}
+                  {%- assign md = md | push: "" | push: "**3. Node file changes and logins.** Changes under the watched node paths from any process, SSH logins, and su or sudo sessions. Query 6 shows which process started a PID listed here." | push: "" | push: "~~~esql" | push: query | push: "~~~" -%}
+
+                  {%- capture query -%}
+                SET unmapped_fields="nullify";
+                FROM {{ consts.endpoint_process_index }}
+                | WHERE @timestamp >= TO_DATETIME({{ at }}) - {{ consts.baseline_hours }} hours AND @timestamp <= TO_DATETIME({{ at }}) + {{ consts.after_minutes }} minutes
+                  AND host.name == {{ node }} AND event.action : "exec"
+                | EVAL after = @timestamp >= TO_DATETIME({{ at }})
+                | STATS runs_before = COUNT(*) WHERE NOT after, runs_after = COUNT(*) WHERE after, first_after = MIN(@timestamp) WHERE after,
+                        users = VALUES(user.name) WHERE after, parents = VALUES(process.parent.name) WHERE after, commands = VALUES(process.command_line) WHERE after
+                  BY executable = COALESCE(process.executable, process.name, "unknown")
+                | WHERE runs_before == 0 AND runs_after > 0
+                | EVAL command = MV_FIRST(commands)
+                | KEEP first_after, executable, runs_after, users, parents, command
+                | SORT first_after ASC
+                  {%- endcapture -%}
+                  {%- capture line -%}**4. Programs first run on the node after the escape**, from any parent, and not in the {{ consts.baseline_hours }} hours before. A release_agent or notify_on_release payload shows up here.{%- endcapture -%}
+                  {%- assign md = md | push: "" | push: line | push: "" | push: "~~~esql" | push: query | push: "~~~" -%}
+
+                  {%- if place.host_ip != "" -%}
+                    {%- capture query -%}
+                SET unmapped_fields="nullify";
+                FROM {{ consts.audit_index }}
+                | WHERE @timestamp >= TO_DATETIME({{ at }}) - {{ consts.baseline_hours }} hours AND @timestamp <= TO_DATETIME({{ at }}) + {{ consts.after_minutes }} minutes
+                  AND kubernetes.audit.stage == "ResponseComplete" AND kubernetes.audit.sourceIPs : {{ place.host_ip | json }}
+                  AND NOT STARTS_WITH(COALESCE(kubernetes.audit.user.username, ""), "system:node:")
+                | EVAL received = COALESCE(kubernetes.audit.requestReceivedTimestamp, @timestamp), after = received >= TO_DATETIME({{ at }}),
+                       action = CONCAT(COALESCE(kubernetes.audit.verb, "?"), " ", COALESCE(kubernetes.audit.objectRef.resource, "?"))
+                | STATS calls_before = COUNT(*) WHERE NOT after, calls_after = COUNT(*) WHERE after, first_after = MIN(received) WHERE after,
+                        actions = VALUES(action) WHERE after,
+                        denied = COUNT(*) WHERE after AND `kubernetes.audit.annotations.authorization_k8s_io/decision` == "forbid"
+                  BY user = COALESCE(kubernetes.audit.user.username, "unknown"), client = COALESCE(user_agent.original, "unknown")
+                | WHERE calls_before == 0 AND calls_after > 0
+                | SORT first_after ASC
+                    {%- endcapture -%}
+                    {%- capture line -%}**5. Identities first calling the Kubernetes API from the node's IP** (`{{ place.host_ip }}`) after the escape, such as stolen kubelet or workload credentials.{%- endcapture -%}
+                    {%- assign md = md | push: "" | push: line | push: "" | push: "~~~esql" | push: query | push: "~~~" -%}
+                  {%- else -%}
+                    {%- assign md = md | push: "" | push: "_The node's IP is unknown, so there is no query for identities calling the API from it._" -%}
+                  {%- endif -%}
+
+                  {%- capture query -%}
+                SET unmapped_fields="nullify";
+                FROM {{ consts.endpoint_process_index }}
+                | WHERE @timestamp >= TO_DATETIME({{ at }}) - {{ consts.baseline_hours }} hours AND @timestamp <= TO_DATETIME({{ at }}) + {{ consts.after_minutes }} minutes
+                  AND host.name == {{ node }} AND process.pid == <pid>
+                | KEEP @timestamp, event.action, process.command_line, process.parent.pid, process.parent.command_line, user.name, process.entity_id, process.Ext.ancestry
+                | SORT @timestamp ASC
+                  {%- endcapture -%}
+                  {%- assign md = md | push: "" | push: "**6. Which process started a PID.** Replace `<pid>` with a PID from the queries above. Search `process.entity_id` for the IDs in `process.Ext.ancestry` to go further up." | push: "" | push: "~~~esql" | push: query | push: "~~~" -%}
+                {%- endif -%}
+                {{ md | join: "\n" }}
+
+          - name: log_report
+            type: console
+            with:
+              message: |-
+                {{ steps.build_report.output.text }}
+
+                {{ steps.build_queries.output.text }}
+
+          # Manual runs have no alert to open a case for, so they only log.
+          - name: check_alert
+            type: if
+            condition: "${{ foreach.item.source != 'manual' }}"
+            steps:
+              # The alerts of this run and the pod's alerts in the window, and
+              # the severity for the case: at least high, higher when an alert
+              # is critical.
+              - name: plan_case
+                type: data.parseJson
+                source: |
+                  {%- assign top_level = "high" -%}
+                  {%- assign refs = "" | split: "" -%}
+                  {%- assign ids = "" | split: "" -%}
+                  {%- assign omitted = 0 -%}
+                  {%- assign max_case_alerts = consts.max_case_alerts | plus: 0 -%}
+                  {%- for member in foreach.item.members -%}
+                    {%- unless ids contains member.alert_id -%}
+                      {%- assign ids = ids | push: member.alert_id -%}
+                      {%- if refs.size < max_case_alerts -%}
+                        {%- assign refs = refs | push: member.alert_ref -%}
+                      {%- else -%}
+                        {%- assign omitted = omitted | plus: 1 -%}
+                      {%- endif -%}
+                    {%- endunless -%}
+                    {%- if member.severity == "critical" -%}{%- assign top_level = "critical" -%}{%- endif -%}
+                  {%- endfor -%}
+                  {%- for hit in steps.find_alerts.output.hits.hits -%}
+                    {%- assign alert_namespace = hit.fields['orchestrator.namespace'] | first | default: "" -%}
+                    {%- assign alert_pod = hit.fields['orchestrator.resource.name'] | first | default: "" -%}
+                    {%- if alert_namespace == foreach.item.namespace and alert_pod == foreach.item.pod -%}
+                      {%- unless ids contains hit._id -%}
+                        {%- assign ids = ids | push: hit._id -%}
+                        {%- if refs.size < max_case_alerts -%}
+                          {%- capture ref_json -%}{"alertId":{{ hit._id | json }},"index":{{ hit._index | json }},"rule":{"id":{{ hit.fields['kibana.alert.rule.uuid'] | first | default: "" | json }},"name":{{ hit.fields['kibana.alert.rule.name'] | first | default: "" | json }}}}{%- endcapture -%}
+                          {%- assign ref = ref_json | json_parse -%}
+                          {%- assign refs = refs | push: ref -%}
+                        {%- else -%}
+                          {%- assign omitted = omitted | plus: 1 -%}
+                        {%- endif -%}
+                      {%- endunless -%}
+                      {%- assign severity = hit.fields['kibana.alert.severity'] | first -%}
+                      {%- if severity == "critical" -%}{%- assign top_level = "critical" -%}{%- endif -%}
+                    {%- endif -%}
+                  {%- endfor -%}
+                  {%- assign escape_time = foreach.item.anchor | date: "%Y-%m-%d %H:%M:%S", 0 -%}
+                  {%- capture description -%}
+                  {{ steps.build_report.output.text | truncate: 28500, " (truncated to fit the case size limit)" }}
+
+                  _Opened by the Kubernetes Container Escape Response workflow for the escape alert at {{ escape_time }} UTC. Later runs, and the Kubernetes Pod Exec Runtime Timeline workflow, add to this case as comments._
+                  {%- if omitted > 0 %}
+
+                  _{{ omitted }} more alert(s) on this pod were not attached. A case accepts at most {{ max_case_alerts }} alerts at once._
+                  {%- endif %}
+                  {%- endcapture -%}
+                  {%- capture comment -%}
+                  _Before-and-after report for the escape alert at {{ escape_time }} UTC, from the Kubernetes Container Escape Response workflow._
+
+                  {{ steps.build_report.output.text | truncate: 28500, " (truncated to fit the case size limit)" }}
+                  {%- if omitted > 0 %}
+
+                  _{{ omitted }} more alert(s) on this pod were not attached. A case accepts at most {{ max_case_alerts }} alerts at once._
+                  {%- endif %}
+                  {%- endcapture -%}
+                  {"alerts": {{ refs | json }}, "severity": {{ top_level | json }}, "description": {{ description | strip | json }}, "comment": {{ comment | strip | json }}}
+
+              # One case per pod, found by an exact tag match: a title search
+              # would also match longer pod names.
+              - name: find_open_case
+                type: cases.findCases
+                with:
+                  owner: [securitySolution]
+                  status: [open, in-progress]
+                  tags:
+                    - "{{ foreach.item.case_tag }}"
+                  page: 1
+                  perPage: 1
+                  sortField: createdAt
+                  sortOrder: desc
+
+              - name: decide_case_action
+                type: data.set
+                with:
+                  action: "{% if steps.find_open_case.output.cases.size > 0 %}update{% else %}create{% endif %}"
+
+              - name: check_open_case
+                type: if
+                condition: "${{ steps.decide_case_action.output.action == 'update' }}"
+                steps:
+                  - name: get_case_attachments
+                    type: cases.getAllAttachments
+                    with:
+                      case_id: "{{ steps.find_open_case.output.cases[0].id }}"
+
+                  # The case already has the alerts attached by earlier runs.
+                  # The severity is raised to match but never lowered.
+                  - name: select_new_alerts
+                    type: data.parseJson
+                    source: |
+                      {%- assign levels = "low,medium,high,critical" | split: "," -%}
+                      {%- assign current_rank = 0 -%}
+                      {%- assign planned_rank = 0 -%}
+                      {%- for level in levels -%}
+                        {%- if level == steps.find_open_case.output.cases[0].severity -%}{%- assign current_rank = forloop.index0 -%}{%- endif -%}
+                        {%- if level == steps.plan_case.output.severity -%}{%- assign planned_rank = forloop.index0 -%}{%- endif -%}
+                      {%- endfor -%}
+                      {%- assign attached = "" | split: "" -%}
+                      {%- for attachment in steps.get_case_attachments.output.attachments -%}
+                        {%- if attachment.type == "alert" -%}
+                          {%- for id in attachment.alertId -%}{%- assign attached = attached | push: id -%}{%- endfor -%}
+                        {%- endif -%}
+                      {%- endfor -%}
+                      {%- assign fresh = "" | split: "" -%}
+                      {%- for ref in steps.plan_case.output.alerts -%}
+                        {%- unless attached contains ref.alertId -%}{%- assign fresh = fresh | push: ref -%}{%- endunless -%}
+                      {%- endfor -%}
+                      {"count": {{ fresh.size }}, "alerts": {{ fresh | json }}, "raise_severity": {% if planned_rank > current_rank %}true{% else %}false{% endif %}}
+
+                  # A comment, not the description: the case also holds the
+                  # exec session timelines and earlier reports.
+                  - name: add_report_to_case
+                    type: cases.addComment
+                    with:
+                      case_id: "{{ steps.find_open_case.output.cases[0].id }}"
+                      comment: "{{ steps.plan_case.output.comment }}"
+
+                  - name: add_queries_to_case
+                    type: cases.addComment
+                    with:
+                      case_id: "{{ steps.find_open_case.output.cases[0].id }}"
+                      comment: "{{ steps.build_queries.output.text | truncate: 29500, ' (truncated to fit the case size limit)' }}"
+
+                  - name: check_severity
+                    type: if
+                    condition: "${{ steps.select_new_alerts.output.raise_severity == true }}"
+                    steps:
+                      - name: raise_case_severity
+                        type: cases.setSeverity
+                        with:
+                          case_id: "{{ steps.find_open_case.output.cases[0].id }}"
+                          severity: "{{ steps.plan_case.output.severity }}"
+
+                  - name: check_new_alerts
+                    type: if
+                    condition: "${{ steps.select_new_alerts.output.count > 0 }}"
+                    steps:
+                      - name: attach_new_alerts
+                        type: cases.addAlerts
+                        with:
+                          case_id: "{{ steps.find_open_case.output.cases[0].id }}"
+                          alerts: "${{ steps.select_new_alerts.output.alerts }}"
+                else:
+                  # syncAlerts is off so closing the case doesn't close the alerts.
+                  - name: create_case
+                    type: cases.createCase
+                    with:
+                      title: "{{ foreach.item.case_title }}"
+                      description: "{{ steps.plan_case.output.description }}"
+                      owner: securitySolution
+                      severity: "{{ steps.plan_case.output.severity }}"
+                      tags:
+                        - kubernetes
+                        - container-escape
+                        - "{{ foreach.item.case_tag }}"
+                      settings:
+                        syncAlerts: false
+
+                  - name: add_queries_to_new_case
+                    type: cases.addComment
+                    with:
+                      case_id: "{{ steps.create_case.output.case.id }}"
+                      comment: "{{ steps.build_queries.output.text | truncate: 29500, ' (truncated to fit the case size limit)' }}"
+
+                  - name: attach_alerts
+                    type: cases.addAlerts
+                    with:
+                      case_id: "{{ steps.create_case.output.case.id }}"
+                      alerts: "${{ steps.plan_case.output.alerts }}"
+
+              - name: log_case_result
+                type: console
+                with:
+                  message: >-
+                    {{ foreach.item.namespace }}/{{ foreach.item.pod }}:
+                    {% if steps.decide_case_action.output.action == 'update' %}added the report to case
+                    {{ steps.find_open_case.output.cases[0].id }} and attached
+                    {{ steps.select_new_alerts.output.count }} new alert(s){% else %}opened case
+                    {{ steps.create_case.output.case.id }} with
+                    {{ steps.plan_case.output.alerts | size }} alert(s){% endif %}
+                    (case tag {{ foreach.item.case_tag }}).
+        else:
+          - name: log_skipped_alert
+            type: console
+            with:
+              message: "Skipped alert {{ foreach.item.alert_id }}: {{ foreach.item.skip_reason }}."
+
+  # Pods past max_targets were not investigated. Failing after the others had
+  # their turn makes that visible.
+  - name: check_dropped
+    type: if
+    condition: "${{ steps.build_targets.output.dropped > 0 }}"
+    steps:
+      - name: fail_dropped
+        type: workflow.fail
+        with:
+          message: >-
+            {{ steps.build_targets.output.dropped }} more pod(s) alerted in this
+            run than max_targets ({{ consts.max_targets }}) allows. They were
+            not investigated.
