@@ -8,9 +8,12 @@ template-metadata:
     proving the login is present in a complete direct outside-collaborator
     inventory, and obtaining explicit analyst approval. The workflow refreshes
     that inventory immediately before one removal request and verifies absence
-    afterward. Removing access to a private repository may cause GitHub to
-    delete the collaborator's private forks. The GitHub HTTP connector requires
-    a fine-grained personal access token with repository Administration: write
+    afterward. GitHub may also delete the collaborator's private forks,
+    unassign the collaborator from issues, remove their repository star, and
+    remove associated organization-project access. The removal affects only
+    this repository. Pending repository invitations are outside this workflow's
+    scope and are not inspected or revoked. The GitHub HTTP connector requires a
+    fine-grained personal access token with repository Administration: write
     permission that remains valid for the workflow's full run. GitHub's
     collaborator inventory and removal APIs are name-addressed, so the workflow
     rechecks the repository ID around those calls but cannot eliminate the
@@ -44,10 +47,13 @@ description: |
   sends exactly one removal request, and verifies that the user ID is absent
   from a complete follow-up inventory.
 
-  Removing access to a private repository may cause GitHub to delete the
-  collaborator's private forks. This workflow does not itself call a fork,
-  issue, pull-request, or package API. Any unreadable, non-array, malformed,
-  ambiguous, or exactly 100-item inventory fails closed.
+  GitHub may also delete the collaborator's private forks, unassign the
+  collaborator from issues, remove their repository star, and remove associated
+  organization-project access. The removal affects only this repository; access
+  to other organization repositories remains unchanged. Pending repository
+  invitations are outside this workflow's scope and are not inspected or
+  revoked. Any unreadable, non-array, malformed, ambiguous, or exactly 100-item
+  inventory fails closed.
 
   GitHub does not provide repository-ID-addressed collaborator inventory or
   removal endpoints. The workflow rechecks that the owner/repository path still
@@ -378,11 +384,14 @@ steps:
                 - Permissions: {{ steps.classify_review_read.output.matched.permissions | json }}
                 - Outside collaborators returned: {{ steps.classify_review_read.output.result_count }}
 
-                WARNING: Removing access to a private repository may cause
-                GitHub to delete the collaborator's private forks. This workflow
-                does not itself call a fork, issue, pull-request, or package
-                API. Fresh repository and user identity checks will run after
-                approval and before the single DELETE.
+                WARNING: GitHub may delete the collaborator's private forks,
+                unassign the collaborator from issues, remove their repository
+                star, and remove associated organization-project access. This
+                removal affects only this repository; access to other
+                organization repositories remains unchanged. Pending repository
+                invitations are not inspected or revoked. Fresh repository and
+                user identity checks will run after approval and before the
+                single DELETE.
               schema:
                 type: object
                 properties:
@@ -806,7 +815,7 @@ steps:
                             Outside collaborators immediately before removal: {{ steps.classify_fresh_read.output.result_count }}.
                             Responder: {{ steps.request_approval.output.respondedBy }}.
                             Notes: {{ steps.request_approval.output.response.notes | default: '(none)' }}.
-                            Caveat: removing access to a private repository may cause GitHub to delete the collaborator's private forks. This workflow did not itself call a fork, issue, pull-request, or package API.
+                            Side effects: GitHub may delete the collaborator's private forks, unassign the collaborator from issues, remove their repository star, and remove associated organization-project access. The removal affected only this repository; access to other organization repositories was unchanged. Pending repository invitations were not inspected or revoked.
                     else:
                       - name: handle_verification_identity_failure
                         type: if
@@ -916,6 +925,7 @@ steps:
                             Approved user ID: {{ steps.classify_review_read.output.matched.user_id }}.
                             Responder: {{ steps.request_approval.output.respondedBy }}.
                             Notes: {{ steps.request_approval.output.response.notes | default: '(none)' }}.
+                            Caveat: pending repository invitations are not included in the outside-collaborator inventory and were not inspected or revoked.
                     else:
                       - name: log_fresh_read_error
                         type: console
@@ -965,6 +975,7 @@ steps:
                     Outcome: no_change; a complete outside-collaborator inventory did not contain the requested login, so no approval was requested and no DELETE request was made.
                     Repository: {{ steps.validate_path_segments.output.owner }}/{{ steps.validate_path_segments.output.repository }}.
                     Username: {{ steps.validate_path_segments.output.username }}.
+                    Caveat: pending repository invitations are not included in this inventory and were not inspected or revoked; an outstanding invitation may still be accepted later.
             else:
               - name: log_review_read_error
                 type: console
