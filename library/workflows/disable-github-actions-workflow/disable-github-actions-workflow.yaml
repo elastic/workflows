@@ -1,0 +1,525 @@
+template-metadata:
+  slug: disable-github-actions-workflow
+  version: "1.0.0"
+  availability: ">=9.7.0"
+  name: "Disable GitHub Actions Workflow"
+  description: >-
+    Disable one GitHub Actions workflow by its immutable numeric workflow ID.
+    Validates repository path segments and the workflow ID, reads and presents
+    the current workflow with its repository-wide blast radius, requires
+    explicit analyst approval, refreshes the workflow immediately before one
+    non-retried disable request, and verifies that GitHub reports the state as
+    disabled_manually. Workflows already in a known non-active state
+    (`disabled_manually`, `disabled_inactivity`, `disabled_fork`, or `deleted`)
+    are reported as no-ops. The HTTP connector must use a fine-grained personal
+    access token whose single resource owner owns the target repositories, with
+    repository Actions: write permission. For organization repositories, the
+    token holder must be an organization member rather than only an outside
+    collaborator. For user-owned repositories, the token must be created by
+    that personal-account owner; a collaborator cannot target another user's
+    account with their own fine-grained PAT. Set an expiration and rotate the
+    connector secret before the token expires.
+  solutions: [security]
+  categories: [response]
+  install:
+    form:
+      - name: github-api-connector
+        label: "GitHub API HTTP connector"
+        description: >-
+          HTTP connector for the GitHub REST API. Configure the base URL as
+          https://api.github.com. Store an Authorization secret header with the
+          value Bearer <fine-grained-personal-access-token>. A fine-grained PAT
+          is limited to one resource owner; select the user or organization that
+          owns every target repository. For an organization resource owner, the
+          token holder must be an organization member: a token belonging to a
+          user who is only an outside collaborator cannot access that
+          organization's repositories. For a user-owned repository, the token
+          must be created by that repository's personal-account owner. A
+          collaborator cannot select someone else's personal account as their
+          token's resource owner. Limit the token to the target repositories,
+          grant repository Actions: write permission, set an expiration, and
+          rotate the connector secret before expiry.
+          Do not store a GitHub App installation token statically in this
+          connector: installation tokens expire after one hour and the HTTP
+          connector does not renew them.
+        inputType: connector
+        connectorType: .http
+        required: true
+
+name: Disable GitHub Actions Workflow
+description: |
+  Manually disable one GitHub Actions workflow by its immutable numeric
+  workflow database ID. The workflow validates every path segment, reads the
+  target for review, requires explicit approval, refreshes its state, sends
+  exactly one disable request without retry, and verifies the resulting state.
+
+  Disabling is repository-wide for the selected workflow and prevents future
+  event-triggered, scheduled, and manual runs until the workflow is re-enabled.
+  It does not cancel or force-cancel queued or in-progress workflow runs.
+
+  The connector's fine-grained PAT can select only one resource owner. That
+  owner must own the target repository. For organization repositories, the
+  token holder must be an organization member; outside-collaborator access
+  alone is insufficient. For user-owned repositories, the token must be created
+  by that personal-account owner; collaborators cannot select another user's
+  account as the resource owner of their own fine-grained PAT.
+
+consts:
+  inactive_workflow_states:
+    - disabled_manually
+    - disabled_inactivity
+    - disabled_fork
+    - deleted
+  github_headers:
+    Accept: "application/vnd.github+json"
+    X-GitHub-Api-Version: "2022-11-28"
+    User-Agent: "elastic-security-response-workflow"
+
+triggers:
+  - type: manual
+    inputs:
+      - name: owner
+        type: string
+        description: GitHub organization or user that owns the repository.
+        required: true
+        default: ""
+      - name: repository
+        type: string
+        description: GitHub repository name.
+        required: true
+        default: ""
+      - name: workflow_id
+        type: string
+        description: >-
+          Immutable positive numeric GitHub Actions workflow database ID. File
+          names and workflow names are not accepted.
+        required: true
+        default: ""
+
+steps:
+  # Only allow canonical GitHub owner/repository path segments and a positive
+  # decimal workflow database ID. Requests use only these validated outputs.
+  - name: validate_target
+    type: data.set
+    with:
+      owner: "{{ inputs.owner | default: '' | strip }}"
+      repository: "{{ inputs.repository | default: '' | strip }}"
+      workflow_id: "{{ inputs.workflow_id | default: '' | strip }}"
+      valid: >-
+        {%- assign raw_owner = inputs.owner | default: "" -%}
+        {%- assign raw_repository = inputs.repository | default: "" -%}
+        {%- assign raw_workflow_id = inputs.workflow_id | default: "" -%}
+        {%- assign owner = raw_owner | strip -%}
+        {%- assign repository = raw_repository | strip -%}
+        {%- assign workflow_id = raw_workflow_id | strip -%}
+        {%- assign owner_first = owner | slice: 0, 1 -%}
+        {%- assign owner_last = owner | slice: -1, 1 -%}
+        {%- assign workflow_id_first = workflow_id | slice: 0, 1 -%}
+        {%- assign valid = "true" -%}
+        {%- assign owner_allowed =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-" -%}
+        {%- assign repository_allowed =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-" -%}
+        {%- assign digit_allowed = "0123456789" -%}
+        {%- if owner == blank or raw_owner != owner or owner.size > 39 or
+        owner_first == "-" or owner_last == "-" -%}
+          {%- assign valid = "false" -%}
+        {%- endif -%}
+        {%- if owner != blank and owner.size <= 39 -%}
+          {%- assign owner_characters = owner | split: "" -%}
+          {%- for character in owner_characters -%}
+            {%- unless owner_allowed contains character -%}
+              {%- assign valid = "false" -%}
+            {%- endunless -%}
+          {%- endfor -%}
+        {%- endif -%}
+        {%- if repository == blank or raw_repository != repository or
+        repository.size > 100 or repository == "." or repository == ".." -%}
+          {%- assign valid = "false" -%}
+        {%- endif -%}
+        {%- if repository != blank and repository.size <= 100 -%}
+          {%- assign repository_characters = repository | split: "" -%}
+          {%- for character in repository_characters -%}
+            {%- unless repository_allowed contains character -%}
+              {%- assign valid = "false" -%}
+            {%- endunless -%}
+          {%- endfor -%}
+        {%- endif -%}
+        {%- if workflow_id == blank or raw_workflow_id != workflow_id or
+        workflow_id.size > 19 or workflow_id_first == "0" -%}
+          {%- assign valid = "false" -%}
+        {%- endif -%}
+        {%- if workflow_id != blank and workflow_id.size <= 19 -%}
+          {%- assign workflow_id_characters = workflow_id | split: "" -%}
+          {%- for character in workflow_id_characters -%}
+            {%- unless digit_allowed contains character -%}
+              {%- assign valid = "false" -%}
+            {%- endunless -%}
+          {%- endfor -%}
+        {%- endif -%}
+        {{- valid -}}
+
+  - name: proceed_with_valid_target
+    type: if
+    condition: "${{ variables.valid == 'true' }}"
+    steps:
+      - name: get_workflow_for_review
+        type: http
+        connector-id: __install__.github-api-connector
+        with:
+          path: "/repos/{{ variables.owner }}/{{ variables.repository }}/actions/workflows/{{ variables.workflow_id }}"
+          method: GET
+          headers: "${{ consts.github_headers }}"
+        on-failure:
+          continue: true
+
+      # The response must resolve to the requested immutable ID before its state
+      # can authorize either a no-op or an approval prompt.
+      - name: classify_review_state
+        type: data.set
+        with:
+          read_succeeded: >-
+            {%- if steps.get_workflow_for_review.error -%}false{%- else -%}true{%- endif -%}
+          read_error: "{{ steps.get_workflow_for_review.error.message | default: '' }}"
+          identity_matches: >-
+            {%- assign returned_id =
+            steps.get_workflow_for_review.output.data.id | append: "" -%}
+            {%- if returned_id ==
+            variables.workflow_id -%}true{%- else -%}false{%- endif -%}
+          is_inactive: >-
+            {%- assign state =
+            steps.get_workflow_for_review.output.data.state | default: "" -%}
+            {%- if consts.inactive_workflow_states contains state -%}true{%- else -%}false{%- endif -%}
+          state: "{{ steps.get_workflow_for_review.output.data.state | default: '' }}"
+
+      - name: continue_when_review_identity_matches
+        type: if
+        condition: "${{ steps.classify_review_state.output.read_succeeded == 'true' and steps.classify_review_state.output.identity_matches == 'true' }}"
+        steps:
+          # A known non-active target needs no approval and no write.
+          - name: handle_review_state
+            type: if
+            condition: "${{ steps.classify_review_state.output.is_inactive == 'true' }}"
+            steps:
+              - name: log_already_disabled_noop
+                type: console
+                with:
+                  message: |-
+                    Outcome: no_change; GitHub already reports workflow ID {{ variables.workflow_id }} in non-active state {{ steps.classify_review_state.output.state }}, so no approval was requested and no PUT request was made.
+                    Repository: {{ variables.owner }}/{{ variables.repository }}.
+                    Workflow name: {{ steps.get_workflow_for_review.output.data.name }}.
+                    Workflow path: {{ steps.get_workflow_for_review.output.data.path }}.
+                    Created: {{ steps.get_workflow_for_review.output.data.created_at }}.
+                    Updated: {{ steps.get_workflow_for_review.output.data.updated_at }}.
+            else:
+              - name: require_active_review_state
+                type: if
+                condition: "${{ steps.classify_review_state.output.state == 'active' }}"
+                steps:
+                  - name: request_approval
+                    type: waitForInput
+                    timeout: 1h
+                    with:
+                      message: |-
+                        Approve disabling this GitHub Actions workflow?
+
+                        Repository: {{ variables.owner }}/{{ variables.repository }}
+                        Immutable workflow ID: {{ variables.workflow_id }}
+                        Name: {{ steps.get_workflow_for_review.output.data.name }}
+                        Path: {{ steps.get_workflow_for_review.output.data.path }}
+                        State: {{ steps.get_workflow_for_review.output.data.state }}
+                        Created: {{ steps.get_workflow_for_review.output.data.created_at }}
+                        Updated: {{ steps.get_workflow_for_review.output.data.updated_at }}
+
+                        BLAST RADIUS:
+                        - This disables the selected workflow across the entire repository.
+                        - Future event-triggered, scheduled, and manual runs will not start until the workflow is re-enabled.
+                        - Required checks supplied only by this workflow may stop being produced and can block merges.
+                        - This action does not cancel or force-cancel queued or in-progress runs.
+                        - The workflow definition and prior run history are not deleted.
+
+                        If approved, the workflow will be read again immediately before exactly one non-retried disable request.
+                      schema:
+                        type: object
+                        properties:
+                          approved:
+                            type: boolean
+                            title: Disable this repository workflow
+                            default: false
+                          notes:
+                            type: string
+                            title: Analyst notes
+                        required:
+                          - approved
+
+                  - name: disable_when_approved
+                    type: if
+                    condition: "${{ steps.request_approval.output.response.approved == true }}"
+                    steps:
+                      - name: get_workflow_fresh
+                        type: http
+                        connector-id: __install__.github-api-connector
+                        with:
+                          path: "/repos/{{ variables.owner }}/{{ variables.repository }}/actions/workflows/{{ variables.workflow_id }}"
+                          method: GET
+                          headers: "${{ consts.github_headers }}"
+                        on-failure:
+                          continue: true
+
+                      - name: classify_fresh_state
+                        type: data.set
+                        with:
+                          read_succeeded: >-
+                            {%- if steps.get_workflow_fresh.error -%}false{%- else -%}true{%- endif -%}
+                          read_error: "{{ steps.get_workflow_fresh.error.message | default: '' }}"
+                          identity_matches: >-
+                            {%- assign returned_id =
+                            steps.get_workflow_fresh.output.data.id | append: "" -%}
+                            {%- if returned_id ==
+                            variables.workflow_id -%}true{%- else -%}false{%- endif -%}
+                          is_inactive: >-
+                            {%- assign state =
+                            steps.get_workflow_fresh.output.data.state | default: "" -%}
+                            {%- if consts.inactive_workflow_states contains state -%}true{%- else -%}false{%- endif -%}
+                          state: "{{ steps.get_workflow_fresh.output.data.state | default: '' }}"
+
+                      - name: continue_when_fresh_identity_matches
+                        type: if
+                        condition: "${{ steps.classify_fresh_state.output.read_succeeded == 'true' and steps.classify_fresh_state.output.identity_matches == 'true' }}"
+                        steps:
+                          # The workflow may have become non-active after
+                          # approval. Preserve every known non-active state as a
+                          # no-op.
+                          - name: handle_fresh_state
+                            type: if
+                            condition: "${{ steps.classify_fresh_state.output.is_inactive == 'true' }}"
+                            steps:
+                              - name: log_concurrent_disable_noop
+                                type: console
+                                with:
+                                  message: |-
+                                    Outcome: no_change; the approved workflow entered known non-active state {{ steps.classify_fresh_state.output.state }} before mutation, so no PUT request was made.
+                                    Repository: {{ variables.owner }}/{{ variables.repository }}.
+                                    Workflow ID: {{ variables.workflow_id }}.
+                                    Current name: {{ steps.get_workflow_fresh.output.data.name }}.
+                                    Current path: {{ steps.get_workflow_fresh.output.data.path }}.
+                                    Responder: {{ steps.request_approval.output.respondedBy }}.
+                                    Notes: {{ steps.request_approval.output.response.notes | default: '(none)' }}.
+                            else:
+                              - name: require_active_fresh_state
+                                type: if
+                                condition: "${{ steps.classify_fresh_state.output.state == 'active' }}"
+                                steps:
+                                  # The only mutation request deliberately has
+                                  # no on-failure retry configuration.
+                                  - name: disable_workflow
+                                    type: http
+                                    connector-id: __install__.github-api-connector
+                                    with:
+                                      path: "/repos/{{ variables.owner }}/{{ variables.repository }}/actions/workflows/{{ variables.workflow_id }}/disable"
+                                      method: PUT
+                                      headers: "${{ consts.github_headers }}"
+                                    on-failure:
+                                      continue: true
+
+                                  - name: get_workflow_after
+                                    type: http
+                                    connector-id: __install__.github-api-connector
+                                    with:
+                                      path: "/repos/{{ variables.owner }}/{{ variables.repository }}/actions/workflows/{{ variables.workflow_id }}"
+                                      method: GET
+                                      headers: "${{ consts.github_headers }}"
+                                    on-failure:
+                                      continue: true
+
+                                  - name: classify_verification
+                                    type: data.set
+                                    with:
+                                      put_succeeded: >-
+                                        {%- if steps.disable_workflow.error -%}false{%- else -%}true{%- endif -%}
+                                      put_error: "{{ steps.disable_workflow.error.message | default: '' }}"
+                                      read_succeeded: >-
+                                        {%- if steps.get_workflow_after.error -%}false{%- else -%}true{%- endif -%}
+                                      read_error: "{{ steps.get_workflow_after.error.message | default: '' }}"
+                                      identity_matches: >-
+                                        {%- assign returned_id =
+                                        steps.get_workflow_after.output.data.id |
+                                        append: "" -%}
+                                        {%- if returned_id ==
+                                        variables.workflow_id -%}true{%- else -%}false{%- endif -%}
+                                      state: "{{ steps.get_workflow_after.output.data.state | default: '' }}"
+
+                                  - name: require_verified_disabled_state
+                                    type: if
+                                    condition: "${{ steps.classify_verification.output.put_succeeded == 'true' and steps.classify_verification.output.read_succeeded == 'true' and steps.classify_verification.output.identity_matches == 'true' and steps.classify_verification.output.state == 'disabled_manually' }}"
+                                    steps:
+                                      - name: log_verified_disable
+                                        type: console
+                                        with:
+                                          message: |-
+                                            Outcome: verified; GitHub reports workflow ID {{ variables.workflow_id }} as disabled_manually after one PUT disable request.
+                                            Repository: {{ variables.owner }}/{{ variables.repository }}.
+                                            Workflow name: {{ steps.get_workflow_after.output.data.name }}.
+                                            Workflow path: {{ steps.get_workflow_after.output.data.path }}.
+                                            Created: {{ steps.get_workflow_after.output.data.created_at }}.
+                                            Updated: {{ steps.get_workflow_after.output.data.updated_at }}.
+                                            Responder: {{ steps.request_approval.output.respondedBy }}.
+                                            Notes: {{ steps.request_approval.output.response.notes | default: '(none)' }}.
+                                            No workflow runs were canceled or force-canceled.
+                                    else:
+                                      - name: log_verification_failure
+                                        type: console
+                                        with:
+                                          message: |-
+                                            Outcome: verification_failed; the sole PUT or follow-up GET failed, or the GET did not confirm the requested immutable workflow ID in state disabled_manually.
+                                            Repository: {{ variables.owner }}/{{ variables.repository }}.
+                                            Requested workflow ID: {{ variables.workflow_id }}.
+                                            PUT succeeded: {{ steps.classify_verification.output.put_succeeded }}.
+                                            PUT error: {{ steps.classify_verification.output.put_error | default: '(none)' }}.
+                                            Verification GET succeeded: {{ steps.classify_verification.output.read_succeeded }}.
+                                            Verification GET error: {{ steps.classify_verification.output.read_error | default: '(none)' }}.
+                                            Immutable ID matched: {{ steps.classify_verification.output.identity_matches }}.
+                                            Returned workflow ID: {{ steps.get_workflow_after.output.data.id | default: '(missing)' }}.
+                                            Returned state: {{ steps.get_workflow_after.output.data.state | default: '(missing)' }}.
+                                            Responder: {{ steps.request_approval.output.respondedBy }}.
+                                            Notes: {{ steps.request_approval.output.response.notes | default: '(none)' }}.
+                                      - name: fail_verification
+                                        type: workflow.fail
+                                        with:
+                                          message: >-
+                                            The sole GitHub disable PUT or
+                                            verification GET failed, or workflow
+                                            ID
+                                            {{ variables.workflow_id }}
+                                            was not verified as
+                                            disabled_manually. No retry was
+                                            attempted.
+                                          reason: workflow_disable_not_verified
+                                else:
+                                  - name: log_unexpected_fresh_state
+                                    type: console
+                                    with:
+                                      message: |-
+                                        Outcome: failed_closed; no PUT request was made because the freshly read workflow state was neither active nor one of the known non-active states.
+                                        Repository: {{ variables.owner }}/{{ variables.repository }}.
+                                        Workflow ID: {{ variables.workflow_id }}.
+                                        Fresh state: {{ steps.classify_fresh_state.output.state | default: '(missing)' }}.
+                                  - name: fail_unexpected_fresh_state
+                                    type: workflow.fail
+                                    with:
+                                      message: >-
+                                        Workflow state changed to an unsupported
+                                        value before mutation; no disable request
+                                        was made.
+                        else:
+                          - name: classify_fresh_read_failure
+                            type: if
+                            condition: "${{ steps.classify_fresh_state.output.read_succeeded == 'true' }}"
+                            steps:
+                              - name: log_fresh_identity_mismatch
+                                type: console
+                                with:
+                                  message: |-
+                                    Outcome: failed_closed; no PUT request was made because the fresh GET did not return the requested immutable workflow ID.
+                                    Repository: {{ variables.owner }}/{{ variables.repository }}.
+                                    Requested workflow ID: {{ variables.workflow_id }}.
+                                    Returned workflow ID: {{ steps.get_workflow_fresh.output.data.id | default: '(missing)' }}.
+                              - name: fail_fresh_identity_mismatch
+                                type: workflow.fail
+                                with:
+                                  message: >-
+                                    Fresh GitHub workflow identity did not match
+                                    the approved immutable workflow ID; no
+                                    disable request was made.
+                            else:
+                              - name: log_fresh_read_error
+                                type: console
+                                with:
+                                  message: |-
+                                    Outcome: failed_closed; no PUT request was made because the fresh GitHub workflow GET failed.
+                                    Repository: {{ variables.owner }}/{{ variables.repository }}.
+                                    Workflow ID: {{ variables.workflow_id }}.
+                                    Read error: {{ steps.classify_fresh_state.output.read_error | default: '(unavailable)' }}.
+                              - name: fail_fresh_read_error
+                                type: workflow.fail
+                                with:
+                                  message: >-
+                                    Fresh GitHub workflow GET failed; no disable
+                                    request was made.
+                    else:
+                      - name: log_rejected_noop
+                        type: console
+                        with:
+                          message: |-
+                            Outcome: no_change; approval was rejected, so no fresh GET or PUT request was made.
+                            Repository: {{ variables.owner }}/{{ variables.repository }}.
+                            Workflow ID: {{ variables.workflow_id }}.
+                            Workflow name: {{ steps.get_workflow_for_review.output.data.name }}.
+                            Workflow path: {{ steps.get_workflow_for_review.output.data.path }}.
+                            Responder: {{ steps.request_approval.output.respondedBy }}.
+                            Notes: {{ steps.request_approval.output.response.notes | default: '(none)' }}.
+                else:
+                  - name: log_unexpected_review_state
+                    type: console
+                    with:
+                      message: |-
+                        Outcome: failed_closed; no approval was requested and no PUT request was made because the workflow state was neither active nor one of the known non-active states.
+                        Repository: {{ variables.owner }}/{{ variables.repository }}.
+                        Workflow ID: {{ variables.workflow_id }}.
+                        State: {{ steps.classify_review_state.output.state | default: '(missing)' }}.
+                  - name: fail_unexpected_review_state
+                    type: workflow.fail
+                    with:
+                      message: >-
+                        GitHub returned an unsupported workflow state; no
+                        disable request was made.
+        else:
+          - name: classify_review_read_failure
+            type: if
+            condition: "${{ steps.classify_review_state.output.read_succeeded == 'true' }}"
+            steps:
+              - name: log_review_identity_mismatch
+                type: console
+                with:
+                  message: |-
+                    Outcome: failed_closed; no approval was requested and no PUT request was made because GitHub did not return the requested immutable workflow ID.
+                    Repository: {{ variables.owner }}/{{ variables.repository }}.
+                    Requested workflow ID: {{ variables.workflow_id }}.
+                    Returned workflow ID: {{ steps.get_workflow_for_review.output.data.id | default: '(missing)' }}.
+              - name: fail_review_identity_mismatch
+                type: workflow.fail
+                with:
+                  message: >-
+                    GitHub workflow identity did not match the requested
+                    immutable workflow ID; no disable request was made.
+            else:
+              - name: log_review_read_error
+                type: console
+                with:
+                  message: |-
+                    Outcome: failed_closed; no approval was requested and no PUT request was made because the initial GitHub workflow GET failed.
+                    Repository: {{ variables.owner }}/{{ variables.repository }}.
+                    Workflow ID: {{ variables.workflow_id }}.
+                    Read error: {{ steps.classify_review_state.output.read_error | default: '(unavailable)' }}.
+              - name: fail_review_read_error
+                type: workflow.fail
+                with:
+                  message: >-
+                    Initial GitHub workflow GET failed; no approval was
+                    requested and no disable request was made.
+    else:
+      - name: log_invalid_target
+        type: console
+        with:
+          message: |-
+            Outcome: failed_closed; no GitHub API request was made because owner, repository, or workflow_id was not a safe canonical path value.
+            owner must be 1-39 ASCII letters, digits, or hyphens and cannot begin or end with a hyphen.
+            repository must be 1-100 ASCII letters, digits, periods, underscores, or hyphens and cannot be "." or "..".
+            workflow_id must be a positive, non-zero decimal ID of at most 19 digits with no surrounding whitespace.
+      - name: fail_invalid_target
+        type: workflow.fail
+        with:
+          message: >-
+            GitHub workflow disable requires safe canonical owner and
+            repository path segments plus an immutable positive numeric
+            workflow ID.
