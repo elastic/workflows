@@ -1,6 +1,6 @@
 template-metadata:
   slug: kubernetes-container-escape-response
-  version: "2.0.0"
+  version: "1.0.0"
   availability: ">=9.6.0"
   name: "Kubernetes Container Escape Response"
   description: >-
@@ -21,7 +21,9 @@ template-metadata:
     and the report says which ones had nothing. Then an analyst chooses
     whether to isolate the node. Approving cordons the node, evicts its pods
     so they start again on the other Ready nodes, and isolates the node with
-    Elastic Defend. Rejecting isolation asks whether to evict the pods
+    Elastic Defend once they have left. If some are still there after 3
+    minutes, a second approval asks whether to isolate anyway. Rejecting
+    isolation asks whether to evict the pods
     anyway. Approving that cordons and evicts, and leaves the node on the
     network. Rejecting it leaves the node schedulable and the pods where they
     are. If either approval times out, nothing is cordoned or evicted.
@@ -46,8 +48,8 @@ template-metadata:
         label: "Kubernetes connector"
         description: >-
           Connector for the cluster this workflow drains. The account needs
-          get and patch on nodes, list on pods, and create on
-          pods/eviction.
+          list and patch on nodes, list on pods in every namespace, and
+          create on pods/eviction.
         inputType: connector
         connectorType: .kubernetes
         required: true
@@ -95,6 +97,9 @@ description: |
 
   After the report, each pod is contained on its node with Elastic Defend.
   The node's endpoint is looked up in the endpoint metadata by host name.
+  When several endpoints report that name, the one reporting the node's IP
+  from Kubernetes state metrics is used; if none or more than one does, the
+  pod is not contained.
   The roots are the processes the container's runc calls started: its init
   process, its exec sessions that are still running, and the exec sessions
   started in the consts.before_minutes before the escape. Every running
@@ -116,9 +121,12 @@ description: |
   With isolate_node yes (the default), one approval decides whether to
   isolate the node. Approving cordons the node and evicts the pods that a
   controller will start again. They schedule onto the other Ready nodes.
-  DaemonSet pods and pods with no controller stay. Elastic Defend then
-  isolates the node: it keeps talking to Elastic only, the kubelet loses the
-  API server, and the node turns NotReady. Rejecting isolation asks whether
+  DaemonSet pods and pods with no controller stay. Once the evicted pods
+  have left, Elastic Defend isolates the node: it keeps talking to Elastic
+  only, the kubelet loses the API server, and the node turns NotReady. If
+  some are still there after 3 minutes, for example because a
+  PodDisruptionBudget refused their eviction, a second approval asks
+  whether to isolate anyway. Rejecting isolation asks whether
   to evict those pods anyway. Approving that cordons and evicts, and leaves
   the node on the network and unschedulable. Rejecting it leaves the node
   schedulable and the pods where they are. If either approval times out,
@@ -190,13 +198,16 @@ triggers:
         default: ""
 
 settings:
-  # Each approval waits up to 30 minutes. A rejected isolation waits again
-  # for the eviction choice.
-  timeout: 3h
-  # Runs wait for each other, so two alerts for the same pod can't both find
-  # no open case and each open one.
+  # Pods are handled one after another, up to consts.max_targets (5). Each
+  # can wait up to 75 minutes on approvals (15 for the processes, 30 for
+  # isolation, 30 for the follow-up choice) plus a few minutes on response
+  # actions and evictions. Raise this with max_targets.
+  timeout: 8h
+  # Runs for the same pod wait for each other, so two alerts for it can't
+  # both find no open case and each open one. Runs for other pods don't wait
+  # behind a pending approval. A run is keyed by its first alert's pod.
   concurrency:
-    key: "{{ workflow.id }}"
+    key: "{{ workflow.id }}:{{ event.alerts[0].orchestrator.namespace | default: event.alerts[0].kubernetes.audit.objectRef.namespace | default: inputs.namespace }}/{{ event.alerts[0].orchestrator.resource.name | default: event.alerts[0].kubernetes.audit.objectRef.name | default: inputs.pod_name }}"
     strategy: queue
     max: 1
 
@@ -482,11 +493,14 @@ steps:
                   {%- assign last_seen = row[1] -%}
                   {%- assign state_nodes = row[2] | join: "," | split: "," -%}
                   {%- assign host_ips = row[3] | join: "," | split: "," -%}
-                  {%- assign state_ids = row[4] | join: "," | split: "," -%}
-                  {%- for id in state_ids -%}
-                    {%- assign plain = id | split: "://" | last -%}
-                    {%- unless container_ids contains plain -%}{%- assign container_ids = container_ids | push: plain -%}{%- endunless -%}
-                  {%- endfor -%}
+                  {%- comment -%}A container_id input names the one container to act on, so state metrics add none.{%- endcomment -%}
+                  {%- unless target.source == "manual" and target.container_ids.size > 0 -%}
+                    {%- assign state_ids = row[4] | join: "," | split: "," -%}
+                    {%- for id in state_ids -%}
+                      {%- assign plain = id | split: "://" | last -%}
+                      {%- unless container_ids contains plain -%}{%- assign container_ids = container_ids | push: plain -%}{%- endunless -%}
+                    {%- endfor -%}
+                  {%- endunless -%}
                   {%- assign state_containers = row[5] | join: "," | split: "," -%}
                   {%- assign restarts = row[6] | default: 0 -%}
                   {%- assign state_clusters = row[7] | join: "," | split: "," -%}
@@ -718,14 +732,21 @@ steps:
                     field: process.entity_id
                     size: "${{ consts.max_runc_ids }}"
 
+          # Steps skipped for this pod can still hold the previous pod's
+          # output, so find_runc_calls is read only when it ran. build_report
+          # and build_queries take the IDs from here.
           - name: plan_node_lookup
             type: data.parseJson
             source: |
-              {%- assign ids = steps.find_runc_calls.output.aggregations.ids.buckets | map: "key" -%}
+              {%- assign ids = "" | split: "" -%}
+              {%- if steps.resolve_target.output.has_containers == "yes" -%}
+                {%- assign ids = steps.find_runc_calls.output.aggregations.ids.buckets | map: "key" -%}
+              {%- endif -%}
               {%- assign from = foreach.item.anchor | append: "||-" | append: consts.before_minutes | append: "m" -%}
               {%- assign to = foreach.item.anchor | append: "||+" | append: consts.after_minutes | append: "m" -%}
               {
                 "count": {{ ids.size | default: 0 }},
+                "ids": {{ ids | json }},
                 "has_ids": {% if ids.size > 0 %}"yes"{% else %}"no"{% endif %},
                 "filters": [
                   {"term": {"host.name": {{ steps.resolve_target.output.node | json }}}},
@@ -925,6 +946,25 @@ steps:
                 {%- assign connections_after = "" | split: "" -%}
                 {%- assign created_by = "" -%}
 
+                {%- comment -%}Steps skipped for this pod can still hold the previous pod's output, so each one is read only when it ran.{%- endcomment -%}
+                {%- assign none = "" | split: "" -%}
+                {%- assign ran_identities = false -%}{%- if place.has_host_ip == "yes" -%}{%- assign ran_identities = true -%}{%- endif -%}
+                {%- assign ran_node = false -%}{%- if place.has_node == "yes" -%}{%- assign ran_node = true -%}{%- endif -%}
+                {%- assign ran_runc = false -%}{%- if place.has_containers == "yes" -%}{%- assign ran_runc = true -%}{%- endif -%}
+                {%- assign ran_node_activity = false -%}{%- if steps.plan_node_lookup.output.has_ids == "yes" -%}{%- assign ran_node_activity = true -%}{%- endif -%}
+                {%- assign identity_rows = none -%}{%- if ran_identities -%}{%- assign identity_rows = steps.find_node_identities.output.values -%}{%- endif -%}
+                {%- assign login_rows = none -%}{%- assign file_rows = none -%}{%- assign program_rows = none -%}
+                {%- if ran_node -%}
+                  {%- assign login_rows = steps.find_node_logins.output.values -%}
+                  {%- assign file_rows = steps.find_file_changes.output.values -%}
+                  {%- assign program_rows = steps.find_new_programs.output.values -%}
+                {%- endif -%}
+                {%- assign node_hits = none -%}{%- assign node_total = 0 -%}
+                {%- if ran_node_activity -%}
+                  {%- assign node_hits = steps.find_node_activity.output.hits.hits -%}
+                  {%- assign node_total = steps.find_node_activity.output.hits.total.value | default: 0 -%}
+                {%- endif -%}
+
                 {%- comment -%}The escape marker. Pushed first so it sorts before rows at the same millisecond.{%- endcomment -%}
                 {%- capture line -%}{{ target.anchor | date: "%H:%M:%S.%L", 0 }}  ======  ESCAPE ALERT{% if target.rule_name != "" %}: {{ target.rule_name | truncate: 200 }}{% endif %}  ======{%- endcapture -%}
                 {%- assign line = line | replace: "\r", " " | replace: "\n", " " | replace: "~~~", "~ ~ ~" -%}
@@ -1000,7 +1040,7 @@ steps:
                 {%- endfor -%}
 
                 {%- comment -%}Identities new from the node's IP after the escape.{%- endcomment -%}
-                {%- for record in steps.find_node_identities.output.values -%}
+                {%- for record in identity_rows -%}
                   {%- assign when_ms = record[0] | date: "%s%L" | plus: 0 -%}
                   {%- capture line -%}{{ record[0] | date: "%H:%M:%S.%L", 0 }}  NEWID   {{ record[1] | truncate: 80 }} first called the API from the node IP {{ place.host_ip }} with {{ record[2] | truncate: 50 }}: {{ record[5] | join: ", " | truncate: 160 }}, {{ record[3] }} call{% if record[3] != 1 %}s{% endif %}{% if record[4] > 0 %}, {{ record[4] }} denied{% endif %}{%- endcapture -%}
                   {%- assign line = line | replace: "\r", " " | replace: "\n", " " | replace: "~~~", "~ ~ ~" -%}
@@ -1013,7 +1053,7 @@ steps:
                 {%- endfor -%}
 
                 {%- comment -%}Node logins.{%- endcomment -%}
-                {%- for record in steps.find_node_logins.output.values -%}
+                {%- for record in login_rows -%}
                   {%- assign when_ms = record[0] | date: "%s%L" | plus: 0 -%}
                   {%- if record[1] == "before" -%}{%- assign login_before = login_before | plus: 1 -%}{%- else -%}{%- assign login_after = login_after | plus: 1 -%}{%- endif -%}
                   {%- capture line -%}{{ record[0] | date: "%H:%M:%S.%L", 0 }}  LOGIN   {{ record[2] | default: "?" }}{% if record[4] %} from {{ record[4] }}{% endif %}: {{ record[5] | default: record[3] | default: "" | truncate: 160 }}{%- endcapture -%}
@@ -1027,7 +1067,7 @@ steps:
                 {%- endfor -%}
 
                 {%- comment -%}Changes under the watched node paths.{%- endcomment -%}
-                {%- for record in steps.find_file_changes.output.values -%}
+                {%- for record in file_rows -%}
                   {%- assign when_ms = record[0] | date: "%s%L" | plus: 0 -%}
                   {%- if record[1] == "before" -%}{%- assign file_before = file_before | plus: record[5] -%}{%- else -%}{%- assign file_after = file_after | plus: record[5] -%}{%- endif -%}
                   {%- capture line -%}{{ record[0] | date: "%H:%M:%S.%L", 0 }}  FILE    {{ record[3] }} {{ record[2] | truncate: 160 }} by {{ record[4] | truncate: 80 }}{% if record[5] > 1 %}, {{ record[5] }} times{% endif %}{%- endcapture -%}
@@ -1041,7 +1081,7 @@ steps:
                 {%- endfor -%}
 
                 {%- comment -%}Programs first run on the node after the escape.{%- endcomment -%}
-                {%- for record in steps.find_new_programs.output.values -%}
+                {%- for record in program_rows -%}
                   {%- assign when_ms = record[0] | date: "%s%L" | plus: 0 -%}
                   {%- capture line -%}{{ record[0] | date: "%H:%M:%S.%L", 0 }}  NEWBIN  first run on the node: {{ record[1] | truncate: 120 }}, {{ record[2] }} run{% if record[2] != 1 %}s{% endif %} by {{ record[3] | join: ", " | truncate: 60 }}, parent {{ record[4] | join: ", " | truncate: 60 }}{% if record[5] != "" %}: {{ record[5] | truncate: 200 }}{% endif %}{%- endcapture -%}
                   {%- assign line = line | replace: "\r", " " | replace: "\n", " " | replace: "~~~", "~ ~ ~" -%}
@@ -1054,7 +1094,7 @@ steps:
                 {%- endfor -%}
 
                 {%- comment -%}What the container's processes did on the node. Hits come closest to the escape first.{%- endcomment -%}
-                {%- for hit in steps.find_node_activity.output.hits.hits -%}
+                {%- for hit in node_hits -%}
                   {%- assign record = hit._source -%}
                   {%- assign when_ms = record['@timestamp'] | date: "%s%L" | plus: 0 -%}
                   {%- if when_ms < anchor_ms -%}{%- assign node_before = node_before | plus: 1 -%}{%- else -%}{%- assign node_after = node_after | plus: 1 -%}{%- endif -%}
@@ -1120,9 +1160,8 @@ steps:
                 {%- assign rows = rows | sort: "t" -%}
                 {%- assign lines = rows | map: "line" | join: "\n" -%}
                 {%- assign pod_total = steps.find_container_processes.output.hits.total.value | default: 0 -%}
-                {%- assign node_total = steps.find_node_activity.output.hits.total.value | default: 0 -%}
-                {%- assign new_ids = steps.find_node_identities.output.values -%}
-                {%- assign new_programs = steps.find_new_programs.output.values -%}
+                {%- assign new_ids = identity_rows -%}
+                {%- assign new_programs = program_rows -%}
 
                 {%- comment -%}Report.{%- endcomment -%}
                 {%- assign md = "" | split: "" -%}
@@ -1209,13 +1248,13 @@ steps:
                 {%- assign failures = "" | split: "" -%}
                 {%- if steps.read_pod_state.error -%}{%- capture failure -%}Kubernetes state metrics: {{ steps.read_pod_state.error.message }}{%- endcapture -%}{%- assign failures = failures | push: failure -%}{%- endif -%}
                 {%- if steps.find_api_activity.error -%}{%- capture failure -%}audit log activity: {{ steps.find_api_activity.error.message }}{%- endcapture -%}{%- assign failures = failures | push: failure -%}{%- endif -%}
-                {%- if steps.find_node_identities.error -%}{%- capture failure -%}identities from the node IP: {{ steps.find_node_identities.error.message }}{%- endcapture -%}{%- assign failures = failures | push: failure -%}{%- endif -%}
+                {%- if ran_identities and steps.find_node_identities.error -%}{%- capture failure -%}identities from the node IP: {{ steps.find_node_identities.error.message }}{%- endcapture -%}{%- assign failures = failures | push: failure -%}{%- endif -%}
                 {%- if steps.find_container_processes.error -%}{%- capture failure -%}pod processes: {{ steps.find_container_processes.error.message }}{%- endcapture -%}{%- assign failures = failures | push: failure -%}{%- endif -%}
-                {%- if steps.find_runc_calls.error -%}{%- capture failure -%}runc calls: {{ steps.find_runc_calls.error.message }}{%- endcapture -%}{%- assign failures = failures | push: failure -%}{%- endif -%}
-                {%- if steps.find_node_activity.error -%}{%- capture failure -%}node activity: {{ steps.find_node_activity.error.message }}{%- endcapture -%}{%- assign failures = failures | push: failure -%}{%- endif -%}
-                {%- if steps.find_new_programs.error -%}{%- capture failure -%}new programs: {{ steps.find_new_programs.error.message }}{%- endcapture -%}{%- assign failures = failures | push: failure -%}{%- endif -%}
-                {%- if steps.find_file_changes.error -%}{%- capture failure -%}file changes: {{ steps.find_file_changes.error.message }}{%- endcapture -%}{%- assign failures = failures | push: failure -%}{%- endif -%}
-                {%- if steps.find_node_logins.error -%}{%- capture failure -%}node logins: {{ steps.find_node_logins.error.message }}{%- endcapture -%}{%- assign failures = failures | push: failure -%}{%- endif -%}
+                {%- if ran_runc and steps.find_runc_calls.error -%}{%- capture failure -%}runc calls: {{ steps.find_runc_calls.error.message }}{%- endcapture -%}{%- assign failures = failures | push: failure -%}{%- endif -%}
+                {%- if ran_node_activity and steps.find_node_activity.error -%}{%- capture failure -%}node activity: {{ steps.find_node_activity.error.message }}{%- endcapture -%}{%- assign failures = failures | push: failure -%}{%- endif -%}
+                {%- if ran_node and steps.find_new_programs.error -%}{%- capture failure -%}new programs: {{ steps.find_new_programs.error.message }}{%- endcapture -%}{%- assign failures = failures | push: failure -%}{%- endif -%}
+                {%- if ran_node and steps.find_file_changes.error -%}{%- capture failure -%}file changes: {{ steps.find_file_changes.error.message }}{%- endcapture -%}{%- assign failures = failures | push: failure -%}{%- endif -%}
+                {%- if ran_node and steps.find_node_logins.error -%}{%- capture failure -%}node logins: {{ steps.find_node_logins.error.message }}{%- endcapture -%}{%- assign failures = failures | push: failure -%}{%- endif -%}
                 {%- if steps.find_alerts.error -%}{%- capture failure -%}alerts: {{ steps.find_alerts.error.message }}{%- endcapture -%}{%- assign failures = failures | push: failure -%}{%- endif -%}
                 {%- for failure in failures -%}
                   {%- capture note -%}- **Search failed**, {{ failure | strip_newlines | replace: "`", "'" | truncate: 300 }}{%- endcapture -%}
@@ -1232,7 +1271,7 @@ steps:
                   {%- capture note -%}- **No processes in the pod** in `{{ consts.runtime_index }}`. Check that Defend for Containers runs on the pod's node.{%- endcapture -%}
                   {%- assign notes = notes | push: note -%}
                 {%- endif -%}
-                {%- if place.has_containers == "yes" and steps.plan_node_lookup.output.has_ids != "yes" and steps.find_runc_calls.error == nil -%}
+                {%- if ran_runc and steps.plan_node_lookup.output.has_ids != "yes" and steps.find_runc_calls.error == nil -%}
                   {%- capture note -%}- **No runc calls for the container on the node.** Without Elastic Defend on `{{ place.node }}`, the `NODE` rows are missing.{%- endcapture -%}
                   {%- assign notes = notes | push: note -%}
                 {%- elsif place.has_containers != "yes" and place.node != "" -%}
@@ -1281,7 +1320,7 @@ steps:
                 {%- assign anchor_s = target.anchor | date: "%s" | plus: 0 -%}
                 {%- assign picker_from = consts.baseline_hours | times: -3600 | plus: anchor_s | date: "%Y-%m-%d %H:%M", 0 -%}
                 {%- assign picker_to = late_minutes | plus: 1 | times: 60 | plus: anchor_s | date: "%Y-%m-%d %H:%M", 0 -%}
-                {%- assign ids = steps.find_runc_calls.output.aggregations.ids.buckets | map: "key" -%}
+                {%- assign ids = steps.plan_node_lookup.output.ids -%}
                 {%- assign id_count = ids.size | default: 0 -%}
                 {%- assign max_query_ids = consts.max_query_ids | plus: 0 -%}
                 {%- assign md = "" | split: "" -%}
@@ -1669,7 +1708,8 @@ steps:
               sortOrder: desc
 
           # Endpoint metadata holds one document per Elastic Defend endpoint.
-          # The most recently seen endpoint for the node's host name is used.
+          # Host names are not unique across clusters, so the node's IP from
+          # Kubernetes state metrics picks the endpoint (see plan_containment).
           - name: find_endpoint
             type: elasticsearch.esql.query
             if: 'steps.resolve_target.output.has_node: "yes"'
@@ -1681,10 +1721,11 @@ steps:
                 FROM {{ consts.endpoint_metadata_index }}
                 | WHERE TO_LOWER(host.name) == TO_LOWER(?1) OR TO_LOWER(host.hostname) == TO_LOWER(?1)
                 | STATS last_seen = MAX(@timestamp), host_name = MAX(host.name), os_name = MAX(host.os.name),
-                        isolated = VALUES(TO_STRING(Endpoint.state.isolation))
+                        isolated = VALUES(TO_STRING(Endpoint.state.isolation)),
+                        ips = VALUES(TO_STRING(host.ip))
                   BY agent.id
                 | SORT last_seen DESC
-                | KEEP agent.id, host_name, os_name, isolated, last_seen
+                | KEEP agent.id, host_name, os_name, isolated, last_seen, ips
                 | LIMIT 5
               params:
                 - "{{ steps.resolve_target.output.node }}"
@@ -1702,6 +1743,9 @@ steps:
               isolation_rejected: ""
               move_submit: ""
               node_cordoned: ""
+              pods_gone: ""
+              pods_left: 0
+              isolate_now: ""
               move_evicted: 0
               move_refused: 0
               isolate_action_id: ""
@@ -1752,9 +1796,29 @@ steps:
               {%- assign os_name = "" -%}
               {%- assign isolated = "" -%}
               {%- assign other_endpoints = 0 -%}
+              {%- assign endpoint_conflict = "" -%}
               {%- if place.has_node == "yes" -%}
+                {%- comment -%}With one endpoint for the host name, it is used unless it reports IPs and none is the node's. With several, the one reporting the node's IP is used, and the pod is not contained when none or more than one does.{%- endcomment -%}
                 {%- assign rows = steps.find_endpoint.output.values -%}
                 {%- assign row = rows | first -%}
+                {%- assign ip_matches = 0 -%}
+                {%- if place.host_ip != "" -%}
+                  {%- for r in rows -%}
+                    {%- assign r_ips = r[5] | default: "" | join: "," | split: "," -%}
+                    {%- if r_ips contains place.host_ip -%}
+                      {%- assign ip_matches = ip_matches | plus: 1 -%}
+                      {%- if ip_matches == 1 -%}{%- assign row = r -%}{%- endif -%}
+                    {%- endif -%}
+                  {%- endfor -%}
+                {%- endif -%}
+                {%- if rows.size > 1 and ip_matches != 1 -%}
+                  {%- capture endpoint_conflict -%}{{ rows.size }} Elastic Defend endpoints report host name {{ place.node }}{% if place.host_ip == "" %} and the node's IP is unknown{% elsif ip_matches == 0 %} and none reports the node's IP {{ place.host_ip }}{% else %} and {{ ip_matches }} report the node's IP {{ place.host_ip }}{% endif %}, so the workflow cannot tell which one is this node. Contain it from Security → Endpoints.{%- endcapture -%}
+                {%- elsif rows.size == 1 and place.host_ip != "" and ip_matches == 0 -%}
+                  {%- assign only_ips = row[5] | default: "" | join: "," | split: "," -%}
+                  {%- if only_ips.size > 0 -%}
+                    {%- capture endpoint_conflict -%}The Elastic Defend endpoint for host name {{ place.node }} reports IPs {{ only_ips | slice: 0, 5 | join: ", " }}, not the node's IP {{ place.host_ip }}, so it may be another host with the same name.{%- endcapture -%}
+                  {%- endif -%}
+                {%- endif -%}
                 {%- if row -%}
                   {%- assign agent_id = row[0] | default: "" | append: "" | strip -%}
                   {%- assign host_name = row[1] | default: "" | append: "" | strip -%}
@@ -1776,6 +1840,8 @@ steps:
                 {%- assign reason = "time must be an ISO 8601 UTC time such as 2026-01-31T14:05:00Z." -%}
               {%- elsif steps.find_endpoint.error -%}
                 {%- capture reason -%}Could not read endpoint metadata from {{ consts.endpoint_metadata_index }}: {{ steps.find_endpoint.error.message }}{%- endcapture -%}
+              {%- elsif endpoint_conflict != "" -%}
+                {%- assign reason = endpoint_conflict -%}
               {%- elsif agent_id == "" -%}
                 {%- capture reason -%}No Elastic Defend endpoint reports host name {{ place.node }} in {{ consts.endpoint_metadata_index }}. Elastic Defend must run on the node.{%- endcapture -%}
               {%- elsif os_name != "" and os_name != "Linux" -%}
@@ -1841,7 +1907,7 @@ steps:
                 {% if steps.plan_containment.output.ready != "yes" %}Not run: {{ steps.plan_containment.output.reason }}{% endif %}
                 {% if steps.plan_containment.output.process_note != "" %}{{ steps.plan_containment.output.process_note }}{% endif %}
                 {% if steps.plan_containment.output.isolate_reason != "" %}{{ steps.plan_containment.output.isolate_reason }}{% endif %}
-                {% if steps.plan_containment.output.other_endpoints > 0 %}{{ steps.plan_containment.output.other_endpoints }} older endpoint(s) also report this host name; the most recently seen one is used.{% endif %}
+                {% if steps.plan_containment.output.other_endpoints > 0 %}{{ steps.plan_containment.output.other_endpoints }} other endpoint(s) also report this host name; the one reporting the node's IP is used.{% endif %}
                 {% if steps.plan_containment.output.skipped_ids > 0 %}Skipped {{ steps.plan_containment.output.skipped_ids }} container ID(s) that are not 12 to 64 hex characters.{% endif %}
 
           - name: check_containment
@@ -2210,29 +2276,16 @@ steps:
                       method: GET
                       path: /api/v1/nodes
 
-                  - name: list_node_pods
-                    type: kubernetes.request
-                    connector-id: __install__.kubernetes-connector
-                    on-failure:
-                      continue: true
-                    with:
-                      method: GET
-                      path: /api/v1/pods
-                      query:
-                        fieldSelector: "spec.nodeName={{ steps.plan_containment.output.node }}"
-
-                  # Safe nodes are the other Ready nodes that can take pods.
-                  # DaemonSet pods and pods with no controller are not evicted:
-                  # a DaemonSet would come straight back, and a bare pod would
-                  # just be deleted.
-                  - name: plan_move
+                  # The node's name in the Kubernetes API, which can be the
+                  # endpoint's host name rather than the alert's, and the
+                  # other Ready nodes that can take its pods.
+                  - name: find_api_node
                     type: data.parseJson
                     on-failure:
                       continue: true
                     source: |
                       {%- assign plan = steps.plan_containment.output -%}
                       {%- assign nodes = steps.list_cluster_nodes.output.items | default: steps.list_cluster_nodes.output.body.items -%}
-                      {%- assign pods = steps.list_node_pods.output.items | default: steps.list_node_pods.output.body.items -%}
                       {%- assign wanted = plan.node | downcase -%}
                       {%- assign host = plan.host_name | downcase -%}
                       {%- assign api_node = "" -%}
@@ -2266,7 +2319,43 @@ steps:
                           {%- endif -%}
                         {%- endif -%}
                       {%- endif -%}
+                      {"ready": {% if reason == "" %}"yes"{% else %}"no"{% endif %}, "reason": {{ reason | json }}, "api_node": {{ api_node | json }}, "safe_nodes": {{ safe | json }}}
+
+                  - name: list_node_pods
+                    type: kubernetes.request
+                    connector-id: __install__.kubernetes-connector
+                    if: 'steps.find_api_node.output.ready: "yes" and not steps.find_api_node.error: *'
+                    on-failure:
+                      continue: true
+                    with:
+                      method: GET
+                      path: /api/v1/pods
+                      query:
+                        fieldSelector: "spec.nodeName={{ steps.find_api_node.output.api_node }}"
+
+                  # DaemonSet pods and pods with no controller are not evicted:
+                  # a DaemonSet would come straight back, and a bare pod would
+                  # just be deleted. Each eviction carries the pod's UID, so a
+                  # pod replaced under the same name during the approval wait
+                  # is not evicted.
+                  - name: plan_move
+                    type: data.parseJson
+                    on-failure:
+                      continue: true
+                    source: |
+                      {%- assign plan = steps.plan_containment.output -%}
+                      {%- assign api_node = "" -%}
+                      {%- assign safe = "" | split: "" -%}
+                      {%- if steps.find_api_node.error -%}
+                        {%- assign reason = "Could not read the node list: " | append: steps.find_api_node.error.message -%}
+                      {%- else -%}
+                        {%- assign api_node = steps.find_api_node.output.api_node -%}
+                        {%- assign safe = steps.find_api_node.output.safe_nodes -%}
+                        {%- assign reason = steps.find_api_node.output.reason -%}
+                      {%- endif -%}
+                      {%- assign pods = steps.list_node_pods.output.items | default: steps.list_node_pods.output.body.items -%}
                       {%- assign evict = "" | split: "" -%}
+                      {%- assign evict_targets = "" -%}
                       {%- assign stay = "" | split: "" -%}
                       {%- assign overflow = false -%}
                       {%- if reason == "" -%}
@@ -2288,6 +2377,9 @@ steps:
                               {%- assign stay = stay | push: label -%}
                             {%- elsif evict.size < consts.max_pods_to_move -%}
                               {%- assign evict = evict | push: label -%}
+                              {%- capture evict_target -%}{"namespace":{{ pod.metadata.namespace | json }},"name":{{ pod.metadata.name | json }},"uid":{{ pod.metadata.uid | default: "" | json }}}{%- endcapture -%}
+                              {%- if evict_targets != "" -%}{%- assign evict_targets = evict_targets | append: "," -%}{%- endif -%}
+                              {%- assign evict_targets = evict_targets | append: evict_target -%}
                             {%- else -%}
                               {%- assign overflow = true -%}
                             {%- endif -%}
@@ -2301,7 +2393,7 @@ steps:
                       {% endif %}Pods that move: {% if evict.size == 0 %}none{% else %}{{ evict | join: ", " }}{% endif %}.
                       Pods that stay on the node (DaemonSet, no controller, or already finished): {% if stay.size == 0 %}none{% else %}{{ stay | slice: 0, 20 | join: ", " }}{% if stay.size > 20 %}, and {{ stay.size | minus: 20 }} more{% endif %}{% endif %}.
                       {% if overflow %}Only the first {{ consts.max_pods_to_move }} pods are evicted. Run again for the rest.
-                      {% endif %}Approving cordons the node, evicts the pods so their controllers start them on the nodes above, then isolates the node with Elastic Defend. The node keeps talking to Elastic only and turns NotReady. Rejecting does not change the node yet: a second choice asks whether to evict the pods without isolating.
+                      {% endif %}Approving cordons the node, evicts the pods so their controllers start them on the nodes above, then isolates the node with Elastic Defend once they have left. The node keeps talking to Elastic only and turns NotReady. If pods are still on the node after 3 minutes, for example because a PodDisruptionBudget refused their eviction, a second choice asks whether to isolate anyway. Rejecting does not change the node yet: a second choice asks whether to evict the pods without isolating.
                       {%- endcapture -%}
                       {%- capture evict_prompt -%}
                       Isolation of {{ api_node | default: plan.node }} was rejected. Evict {{ evict.size }} pod(s) onto {{ safe | join: ", " }} anyway?
@@ -2317,6 +2409,7 @@ steps:
                         "api_node": {{ api_node | json }},
                         "safe_nodes": {{ safe | json }},
                         "evict": {{ evict | json }},
+                        "evict_targets": [{{ evict_targets }}],
                         "stay": {{ stay | json }},
                         "prompt": {{ prompt | strip | json }},
                         "evict_prompt": {{ evict_prompt | strip | json }}
@@ -2345,11 +2438,14 @@ steps:
                       approveLabel: "Move the pods and isolate"
                       rejectLabel: "Do not isolate"
 
+                  # approve_isolation and approve_eviction can still hold the
+                  # previous pod's answer when they were skipped, so each is
+                  # read only when it ran.
                   - name: decide_isolation
                     type: data.set
                     with:
                       isolate_submit: >-
-                        {%- if steps.approve_isolation.error -%}no
+                        {%- if steps.plan_move.output.ready != "yes" or steps.approve_isolation.error -%}no
                         {%- elsif steps.approve_isolation.output.response.approved == true -%}yes
                         {%- else -%}no{%- endif -%}
                       isolation_rejected: >-
@@ -2385,7 +2481,7 @@ steps:
                     with:
                       move_submit: >-
                         {%- if variables.isolate_submit == "yes" -%}yes
-                        {%- elsif steps.approve_eviction.error -%}no
+                        {%- elsif variables.isolation_rejected != "yes" or steps.approve_eviction.error -%}no
                         {%- elsif steps.approve_eviction.output.response.approved == true -%}yes
                         {%- else -%}no{%- endif -%}
 
@@ -2420,16 +2516,16 @@ steps:
                             with:
                               node_cordoned: "yes"
                               pods_gone: "{% if steps.plan_move.output.evict.size == 0 %}true{% else %}false{% endif %}"
+                              pods_left: "${{ steps.plan_move.output.evict.size }}"
 
                           - name: evict_pods
                             type: foreach
-                            foreach: "${{ steps.plan_move.output.evict }}"
+                            foreach: "${{ steps.plan_move.output.evict_targets }}"
                             steps:
                               - name: plan_eviction
                                 type: data.parseJson
                                 source: |
-                                  {%- assign parts = foreach.item | split: "/" -%}
-                                  {"apiVersion":"policy/v1","kind":"Eviction","metadata":{"name":{{ parts | last | json }},"namespace":{{ parts | first | json }}},"deleteOptions":{"gracePeriodSeconds":{{ consts.pod_grace_seconds }}}}
+                                  {"apiVersion":"policy/v1","kind":"Eviction","metadata":{"name":{{ foreach.item.name | json }},"namespace":{{ foreach.item.namespace | json }}},"deleteOptions":{"gracePeriodSeconds":{{ consts.pod_grace_seconds }}{% if foreach.item.uid != "" %},"preconditions":{"uid":{{ foreach.item.uid | json }}}{% endif %}}}
 
                               - name: evict_pod
                                 type: kubernetes.request
@@ -2438,7 +2534,7 @@ steps:
                                   continue: true
                                 with:
                                   method: POST
-                                  path: "/api/v1/namespaces/{{ foreach.item | split: '/' | first }}/pods/{{ foreach.item | split: '/' | last }}/eviction"
+                                  path: "/api/v1/namespaces/{{ foreach.item.namespace }}/pods/{{ foreach.item.name }}/eviction"
                                   body: "${{ steps.plan_eviction.output }}"
 
                               - name: count_evict_ok
@@ -2476,99 +2572,155 @@ steps:
                                   query:
                                     fieldSelector: "spec.nodeName={{ steps.plan_move.output.api_node }}"
 
+                              # A failed list keeps the last count, so it
+                              # never counts as the pods having left.
+                              - name: count_pods_left
+                                type: data.parseJson
+                                source: |
+                                  {%- assign left = variables.pods_left | plus: 0 -%}
+                                  {%- unless steps.list_pods_again.error -%}
+                                    {%- assign left = 0 -%}
+                                    {%- assign uids = steps.plan_move.output.evict_targets | map: "uid" -%}
+                                    {%- assign items = steps.list_pods_again.output.items | default: steps.list_pods_again.output.body.items -%}
+                                    {%- for pod in items -%}
+                                      {%- if uids contains pod.metadata.uid -%}{%- assign left = left | plus: 1 -%}{%- endif -%}
+                                    {%- endfor -%}
+                                  {%- endunless -%}
+                                  {"left": {{ left }}, "gone": {% if left == 0 and steps.list_pods_again.error == nil %}"true"{% else %}"false"{% endif %}}
+
                               - name: check_pods_gone
                                 type: data.set
                                 with:
-                                  pods_gone: >-
-                                    {%- assign left = 0 -%}
-                                    {%- assign items = steps.list_pods_again.output.items | default: steps.list_pods_again.output.body.items -%}
-                                    {%- for pod in items -%}
-                                      {%- assign label = pod.metadata.namespace | append: "/" | append: pod.metadata.name -%}
-                                      {%- if steps.plan_move.output.evict contains label -%}{%- assign left = left | plus: 1 -%}{%- endif -%}
-                                    {%- endfor -%}
-                                    {%- if left == 0 -%}true{%- else -%}false{%- endif -%}
+                                  pods_left: "${{ steps.count_pods_left.output.left }}"
+                                  pods_gone: "{{ steps.count_pods_left.output.gone }}"
 
                           # Isolation is the only part a rejection skips. Logged in
                           # the pod's case when there is one, else in the cases
-                          # of the pod's alerts.
+                          # of the pod's alerts. Isolating with pods still on the
+                          # node cuts their network, so that needs a second
+                          # approval.
                           - name: check_isolation_approved
                             type: if
                             condition: "${{ variables.isolate_submit == 'yes' }}"
                             steps:
-                              - name: plan_isolation
-                                type: data.parseJson
-                                source: |
-                                  {%- assign plan = steps.plan_containment.output -%}
-                                  {%- capture comment -%}Kubernetes container escape response: isolate node {{ plan.host_name }} after moving its pods, following an escape from pod {{ plan.namespace }}/{{ plan.pod }}.{%- endcapture -%}
-                                  {"agent_type": "endpoint", "endpoint_ids": [{{ plan.agent_id | json }}], "comment": {{ comment | json }}{% if plan.case_id != "" %}, "case_ids": [{{ plan.case_id | json }}]{% elsif plan.alert_ids.size > 0 %}, "alert_ids": {{ plan.alert_ids | json }}{% endif %}}
-
-                              - name: isolate_node
-                                type: kibana.request
+                              - name: note_partial_move_on_case
+                                type: cases.addComment
+                                if: 'not variables.pods_gone: "true" and not steps.plan_containment.output.case_id: ""'
                                 on-failure:
                                   continue: true
                                 with:
-                                  method: POST
-                                  path: /api/endpoint/action/isolate
-                                  headers:
-                                    kbn-xsrf: "true"
-                                  body: "${{ steps.plan_isolation.output }}"
+                                  case_id: "{{ steps.plan_containment.output.case_id }}"
+                                  comment: |
+                                    **Pending choice.** {{ variables.pods_left }} of {{ steps.plan_move.output.evict.size }} pod(s) are still on node {{ steps.plan_move.output.api_node }} after 3 minutes. {{ variables.move_refused }} eviction(s) were refused, for example by a PodDisruptionBudget. Isolate the node anyway? The pods still on it lose the network.
 
-                              - name: remember_isolation
+                                    Approve or reject on the workflow execution: {{ kibanaUrl }}/app/workflows/executions?executionId={{ execution.id }}
+
+                              - name: approve_partial_isolation
+                                type: waitForApproval
+                                if: 'not variables.pods_gone: "true"'
+                                timeout: 30m
+                                on-failure:
+                                  continue: true
+                                with:
+                                  message: |
+                                    {{ variables.pods_left }} of {{ steps.plan_move.output.evict.size }} pod(s) are still on node {{ steps.plan_move.output.api_node }} after 3 minutes. {{ variables.move_refused }} eviction(s) were refused, for example by a PodDisruptionBudget.
+                                    Pod {{ steps.plan_containment.output.namespace }}/{{ steps.plan_containment.output.pod }}{% if steps.plan_containment.output.rule_names != "" %}. Alert: {{ steps.plan_containment.output.rule_names | truncate: 300 }}{% endif %}.
+                                    Approving isolates the node now with Elastic Defend, and the pods still on it lose the network. Rejecting leaves the node cordoned and on the network.
+                                  approveLabel: "Isolate anyway"
+                                  rejectLabel: "Do not isolate"
+
+                              - name: decide_isolate_now
                                 type: data.set
                                 with:
-                                  isolate_action_id: "{{ steps.isolate_node.output.data.id | default: '' }}"
-                                  isolate_done: "{% if steps.isolate_node.error or steps.isolate_node.output.data.id == blank %}true{% else %}false{% endif %}"
+                                  isolate_now: >-
+                                    {%- if variables.pods_gone == "true" -%}yes
+                                    {%- elsif steps.approve_partial_isolation.error -%}timeout
+                                    {%- elsif steps.approve_partial_isolation.output.response.approved == true -%}yes
+                                    {%- else -%}no{%- endif -%}
 
-                              - name: count_isolation_refusal
-                                type: data.set
-                                if: "steps.isolate_node.error: *"
-                                with:
-                                  containment_refused: "${{ variables.containment_refused | plus: 1 }}"
-
-                              - name: poll_isolation
-                                type: while
-                                condition: 'not variables.isolate_action_id: "" and variables.isolate_done: "false"'
-                                max-iterations:
-                                  limit: 24
-                                  on-limit: continue
+                              - name: check_isolate_now
+                                type: if
+                                condition: "${{ variables.isolate_now == 'yes' }}"
                                 steps:
-                                  - name: wait_for_isolation
-                                    type: wait
-                                    with:
-                                      duration: 5s
+                                  - name: plan_isolation
+                                    type: data.parseJson
+                                    source: |
+                                      {%- assign plan = steps.plan_containment.output -%}
+                                      {%- capture comment -%}Kubernetes container escape response: isolate node {{ plan.host_name }} after moving its pods, following an escape from pod {{ plan.namespace }}/{{ plan.pod }}.{%- endcapture -%}
+                                      {"agent_type": "endpoint", "endpoint_ids": [{{ plan.agent_id | json }}], "comment": {{ comment | json }}{% if plan.case_id != "" %}, "case_ids": [{{ plan.case_id | json }}]{% elsif plan.alert_ids.size > 0 %}, "alert_ids": {{ plan.alert_ids | json }}{% endif %}}
 
-                                  - name: fetch_isolation
+                                  - name: isolate_node
                                     type: kibana.request
                                     on-failure:
                                       continue: true
                                     with:
-                                      method: GET
-                                      path: "/api/endpoint/action/{{ variables.isolate_action_id }}"
+                                      method: POST
+                                      path: /api/endpoint/action/isolate
+                                      headers:
+                                        kbn-xsrf: "true"
+                                      body: "${{ steps.plan_isolation.output }}"
 
-                                  - name: check_isolation
+                                  - name: remember_isolation
                                     type: data.set
                                     with:
-                                      isolate_done: "{% assign agent = steps.plan_containment.output.agent_id %}{% assign st = steps.fetch_isolation.output.data.agentState[agent] %}{% if st.isCompleted %}true{% else %}false{% endif %}"
+                                      isolate_action_id: "{{ steps.isolate_node.output.data.id | default: '' }}"
+                                      isolate_done: "{% if steps.isolate_node.error or steps.isolate_node.output.data.id == blank %}true{% else %}false{% endif %}"
 
-                              - name: summarize_isolation
-                                type: data.set
-                                with:
-                                  isolation: >-
-                                    {%- assign agent = steps.plan_containment.output.agent_id -%}
-                                    {%- assign st = steps.fetch_isolation.output.data.agentState[agent] -%}
-                                    {%- if steps.isolate_node.error or variables.isolate_action_id == "" -%}failed
-                                    {%- elsif st.isCompleted and st.wasSuccessful -%}isolated
-                                    {%- elsif st.isCompleted -%}failed
-                                    {%- else -%}pending{%- endif -%}
-                                  isolation_detail: >-
-                                    {%- if steps.isolate_node.error -%}The isolate action was not submitted: {{ steps.isolate_node.error.message }}
-                                    {%- elsif variables.isolate_action_id == "" -%}Kibana returned no action ID.
-                                    {%- elsif steps.fetch_isolation.output.data.errors -%}{{ steps.fetch_isolation.output.data.errors | join: "; " | truncate: 300 }}{%- endif -%}
+                                  - name: count_isolation_refusal
+                                    type: data.set
+                                    if: "steps.isolate_node.error: *"
+                                    with:
+                                      containment_refused: "${{ variables.containment_refused | plus: 1 }}"
 
-                              - name: log_isolation
-                                type: console
-                                with:
-                                  message: "Isolation of {{ steps.plan_containment.output.host_name }}: {{ variables.isolation }}{% if variables.isolate_action_id != '' %} (action {{ variables.isolate_action_id }}){% endif %}. Pods evicted: {{ variables.move_evicted }}. Evictions refused: {{ variables.move_refused }}. {{ variables.isolation_detail }}"
+                                  - name: poll_isolation
+                                    type: while
+                                    condition: 'not variables.isolate_action_id: "" and variables.isolate_done: "false"'
+                                    max-iterations:
+                                      limit: 24
+                                      on-limit: continue
+                                    steps:
+                                      - name: wait_for_isolation
+                                        type: wait
+                                        with:
+                                          duration: 5s
+
+                                      - name: fetch_isolation
+                                        type: kibana.request
+                                        on-failure:
+                                          continue: true
+                                        with:
+                                          method: GET
+                                          path: "/api/endpoint/action/{{ variables.isolate_action_id }}"
+
+                                      - name: check_isolation
+                                        type: data.set
+                                        with:
+                                          isolate_done: "{% assign agent = steps.plan_containment.output.agent_id %}{% assign st = steps.fetch_isolation.output.data.agentState[agent] %}{% if st.isCompleted %}true{% else %}false{% endif %}"
+
+                                  - name: summarize_isolation
+                                    type: data.set
+                                    with:
+                                      isolation: >-
+                                        {%- assign agent = steps.plan_containment.output.agent_id -%}
+                                        {%- assign st = steps.fetch_isolation.output.data.agentState[agent] -%}
+                                        {%- if steps.isolate_node.error or variables.isolate_action_id == "" -%}failed
+                                        {%- elsif st.isCompleted and st.wasSuccessful -%}isolated
+                                        {%- elsif st.isCompleted -%}failed
+                                        {%- else -%}pending{%- endif -%}
+                                      isolation_detail: >-
+                                        {%- if steps.isolate_node.error -%}The isolate action was not submitted: {{ steps.isolate_node.error.message }}
+                                        {%- elsif variables.isolate_action_id == "" -%}Kibana returned no action ID.
+                                        {%- elsif steps.fetch_isolation.output.data.errors -%}{{ steps.fetch_isolation.output.data.errors | join: "; " | truncate: 300 }}{%- endif -%}
+
+                                  - name: log_isolation
+                                    type: console
+                                    with:
+                                      message: "Isolation of {{ steps.plan_containment.output.host_name }}: {{ variables.isolation }}{% if variables.isolate_action_id != '' %} (action {{ variables.isolate_action_id }}){% endif %}. Pods evicted: {{ variables.move_evicted }}. Evictions refused: {{ variables.move_refused }}. {{ variables.isolation_detail }}"
+                                else:
+                                  - name: log_isolation_held
+                                    type: console
+                                    with:
+                                      message: "Node {{ steps.plan_containment.output.host_name }} was cordoned but not isolated: {{ variables.pods_left }} pod(s) were still on it after 3 minutes. {% if variables.isolate_now == 'timeout' %}The approval to isolate anyway did not complete: {{ steps.approve_partial_isolation.error.message }}{% else %}The analyst chose not to isolate anyway.{% endif %} Pods evicted: {{ variables.move_evicted }}. Evictions refused: {{ variables.move_refused }}."
                             else:
                               - name: log_isolation_rejected
                                 type: console
@@ -2583,7 +2735,7 @@ steps:
                       - name: log_move_not_done
                         type: console
                         with:
-                          message: "Node {{ steps.plan_containment.output.host_name }} was not cordoned or evicted. {% if steps.plan_move.output.ready != 'yes' %}{{ steps.plan_move.output.reason }}{% elsif steps.approve_isolation.error %}The isolation approval did not complete: {{ steps.approve_isolation.error.message }}{% elsif steps.approve_eviction.error %}The eviction approval did not complete: {{ steps.approve_eviction.error.message }}{% elsif variables.isolation_rejected == 'yes' %}The analyst rejected isolation and left the pods in place.{% else %}The move was not confirmed.{% endif %}"
+                          message: "Node {{ steps.plan_containment.output.host_name }} was not cordoned or evicted. {% if steps.plan_move.output.ready != 'yes' %}{{ steps.plan_move.output.reason }}{% elsif steps.approve_isolation.error %}The isolation approval did not complete: {{ steps.approve_isolation.error.message }}{% elsif variables.isolation_rejected == 'yes' and steps.approve_eviction.error %}The eviction approval did not complete: {{ steps.approve_eviction.error.message }}{% elsif variables.isolation_rejected == 'yes' %}The analyst rejected isolation and left the pods in place.{% else %}The move was not confirmed.{% endif %}"
 
           # A containment summary in the pod's case, also when containment
           # did not run, so the case says why.
@@ -2621,21 +2773,21 @@ steps:
                 {% if plan.ready == "yes" -%}
                 {% if plan.isolate_ready == "yes" -%}
                 {% if variables.node_cordoned == "yes" -%}
-                **Pods moved:** {{ variables.move_evicted | default: 0 }} evicted onto the other Ready nodes, {{ variables.move_refused | default: 0 }} eviction(s) refused. DaemonSet pods and pods with no controller stay on the node. Node `{{ steps.plan_move.output.api_node | replace: "`", "'" }}` is unschedulable.
-                {%- elsif steps.cordon_node.error -%}
+                **Pods moved:** {{ variables.move_evicted | default: 0 }} evicted onto the other Ready nodes, {{ variables.move_refused | default: 0 }} eviction(s) refused.{% if variables.pods_gone != "true" %} {{ variables.pods_left }} pod(s) were still on the node after 3 minutes.{% endif %} DaemonSet pods and pods with no controller stay on the node. Node `{{ steps.plan_move.output.api_node | replace: "`", "'" }}` is unschedulable.
+                {%- elsif variables.move_submit == "yes" -%}
                 **Pods moved:** not moved. The node was not cordoned: {{ steps.cordon_node.error.message | replace: "`", "'" }}
+                {%- elsif steps.plan_move.output.ready != "yes" and steps.plan_move.output.reason != blank -%}
+                **Pods moved:** not moved. {{ steps.plan_move.output.reason | replace: "`", "'" }}
                 {%- elsif steps.approve_isolation.error -%}
                 **Pods moved:** not moved. The isolation approval did not complete: {{ steps.approve_isolation.error.message | replace: "`", "'" }}
-                {%- elsif steps.approve_eviction.error -%}
+                {%- elsif variables.isolation_rejected == "yes" and steps.approve_eviction.error -%}
                 **Pods moved:** not moved. The eviction approval did not complete: {{ steps.approve_eviction.error.message | replace: "`", "'" }}
                 {%- elsif variables.isolation_rejected == "yes" -%}
                 **Pods moved:** not moved. The analyst left the pods in place. The node stays schedulable.
-                {%- elsif steps.plan_move.output.ready != "yes" and steps.plan_move.output.reason != blank -%}
-                **Pods moved:** not moved. {{ steps.plan_move.output.reason | replace: "`", "'" }}
                 {% endif %}
 
                 {% endif -%}
-                **Node isolation:** {% if variables.isolation != "" %}{{ variables.isolation }}{% if variables.isolation_detail != "" %} ({{ variables.isolation_detail | replace: "`", "'" }}){% endif %}{% elsif variables.isolation_rejected == "yes" %}rejected; the node stays on the network{% elsif variables.isolate_submit == "no" %}not approved{% if steps.plan_move.output.reason != blank %} ({{ steps.plan_move.output.reason | replace: "`", "'" }}){% endif %}{% elsif plan.isolate_reason != "" %}{{ plan.isolate_reason }}{% else %}not requested{% endif %}
+                **Node isolation:** {% if variables.isolation != "" %}{{ variables.isolation }}{% if variables.isolation_detail != "" %} ({{ variables.isolation_detail | replace: "`", "'" }}){% endif %}{% elsif variables.isolate_submit == "yes" and variables.node_cordoned != "yes" %}not done; the node was not cordoned{% elsif variables.isolate_submit == "yes" and variables.isolate_now == "timeout" %}not done; {{ variables.pods_left }} pod(s) were still on the node and the approval to isolate anyway did not complete{% elsif variables.isolate_submit == "yes" %}not done; {{ variables.pods_left }} pod(s) were still on the node and the analyst chose not to isolate anyway, so the node stays on the network{% elsif variables.isolation_rejected == "yes" %}rejected; the node stays on the network{% elsif variables.isolate_submit == "no" %}not approved{% if steps.plan_move.output.reason != blank %} ({{ steps.plan_move.output.reason | replace: "`", "'" }}){% endif %}{% elsif plan.isolate_reason != "" %}{{ plan.isolate_reason }}{% else %}not requested{% endif %}
                 {%- endif %}
 
                 _Added by the Kubernetes Container Escape Response workflow. Each response action is also in Security → Endpoints → Response actions history._
