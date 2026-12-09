@@ -395,6 +395,9 @@ steps:
                 {%- assign session_call = session_calls | first -%}
                 {%- assign calls = "" | split: "" | push: session_call -%}
               {%- endif -%}
+              {%- comment -%}Without a linked session, an older request still open at the alert time can be among those calls left out.{%- endcomment -%}
+              {%- assign incomplete = false -%}
+              {%- if target.source != "audit" and session_calls.size == 0 and steps.find_exec_calls.output.aggregations.calls.sum_other_doc_count > 0 -%}{%- assign incomplete = true -%}{%- endif -%}
               {%- assign first_ms = 0 -%}
               {%- assign first_time = "" -%}
               {%- assign latest_received_ms = 0 -%}
@@ -447,6 +450,8 @@ steps:
                 "calls": {{ calls | json }},
                 "open": {{ open }},
                 "capped": {{ capped }},
+                "incomplete": {{ incomplete }},
+                "checked_requests": {{ steps.find_exec_calls.output.aggregations.calls.buckets.size | default: 0 }},
                 "case_tag": {{ case_tag | json }},
                 "case_title": {{ case_title | truncate: 160 | json }},
                 "session": {{ session | replace: "`", "'" | truncate: 200 | json }},
@@ -461,12 +466,22 @@ steps:
                   {"range": {"@timestamp": {"gte": {{ limit_from | json }}, "lte": {{ limit_to | json }}}}}
                   {%- if window_to != "" -%},{"range": {"@timestamp": {"lte": {{ window_to | json }}}}}{%- endif -%}
                 ],
+                {%- comment -%}Audit log alerts carry the pod in orchestrator.* with resource type "pods", and the same fields for any other resource they are about. Their cluster name can differ from the one Defend for Containers reports, so only runtime alerts are filtered by cluster.{%- endcomment -%}
                 "alert_filters": [
                   {"term": {"orchestrator.namespace": {{ target.namespace | json }}}},
                   {"term": {"orchestrator.resource.name": {{ target.pod | json }}}},
+                  {"bool": {"minimum_should_match": 1, "should": [
+                    {"terms": {"orchestrator.resource.type": ["Pod", "pods"]}},
+                    {"bool": {"must_not": {"exists": {"field": "orchestrator.resource.type"}}}}
+                  ]}},
                   {"range": {"kibana.alert.original_time": {"gte": {{ window_from | json }}}}},
                   {"range": {"kibana.alert.original_time": {"gte": {{ limit_from | json }}, "lte": {{ limit_to | json }}}}}
                   {%- if window_to != "" -%},{"range": {"kibana.alert.original_time": {"lte": {{ window_to | json }}}}}{%- endif -%}
+                  {%- if target.cluster != "" -%},{"bool": {"minimum_should_match": 1, "should": [
+                    {"term": {"orchestrator.cluster.name": {{ target.cluster | json }}}},
+                    {"term": {"orchestrator.resource.type": "pods"}},
+                    {"bool": {"must_not": {"exists": {"field": "orchestrator.cluster.name"}}}}
+                  ]}}{%- endif -%}
                 ],
                 "runtime_filters": [
                   {"term": {"orchestrator.namespace": {{ target.namespace | json }}}},
@@ -719,6 +734,8 @@ steps:
             type: elasticsearch.search
             with:
               index: ".alerts-security.alerts-{{ workflow.spaceId | default: 'default' }}"
+              # A space where no rule has written an alert has no alerts index.
+              ignore_unavailable: true
               size: "${{ consts.max_attached_alerts }}"
               _source: false
               fields:
@@ -1032,7 +1049,7 @@ steps:
                 {%- assign md = md | push: line | push: "" -%}
                 {%- assign first_call = plan.calls | first -%}
                 {%- assign first_client = clients | first -%}
-                {%- assign container = target.container | default: first_call.container | default: "" -%}
+                {%- assign container = target.container | default: first_call.container | default: "" | replace: "`", "'" | replace: "\r", " " | replace: "\n", " " -%}
                 {%- capture line -%}- Pod: `{{ target.namespace }}/{{ target.pod }}`{% if container != "" %}, container `{{ container }}`{% endif %}{% if container_ids.size > 0 %} (ID `{{ container_ids | join: "`, `" }}`){% endif %}{% if clusters.size == 1 %}, cluster `{{ clusters | first | replace: "`", "'" }}`{% endif %}{%- endcapture -%}
                 {%- assign md = md | push: line -%}
                 {%- if node_hosts.size > 0 -%}
@@ -1143,6 +1160,10 @@ steps:
                 {%- endif -%}
                 {%- if plan.capped -%}
                   {%- capture note -%}- **Window limited.** A matched exec request starts or ends more than {{ consts.max_window_minutes }} minutes from {{ target.anchor }}, and the timeline only covers that long on either side. Raise `max_window_minutes` in consts to see more.{%- endcapture -%}
+                  {%- assign notes = notes | push: note -%}
+                {%- endif -%}
+                {%- if plan.incomplete -%}
+                  {%- capture note -%}- **Exec requests not all checked.** The pod had more exec requests in the {{ consts.exec_lookback_hours }} hours before {{ target.anchor }} than were read, and only the {{ plan.checked_requests }} newest were checked for sessions still open at that time. An older session that was still open is not in this timeline.{%- endcapture -%}
                   {%- assign notes = notes | push: note -%}
                 {%- endif -%}
                 {%- if hits.size == 0 -%}
