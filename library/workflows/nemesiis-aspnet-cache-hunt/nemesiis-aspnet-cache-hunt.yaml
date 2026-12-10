@@ -63,6 +63,7 @@ steps:
       candidates: []
       fleet_page: 1
       fleet_pages: 1
+      started_epoch: "${{ 'now' | date: '%s' | plus: 0 }}"
   - name: discover_windows_enrollments
     type: while
     condition: "${{ variables.fleet_page <= variables.fleet_pages }}"
@@ -115,7 +116,10 @@ steps:
         with:
           agent_id: "{{ foreach.item.id }}"
           server: "{{ foreach.item.server }}"
-          server_status: "{{ foreach.item.eligibility }}"
+          server_status: >-
+            {%- assign elapsed = 'now' | date: '%s' | minus: variables.started_epoch -%}
+            {%- if foreach.item.eligibility == 'eligible' and elapsed >= consts.max_run_seconds -%}Skipped (workflow time budget reached)
+            {%- else -%}{{ foreach.item.eligibility }}{%- endif -%}
           iis_role: Unknown
           w3svc_status: Unobserved
           finding_count: null
@@ -149,7 +153,7 @@ steps:
             type: while
             condition: 'variables.action_state: pending'
             max-iterations: { limit: 40, on-limit: continue }
-            timeout: 5m
+            timeout: 3m
             on-failure: { continue: true }
             steps:
               - name: query_status
@@ -349,6 +353,8 @@ steps:
         {% endfor -%}
 consts:
   path_separator: '\'
+  # Stop starting new hosts after 20m so partial findings emit before the 30m workflow timeout.
+  max_run_seconds: 1200
   # The cache hunt runs only when discovery identifies an IIS candidate.
   phases:
     - id: iis_discovery
@@ -409,7 +415,7 @@ consts:
           AND y.path = f.path
           AND y.sigrule = 'rule aspnet_vb_virtualpath_directive {
             strings:
-              $escape = / virtualPath="[^"]{0,4096}(&quot;|\xE2\x80[\x9C\x9D]|\xEF\xBC\x82)[ \t]*(,|\xEF\xBC\x8C)[ \t]*[-+]?[0-9]+([sSiIlLdDfFrR%@!#]|&amp;)?[ \t]*(\)|\xEF\xBC\x89)[ \t]*(\xE2\x80[\xA8\xA9]|\xC2\x85|&#x[AD];){1,2}[ \t]*[A-Za-z_#:\x5B]/
+              $escape = / virtualPath="[^"]{0,4096}(&quot;|\xE2\x80[\x9C\x9D]|\xEF\xBC\x82)[ \t]*(,|\xEF\xBC\x8C)[ \t]*[-+]?[0-9]+([sSiIlLdDfFrR%@!#]|&amp;)?[ \t]*(\)|\xEF\xBC\x89)([ \t]*(\xE2\x80[\xA8\xA9]|\xC2\x85|&#x[AD];))+[ \t]*[A-Za-z_#:\x5B]/
             condition:
               $escape
           }
