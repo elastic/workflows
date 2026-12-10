@@ -1,0 +1,165 @@
+template-metadata:
+  slug: remediate-network-unblock-source-ip-fortigate
+  version: "1.0.0"
+  availability: ">=9.5.0"
+  name: "Remediate Network - Unblock Source IP (FortiGate)"
+  description: >-
+    Analyst-triggered companion to the FortiGate block workflow. Takes an IP
+    address, removes its address object from the block address group on a
+    Fortinet FortiGate through the FortiOS REST API, then deletes the now-
+    unused address object. FortiOS has no automatic expiry, so this is how a
+    block is lifted. If the original containment case is still open, the
+    outcome is added to it as a comment.
+  solutions: [security]
+  categories: [response, case-management]
+  install:
+    form:
+      - name: fortigate-connector
+        label: "FortiGate HTTP connector"
+        description: >-
+          HTTP connector pointing at the FortiGate management address, e.g.
+          https://fgt.example.com, authenticated with an
+          "Authorization: Bearer <token>" header for a REST API administrator
+          that can write firewall address objects and address groups. Use the
+          same connector as the block workflow.
+        inputType: connector
+        connectorType: .http
+        required: true
+      - name: address-group
+        label: "Block address group"
+        description: >-
+          Name of the address group the block workflow adds attackers to. Must
+          match the value used at block time. The group must keep at least one
+          other member, because FortiOS does not allow an empty address group.
+        inputType: text
+        required: true
+        default: elastic_block
+
+name: Remediate Network - Unblock Source IP (FortiGate)
+description: |
+  Remove the IP's address object from the block address group on the FortiGate
+  (FortiOS REST API), then delete the object, and comment on the open containment
+  case if there is one. Run it manually with the IP that was blocked.
+
+triggers:
+  - type: manual
+    inputs:
+      - name: source_ip
+        type: string
+        description: IP to unblock (e.g. 203.0.113.42), exactly as it was blocked.
+        required: true
+        default: ""
+      - name: reason
+        type: string
+        description: Optional reason, recorded in the case comment.
+        default: ""
+
+consts:
+  address_group: "__install__.address-group"
+
+steps:
+  - name: set_context
+    type: data.set
+    with:
+      source_ip: "{{ inputs.source_ip | strip }}"
+      reason: "{% if inputs.reason != '' and inputs.reason != null %}{{ inputs.reason }}{% else %}manual unblock{% endif %}"
+
+  - name: log_context
+    type: console
+    with:
+      message: "Network unblock (FortiGate) — {{ steps.set_context.output.source_ip }}: {{ steps.set_context.output.reason }}."
+
+  # The value ends up in a URL path or request body on the firewall, so only
+  # a plain address is accepted.
+  - name: classify_ip
+    type: data.set
+    with:
+      is_valid_ip: "{% assign ip = steps.set_context.output.source_ip %}{% assign octets = ip | split: '.' %}{% assign rest = ip | remove: '.' | remove: '0' | remove: '1' | remove: '2' | remove: '3' | remove: '4' | remove: '5' | remove: '6' | remove: '7' | remove: '8' | remove: '9' %}{% if octets.size == 4 and rest == '' %}true{% else %}false{% endif %}"
+
+  - name: gate_valid_ip
+    type: if
+    condition: 'steps.classify_ip.output.is_valid_ip: "true"'
+    steps:
+      # Look up the containment case so the outcome is recorded next to the
+      # original block. The unblock still runs when no case exists.
+      - name: find_existing_case
+        type: cases.findCases
+        with:
+          searchFields: ["title"]
+          search: "{{ steps.set_context.output.source_ip }}"
+          tags: ["network-containment"]
+          status: open
+        on-failure:
+          continue: true
+
+      - name: decide_case
+        type: data.set
+        with:
+          has_case: "{% if steps.find_existing_case.output.total > 0 %}true{% else %}false{% endif %}"
+          existing_case_id: "{% if steps.find_existing_case.output.total > 0 %}{{ steps.find_existing_case.output.cases[0].id }}{% endif %}"
+
+      - name: set_object_names
+        type: data.set
+        with:
+          address_name: "{{ consts.address_group }}_{{ steps.set_context.output.source_ip | replace: '.', '_' }}"
+
+      # Remove the group membership first, then the address object (an object that
+      # is still referenced by a group cannot be deleted).
+      - name: remove_from_block_group
+        type: http
+        connector-id: __install__.fortigate-connector
+        with:
+          path: "/api/v2/cmdb/firewall/addrgrp/{{ consts.address_group }}/member/{{ steps.set_object_names.output.address_name }}"
+          method: DELETE
+        on-failure:
+          retry:
+            max-attempts: 2
+            delay: 5s
+          continue: true
+
+      - name: delete_address_object
+        type: http
+        connector-id: __install__.fortigate-connector
+        with:
+          path: "/api/v2/cmdb/firewall/address/{{ steps.set_object_names.output.address_name }}"
+          method: DELETE
+        on-failure:
+          continue: true
+
+      - name: evaluate_result
+        type: data.set
+        with:
+          unblock_ok: "{% if steps.remove_from_block_group.error %}false{% elsif steps.remove_from_block_group.output.data.status != null and steps.remove_from_block_group.output.data.status != 'success' %}false{% else %}true{% endif %}"
+          object_deleted: "{% if steps.delete_address_object.error %}false{% else %}true{% endif %}"
+          detail: "{% if steps.remove_from_block_group.error %}{{ steps.remove_from_block_group.error }}{% else %}{{ steps.remove_from_block_group.output.data | json }}{% endif %}"
+
+      - name: log_result
+        type: console
+        with:
+          message: "{% if steps.evaluate_result.output.unblock_ok == 'true' %}Removed {{ steps.set_object_names.output.address_name }} from FortiGate group {{ consts.address_group }} (address object deleted: {{ steps.evaluate_result.output.object_deleted }}).{% else %}FortiGate group removal FAILED for {{ steps.set_context.output.source_ip }}: {{ steps.evaluate_result.output.detail }}{% endif %}"
+
+      - name: comment_if_case
+        type: if
+        condition: 'steps.decide_case.output.has_case: "true"'
+        steps:
+          - name: record_outcome
+            type: cases.addComment
+            with:
+              case_id: "{{ steps.decide_case.output.existing_case_id }}"
+              comment: |
+                Perimeter block {% if steps.evaluate_result.output.unblock_ok == 'true' %}LIFTED{% else %}NOT lifted (group removal failed){% endif %} for {{ steps.set_context.output.source_ip }}.
+                - Firewall: FortiGate group "{{ consts.address_group }}", object "{{ steps.set_object_names.output.address_name }}" (object deleted: {{ steps.evaluate_result.output.object_deleted }})
+                - Reason: {{ steps.set_context.output.reason }}
+                - Response: {{ steps.evaluate_result.output.detail }}
+            on-failure:
+              continue: true
+    else:
+      - name: log_skip_invalid_ip
+        type: console
+        with:
+          message: "Skipping unblock — '{{ steps.set_context.output.source_ip }}' is not a valid IPv4 address."
+
+  - name: log_summary
+    type: console
+    with:
+      message: "Network unblock workflow finished for {{ steps.set_context.output.source_ip }}."
