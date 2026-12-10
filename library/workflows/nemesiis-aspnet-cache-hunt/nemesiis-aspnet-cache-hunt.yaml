@@ -1,0 +1,440 @@
+template-metadata:
+  slug: nemesiis-aspnet-cache-hunt
+  version: "1.0.0"
+  availability: ">=9.5.0"
+  name: "Hunt NemesIIS (CVE-2026-142748) ASP.NET Cache Artifacts and w3wp.exe Loads"
+  description: >-
+    Hunt retained NemesIIS (CVE-2026-142748) compiler-cache artifacts on IIS Windows
+    Servers without IIS access logs. Runs live Osquery queries serially across online
+    Windows Server agents with healthy Osquery, scans default .NET Framework
+    (v2.0.50727 and v4.0.30319) .compiled records with YARA, and checks Elastic Defend
+    library events for w3wp.exe loading each referenced App_Web DLL.
+  solutions: [security]
+  categories: [hunting]
+
+name: Hunt NemesIIS (CVE-2026-142748) ASP.NET cache artifacts and w3wp.exe loads
+description: >-
+  Hunts retained NemesIIS (CVE-2026-142748) compiler-cache artifacts without IIS access logs.
+  Runs live Osquery queries serially (one host at a time) on online Windows Server agents with
+  healthy Osquery (all in Fleet, or limited to an optional Fleet KQL filter) to check for IIS,
+  scans default .NET Framework (v2.0.50727 and v4.0.30319) .compiled records with YARA, and
+  checks Elastic Defend library events for w3wp.exe loading each referenced App_Web DLL. A match
+  or load does not prove execution; zero findings does not clear a server.
+tags: [threat-hunting, NemesIIS, CVE-2026-142748, IIS]
+version: "1"
+enabled: true
+settings:
+  timeout: 30m
+triggers:
+  - type: manual
+    inputs:
+      - name: fleet_scope
+        type: string
+        required: false
+        default: ""
+        description: >-
+          Optional Fleet KQL filter to narrow the hunt, for example agent.id:"<agent ID>" or policy_id:"<policy ID>".
+          Leave blank to hunt all online Windows Server agents in Fleet with healthy Osquery (runs up to two live Osquery queries serially, one host at a time).
+outputs:
+  type: object
+  required: [servers, findings, table]
+  properties:
+    servers:
+      type: array
+      description: >-
+        IIS role, W3SVC status, and hunt outcome per Windows agent. Only completed hunts have a finding count;
+        scans default .NET Framework v2.0.50727 and v4.0.30319 caches unless custom tempDirectory paths are added to cache_roots.
+      items: { type: object, additionalProperties: true }
+    findings:
+      type: array
+      description: >-
+        One entry per matching .compiled record, with its path, SHA-256, matched evidence, and DLL path when resolved.
+        Matching w3wp.exe loads within five minutes either side of cache creation include the UTC load time, worker PID, and process entity ID.
+      items: { type: object, additionalProperties: true }
+    table:
+      type: string
+      description: Markdown summary of cache findings, observed worker loads, and server outcomes.
+steps:
+  - name: initialize
+    type: data.set
+    with:
+      servers: []
+      findings: []
+      candidates: []
+      fleet_page: 1
+      fleet_pages: 1
+  - name: discover_windows_enrollments
+    type: while
+    condition: "${{ variables.fleet_page <= variables.fleet_pages }}"
+    max-iterations: { limit: 100, on-limit: fail }
+    steps:
+      - name: list_enrollments
+        type: kibana.request
+        with:
+          method: GET
+          path: /api/fleet/agents
+          query:
+            kuery: "{%- assign scope = inputs.fleet_scope | default: '' | strip -%}{%- if scope.size > 0 -%}({{ scope }}) AND {% endif -%}local_metadata.os.platform:windows"
+            page: "${{ variables.fleet_page }}"
+            perPage: 100
+      - name: fleet_candidates
+        type: data.map
+        items: "${{ steps.list_enrollments.output.items }}"
+        with:
+          fields:
+            id: "{{ item.id }}"
+            server: "{{ item.local_metadata.host.hostname }}"
+            eligibility: >-
+              {%- assign os = item.local_metadata.os.name | downcase -%}
+              {%- if item.status != 'online' -%}Fleet agent {{ item.status | default: 'status unknown' }}
+              {%- elsif os contains 'windows server' -%}
+                {%- assign ready = item.components | where: 'type', 'osquery' | where: 'status', 'HEALTHY' -%}
+                {%- if ready.size > 0 -%}eligible{%- else -%}Osquery unavailable{%- endif -%}
+              {%- else -%}Outside Windows Server scope{%- endif -%}
+      - name: collect_candidates
+        type: data.set
+        with:
+          candidates: "${{ variables.candidates | concat: steps.fleet_candidates.output }}"
+          fleet_total: "${{ steps.list_enrollments.output.total }}"
+          fleet_page: "${{ variables.fleet_page | plus: 1 }}"
+          fleet_pages: "${{ steps.list_enrollments.output.total | divided_by: 100 | ceil }}"
+  - name: count_enrollments
+    type: data.set
+    with:
+      unique_agents: "${{ variables.candidates | map: 'id' | compact | uniq | size }}"
+  - name: incomplete_fleet_scope
+    type: workflow.fail
+    if: "${{ variables.unique_agents != variables.fleet_total or variables.candidates.size != variables.fleet_total }}"
+    with: { message: Fleet returned an incomplete or duplicate agent set. }
+  - name: each_enrollment
+    type: foreach
+    foreach: "${{ variables.candidates }}"
+    steps:
+      - name: select_server
+        type: data.set
+        with:
+          agent_id: "{{ foreach.item.id }}"
+          server: "{{ foreach.item.server }}"
+          server_status: "{{ foreach.item.eligibility }}"
+          iis_role: Unknown
+          w3svc_status: Unobserved
+          finding_count: null
+      - name: discovery_then_hunt
+        type: foreach
+        if: 'variables.server_status: eligible'
+        foreach: "${{ consts.phases }}"
+        steps:
+          - name: start_phase
+            type: data.set
+            with:
+              phase: "${{ foreach.item }}"
+              action_state: pending
+              rows: []
+              page: 0
+              pages: 1
+              result_total: 0
+          - name: submit_query
+            type: kibana.request
+            with:
+              method: POST
+              path: /api/osquery/live_queries
+              body:
+                agent_ids: ["{{ variables.agent_id }}"]
+                queries:
+                  - id: "{{ variables.phase.id }}"
+                    query: "{{ variables.phase.query }}"
+                    platform: windows
+                    snapshot: true
+          - name: await_query
+            type: while
+            condition: 'variables.action_state: pending'
+            max-iterations: { limit: 40, on-limit: continue }
+            timeout: 5m
+            on-failure: { continue: true }
+            steps:
+              - name: query_status
+                type: kibana.request
+                with:
+                  method: GET
+                  path: "/api/osquery/live_queries/{{ steps.submit_query.output.data.action_id }}"
+              - name: read_status
+                type: data.set
+                with:
+                  child_id: "{{ steps.query_status.output.data.queries[0].action_id }}"
+                  docs: "${{ steps.query_status.output.data.queries[0].docs }}"
+                  action_state: >-
+                    {%- assign a = steps.query_status.output.data -%}
+                    {%- assign q = a.queries[0] -%}
+                    {%- if a.status == 'completed' and q.id == variables.phase.id and q.status == 'completed' and q.successful == 1 and q.failed == 0 and q.pending == 0 and q.docs != nil and q.docs >= 0 and q.action_id != blank -%}ready
+                    {%- elsif a.status == 'completed' or a.status == 'failed' or a.status == 'expired' -%}incomplete
+                    {%- else -%}pending{%- endif -%}
+              - name: wait_for_agent
+                type: wait
+                if: 'variables.action_state: pending'
+                with: { duration: 4s }
+          - name: read_results
+            type: while
+            if: 'variables.action_state: ready'
+            condition: "${{ variables.page < variables.pages }}"
+            max-iterations: { limit: 100, on-limit: fail }
+            steps:
+              - name: result_page
+                type: kibana.request
+                with:
+                  method: GET
+                  path: "/api/osquery/live_queries/{{ steps.submit_query.output.data.action_id }}/results/{{ variables.child_id }}"
+                  query:
+                    page: "${{ variables.page }}"
+                    pageSize: 100
+                    kuery: 'agent.id: "{{ variables.agent_id }}"'
+              - name: collect_rows
+                type: data.set
+                with:
+                  rows: "${{ variables.rows | concat: steps.result_page.output.data.edges }}"
+                  result_total: "${{ steps.result_page.output.data.total }}"
+                  page: "${{ variables.page | plus: 1 }}"
+                  pages: "${{ steps.result_page.output.data.total | divided_by: 100 | ceil }}"
+          - name: check_receipt
+            type: data.set
+            with:
+              result_ok: >-
+                {%- assign ids = variables.rows | map: '_id' | compact | uniq -%}
+                {%- assign ok = true -%}
+                {%- for edge in variables.rows -%}
+                  {%- if edge._source.agent.id != variables.agent_id or edge._source.action_id != variables.child_id -%}{%- assign ok = false -%}{%- break -%}{%- endif -%}
+                {%- endfor -%}
+                {%- if variables.action_state == 'ready' and ok and ids.size == variables.docs and variables.rows.size == variables.docs and variables.result_total == variables.docs -%}yes{%- else -%}no{%- endif -%}
+          - name: read_iis_role
+            type: data.set
+            if: "${{ variables.phase.id == 'iis_discovery' and variables.result_ok == 'yes' and variables.docs == 1 }}"
+            with:
+              iis_role: "{{ variables.rows[0]._source.osquery.iis_role | default: 'Unknown' }}"
+              w3svc_status: "{{ variables.rows[0]._source.osquery.w3svc_status | default: 'Unobserved' }}"
+          - name: decide_phase
+            type: data.set
+            with:
+              server_status: >-
+                {%- if variables.phase.id == 'cache_hunt' -%}
+                  {%- if variables.result_ok == 'yes' -%}Cache hunt completed{%- else -%}Cache hunt incomplete{%- endif -%}
+                {%- elsif variables.result_ok != 'yes' or variables.docs != 1 -%}IIS discovery incomplete
+                {%- elsif variables.iis_role == 'Enabled' -%}eligible
+                {%- elsif variables.iis_role == 'Unknown' and variables.w3svc_status != 'Unobserved' -%}eligible
+                {%- elsif variables.iis_role == 'Disabled' or variables.iis_role == 'Absent' -%}
+                  {%- if variables.w3svc_status == 'Unobserved' -%}IIS role disabled or absent{%- else -%}Conflicting role and service evidence{%- endif -%}
+                {%- else -%}IIS role unresolved{%- endif -%}
+          - name: end_phases
+            type: loop.break
+            if: 'not variables.server_status: eligible'
+      - name: count_findings
+        type: data.set
+        if: 'variables.server_status: "Cache hunt completed"'
+        with: { finding_count: "${{ variables.rows.size }}" }
+      - name: server_summary
+        type: data.set
+        with:
+          summary:
+            server: "{{ variables.server }}"
+            agent_id: "{{ variables.agent_id }}"
+            iis_role: "{{ variables.iis_role }}"
+            w3svc_status: "{{ variables.w3svc_status }}"
+            status: "{{ variables.server_status }}"
+            cache_findings: "${{ variables.finding_count }}"
+      - name: keep_server
+        type: data.set
+        with: { servers: "${{ variables.servers | push: variables.summary }}" }
+      - name: each_finding
+        type: foreach
+        if: 'variables.server_status: "Cache hunt completed"'
+        foreach: "${{ variables.rows }}"
+        steps:
+          - name: prepare_lookup
+            type: data.set
+            with:
+              hit: "${{ foreach.item._source.osquery }}"
+              worker_loads: []
+              load_status: >-
+                {%- assign hit = foreach.item._source.osquery -%}
+                {%- assign path = hit.dll_path | default: '' | strip -%}
+                {%- assign created = hit.cache_created_utc | default: '' | strip -%}
+                {%- if path.size == 0 -%}DLL path unresolved
+                {%- elsif created.size == 0 -%}Cache creation time unavailable
+                {%- else -%}lookup{%- endif -%}
+          - name: lookup_if_ready
+            type: while
+            condition: 'variables.load_status: lookup'
+            max-iterations: { limit: 1, on-limit: continue }
+            on-failure: { continue: true }
+            steps:
+              - name: mark_lookup_pending
+                type: data.set
+                with:
+                  load_status: Load lookup failed
+              - name: worker_loads
+                type: elasticsearch.esql.query
+                with:
+                  query: |-
+                    FROM logs-endpoint.events.library-*
+                    | WHERE @timestamp >= TO_DATETIME(?1) - 5 minutes AND @timestamp < TO_DATETIME(?1) + 5 minutes
+                        AND agent.id == ?2 AND event.action == "load"
+                        AND TO_LOWER(process.name) == "w3wp.exe"
+                        AND TO_LOWER(dll.path) == TO_LOWER(?3)
+                    | KEEP @timestamp, process.pid, process.entity_id
+                    | SORT @timestamp ASC
+                    | LIMIT 1000
+                  params:
+                    - "{{ variables.hit.cache_created_utc }}"
+                    - "{{ variables.agent_id }}"
+                    - "{{ variables.hit.dll_path }}"
+              - name: project_loads
+                type: data.map
+                items: "${{ steps.worker_loads.output.values }}"
+                with:
+                  fields:
+                    loaded_utc: "{{ item[0] }}"
+                    worker_pid: "${{ item[1] }}"
+                    process_entity_id: "{{ item[2] }}"
+              - name: load_result
+                type: data.set
+                with:
+                  worker_loads: "${{ steps.project_loads.output }}"
+                  load_status: >-
+                    {%- assign q = steps.worker_loads.output -%}
+                    {%- if q.is_partial != false or q.values.size >= 1000 -%}Load lookup incomplete
+                    {%- elsif q.values.size > 0 -%}Worker load observed
+                    {%- else -%}No matching Defend load event in window{%- endif -%}
+          - name: finding_row
+            type: data.set
+            with:
+              row:
+                server: "{{ variables.server }}"
+                agent_id: "{{ variables.agent_id }}"
+                cache_record: "{{ variables.hit.cache_record }}"
+                cache_path: "{{ variables.hit.path }}"
+                cache_record_sha256: "{{ variables.hit.cache_record_sha256 }}"
+                matched_evidence: "{{ variables.hit.matched_evidence }}"
+                cache_created_utc: "{{ variables.hit.cache_created_utc }}"
+                dll_name: "{{ variables.hit.dll_path | split: consts.path_separator | last | strip }}"
+                dll_path: "{{ variables.hit.dll_path }}"
+                status: "{{ variables.load_status }}"
+                loads: "${{ variables.worker_loads }}"
+          - name: keep_finding
+            type: data.set
+            with:
+              findings: "${{ variables.findings | push: variables.row }}"
+  - name: analyst_results
+    type: workflow.output
+    with:
+      servers: "${{ variables.servers }}"
+      findings: "${{ variables.findings }}"
+      table: |
+        | Server | Generated DLL or cache record | Result | Loaded UTC | Worker PID |
+        |---|---|---|---|---:|
+        {% if variables.servers.size == 0 -%}
+        | | | No Windows agents in the selected Fleet scope | | |
+        {% endif -%}
+        {% assign findings = variables.findings | sort: 'cache_created_utc' -%}
+        {% for r in findings -%}
+        {% if r.loads.size > 0 -%}
+        {% for e in r.loads -%}
+        | {{ r.server }} | {{ r.dll_name }} | {{ r.status }} | {{ e.loaded_utc }} | {{ e.worker_pid }} |
+        {% endfor -%}
+        {% else -%}
+        | {{ r.server }} | {{ r.dll_name | default: r.cache_record }} | {{ r.status }} | | |
+        {% endif -%}
+        {% endfor -%}
+        {% for s in variables.servers -%}
+        {% unless s.cache_findings > 0 -%}
+        | {{ s.server | default: s.agent_id }} | | {{ s.status }}{% if s.cache_findings == 0 %} (0 findings){% endif %} | | |
+        {% endunless -%}
+        {% endfor -%}
+consts:
+  path_separator: '\'
+  # The cache hunt runs only when discovery identifies an IIS candidate.
+  phases:
+    - id: iis_discovery
+      query: |
+        SELECT
+          COALESCE((SELECT statename FROM windows_optional_features
+                    WHERE name = 'IIS-WebServer'), 'Unknown') AS iis_role,
+          COALESCE((SELECT status FROM services
+                    WHERE name = 'W3SVC'), 'Unobserved') AS w3svc_status;
+    - id: cache_hunt
+      query: |
+        WITH windows_root(root) AS (
+          SELECT data FROM registry
+          WHERE key = 'HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion' AND name = 'SystemRoot'
+        ),
+        cache_roots(root) AS (
+          SELECT root || '\Microsoft.NET\Framework\v4.0.30319\Temporary ASP.NET Files' FROM windows_root
+          UNION ALL
+          SELECT root || '\Microsoft.NET\Framework64\v4.0.30319\Temporary ASP.NET Files' FROM windows_root
+          UNION ALL
+          SELECT root || '\Microsoft.NET\Framework\v2.0.50727\Temporary ASP.NET Files' FROM windows_root
+          UNION ALL
+          SELECT root || '\Microsoft.NET\Framework64\v2.0.50727\Temporary ASP.NET Files' FROM windows_root
+          -- Add UNION ALL SELECT 'D:\SiteCache' here for a site's configured compilation tempDirectory.
+        )
+        SELECT DISTINCT
+          'Possible NemesIIS code injection in a cached ASP.NET page' AS finding,
+          'VB directive closure and line break in virtualPath' ||
+            CASE WHEN instr(y.matches, 'vp_response') > 0 THEN ' | HTTP response API' ELSE '' END ||
+            CASE WHEN instr(y.matches, 'vp_machine_name') > 0 THEN ' | Environment.MachineName' ELSE '' END ||
+            CASE WHEN instr(y.matches, 'vp_dns_hostname') > 0 THEN ' | Dns.GetHostName' ELSE '' END ||
+            CASE WHEN instr(y.matches, 'vp_process_start') > 0 THEN ' | Process.Start' ELSE '' END AS matched_evidence,
+          f.filename AS cache_record,
+          strftime('%Y-%m-%dT%H:%M:%SZ', nullif(f.btime, 0), 'unixepoch') AS cache_created_utc,
+          y.path AS path,
+          (SELECT h.sha256 FROM hash AS h WHERE h.path = f.path) AS cache_record_sha256,
+          (
+            SELECT CASE WHEN count(link.count) = count(*)
+                             AND count(DISTINCT d.path) FILTER (WHERE link.count > 0) = 1
+                        THEN min(d.path) FILTER (WHERE link.count > 0) END
+            FROM file AS d
+            LEFT JOIN yara_file AS link
+              ON link.path = f.path
+             AND link.sigrule = 'rule linked_dll {
+              strings:
+                $ref = /(\xEF\xBB\xBF)?(<\?xml[^<>]*\?>[ \t\r\n]*)?<preserve([ \t\r\n]+[A-Za-z_:][A-Za-z0-9_.:-]*="[^"<]*")*[ \t\r\n]+assembly="' || replace(substr(d.filename, 1, length(d.filename) - 4), '.', '[.]') || '([.][dD][lL][lL])?"/
+              condition:
+                $ref at 0
+            }'
+            WHERE d.directory = f.directory AND d.type = 'regular'
+              AND lower(d.filename) GLOB 'app_web_*.dll'
+              AND d.filename NOT GLOB '*[^A-Za-z0-9_.-]*'
+          ) AS dll_path
+        FROM cache_roots AS r
+        CROSS JOIN file AS f
+        CROSS JOIN yara_file AS y
+        WHERE f.path LIKE r.root || '\%%' AND f.filename LIKE '%.compiled' AND f.type = 'regular'
+          AND y.path = f.path
+          AND y.sigrule = 'rule aspnet_vb_virtualpath_directive {
+            strings:
+              $escape = / virtualPath="[^"]{0,4096}(&quot;|\xE2\x80[\x9C\x9D]|\xEF\xBC\x82)[ \t]*(,|\xEF\xBC\x8C)[ \t]*[-+]?[0-9]+([sSiIlLdDfFrR%@!#]|&amp;)?[ \t]*(\)|\xEF\xBC\x89)[ \t]*(\xE2\x80[\xA8\xA9]|\xC2\x85|&#x[AD];){1,2}[ \t]*[A-Za-z_#:\x5B]/
+            condition:
+              $escape
+          }
+          rule vp_response {
+            strings:
+              $api = / virtualPath="[^"]{0,4096}\b(HttpContext[ \t]*\.[ \t]*Current[ \t]*\.[ \t]*Response\b|Response[ \t]*\.[ \t]*(Write|Headers|AddHeader|End)\b)/ nocase
+            condition:
+              aspnet_vb_virtualpath_directive and $api
+          }
+          rule vp_machine_name {
+            strings:
+              $api = / virtualPath="[^"]{0,4096}\bEnvironment[ \t]*\.[ \t]*MachineName\b/ nocase
+            condition:
+              aspnet_vb_virtualpath_directive and $api
+          }
+          rule vp_dns_hostname {
+            strings:
+              $api = / virtualPath="[^"]{0,4096}\bDns[ \t]*\.[ \t]*GetHostName\b/ nocase
+            condition:
+              aspnet_vb_virtualpath_directive and $api
+          }
+          rule vp_process_start {
+            strings:
+              $api = / virtualPath="[^"]{0,4096}\bProcess[ \t]*\.[ \t]*Start\b/ nocase
+            condition:
+              aspnet_vb_virtualpath_directive and $api
+          }'
+          AND y.count > 0;
