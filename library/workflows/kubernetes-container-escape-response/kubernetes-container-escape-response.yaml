@@ -198,16 +198,17 @@ triggers:
         default: ""
 
 settings:
-  # Pods are handled one after another, up to consts.max_targets (5). Each
-  # can wait up to 75 minutes on approvals (15 for the processes, 30 for
-  # isolation, 30 for the follow-up choice) plus a few minutes on response
-  # actions and evictions. Raise this with max_targets.
-  timeout: 8h
-  # Runs for the same pod wait for each other, so two alerts for it can't
-  # both find no open case and each open one. Runs for other pods don't wait
-  # behind a pending approval. A run is keyed by its first alert's pod.
+  # The pod's approvals can wait up to 75 minutes (15 for the processes, 30
+  # for isolation, 30 for the follow-up choice) plus a few minutes on
+  # response actions and evictions.
+  timeout: 2h
+  # A run handles only the pod this key names (see build_targets), so runs
+  # for the same pod wait for each other: two alerts for it can't both find
+  # no open case and each open one, or both act on its processes. Runs for
+  # other pods don't wait behind a pending approval. The key reads the alert
+  # fields in the same order as build_targets.
   concurrency:
-    key: "{{ workflow.id }}:{{ event.alerts[0].orchestrator.namespace | default: event.alerts[0].kubernetes.audit.objectRef.namespace | default: inputs.namespace }}/{{ event.alerts[0].orchestrator.resource.name | default: event.alerts[0].kubernetes.audit.objectRef.name | default: inputs.pod_name }}"
+    key: "{{ workflow.id }}:{{ event.alerts[0].kubernetes.audit.objectRef.namespace | default: event.alerts[0].orchestrator.namespace | default: inputs.namespace | strip }}/{{ event.alerts[0].kubernetes.audit.objectRef.name | default: event.alerts[0].orchestrator.resource.name | default: inputs.pod_name | strip }}"
     strategy: queue
     max: 1
 
@@ -265,7 +266,6 @@ consts:
     - /usr/lib/systemd/system/
     - /lib/systemd/system/
     - /var/lib/kubelet/pki/
-  max_targets: 5
   max_api_rows: 30
   max_identity_rows: 10
   max_container_events: 80
@@ -288,7 +288,9 @@ consts:
   max_timeline_chars: 20000
 
 steps:
-  # One target per pod on the alerts, or one from the manual inputs. Reads
+  # The pod the concurrency key names: the first alert's pod with every alert
+  # of the run on it, or the pod from the manual inputs. Pods of the other
+  # alerts are only counted, since another run can hold their key. Reads
   # from runtime alerts: orchestrator.namespace, orchestrator.resource.name,
   # orchestrator.cluster.name, host.name, container.id and
   # kibana.alert.original_time. Reads from audit log alerts:
@@ -300,8 +302,7 @@ steps:
       {%- assign items = "" | split: "" -%}
       {%- assign targets = "" | split: "" -%}
       {%- assign valid_count = 0 -%}
-      {%- assign dropped = 0 -%}
-      {%- assign max_targets = consts.max_targets | plus: 0 -%}
+      {%- assign other_pods = 0 -%}
       {%- if event.alerts and event.alerts.size > 0 -%}
         {%- for alert in event.alerts -%}
           {%- assign audit = alert.kubernetes.audit -%}
@@ -335,16 +336,17 @@ steps:
           {%- assign item = item_json | json_parse -%}
           {%- assign items = items | push: item -%}
         {%- endfor -%}
+        {%- assign run_item = items | first -%}
         {%- assign keys = items | map: "key" | uniq -%}
         {%- for key in keys -%}
           {%- assign members = items | where: "key", key | sort: "anchor" -%}
           {%- assign first = members | first -%}
           {%- if first.skip_reason == "" -%}
-            {%- if valid_count >= max_targets -%}
-              {%- assign dropped = dropped | plus: 1 -%}
+            {%- if key != run_item.key -%}
+              {%- assign other_pods = other_pods | plus: 1 -%}
               {%- continue -%}
             {%- endif -%}
-            {%- assign valid_count = valid_count | plus: 1 -%}
+            {%- assign valid_count = 1 -%}
           {%- endif -%}
           {%- assign nodes = "" | split: "" -%}
           {%- assign container_ids = "" | split: "" -%}
@@ -386,7 +388,7 @@ steps:
         {%- assign target = target_json | json_parse -%}
         {%- assign targets = targets | push: target -%}
       {%- endif -%}
-      {"valid_count":{{ valid_count }},"dropped":{{ dropped }},"targets":{{ targets | json }}}
+      {"valid_count":{{ valid_count }},"other_pods":{{ other_pods }},"targets":{{ targets | json }}}
 
   # A run where nothing identifies a pod is a misconfiguration (for example the
   # workflow is attached to a rule without pod fields), so it fails visibly.
@@ -400,6 +402,10 @@ steps:
           message: >-
             No pod to investigate:
             {{ steps.build_targets.output.targets | map: "skip_reason" | uniq | join: "; " }}.
+            {% if steps.build_targets.output.other_pods > 0 %}Alerts on
+            {{ steps.build_targets.output.other_pods }} other pod(s) were not
+            investigated, since a run handles only its first alert's pod. Set
+            the rule's workflow action to Run per alert.{% endif %}
 
   # Typed inputs override the consts. Alert runs have no inputs, so they use
   # the consts. containment_refused counts the response action requests
@@ -2289,6 +2295,7 @@ steps:
                       {%- assign wanted = plan.node | downcase -%}
                       {%- assign host = plan.host_name | downcase -%}
                       {%- assign api_node = "" -%}
+                      {%- assign cordoned = false -%}
                       {%- assign safe = "" | split: "" -%}
                       {%- assign reason = "" -%}
                       {%- if steps.list_cluster_nodes.error -%}
@@ -2300,6 +2307,8 @@ steps:
                           {%- assign nm = n.metadata.name | downcase -%}
                           {%- if nm == wanted or nm == host -%}
                             {%- assign api_node = n.metadata.name -%}
+                            {%- assign cordoned = false -%}
+                            {%- if n.spec.unschedulable == true -%}{%- assign cordoned = true -%}{%- endif -%}
                           {%- endif -%}
                         {%- endfor -%}
                         {%- if api_node == "" -%}
@@ -2319,7 +2328,7 @@ steps:
                           {%- endif -%}
                         {%- endif -%}
                       {%- endif -%}
-                      {"ready": {% if reason == "" %}"yes"{% else %}"no"{% endif %}, "reason": {{ reason | json }}, "api_node": {{ api_node | json }}, "safe_nodes": {{ safe | json }}}
+                      {"ready": {% if reason == "" %}"yes"{% else %}"no"{% endif %}, "reason": {{ reason | json }}, "api_node": {{ api_node | json }}, "cordoned": {{ cordoned }}, "safe_nodes": {{ safe | json }}}
 
                   - name: list_node_pods
                     type: kubernetes.request
@@ -2492,10 +2501,61 @@ steps:
                     type: if
                     condition: "${{ variables.move_submit == 'yes' }}"
                     steps:
+                      # Runs for other pods on this node, or an operator, can
+                      # cordon it or the other nodes during the approval
+                      # wait, so the nodes are read again right before the
+                      # cordon. A node that was already cordoned when the move
+                      # was planned is still moved and isolated.
+                      - name: list_nodes_again
+                        type: kubernetes.request
+                        connector-id: __install__.kubernetes-connector
+                        on-failure:
+                          continue: true
+                        with:
+                          method: GET
+                          path: /api/v1/nodes
+
+                      - name: recheck_nodes
+                        type: data.parseJson
+                        on-failure:
+                          continue: true
+                        source: |
+                          {%- assign api_node = steps.plan_move.output.api_node -%}
+                          {%- assign nodes = steps.list_nodes_again.output.items | default: steps.list_nodes_again.output.body.items -%}
+                          {%- assign found = false -%}
+                          {%- assign cordoned = false -%}
+                          {%- assign safe = "" | split: "" -%}
+                          {%- assign reason = "" -%}
+                          {%- if steps.list_nodes_again.error -%}
+                            {%- assign reason = "Could not list nodes again before cordoning: " | append: steps.list_nodes_again.error.message -%}
+                          {%- else -%}
+                            {%- for n in nodes -%}
+                              {%- if n.metadata.name == api_node -%}
+                                {%- assign found = true -%}
+                                {%- if n.spec.unschedulable == true -%}{%- assign cordoned = true -%}{%- endif -%}
+                              {%- elsif n.spec.unschedulable != true -%}
+                                {%- assign ready = "" -%}
+                                {%- for c in n.status.conditions -%}
+                                  {%- if c.type == "Ready" -%}{%- assign ready = c.status -%}{%- endif -%}
+                                {%- endfor -%}
+                                {%- if ready == "True" -%}{%- assign safe = safe | push: n.metadata.name -%}{%- endif -%}
+                              {%- endif -%}
+                            {%- endfor -%}
+                            {%- if found == false -%}
+                              {%- capture reason -%}Node {{ api_node }} is no longer in the Kubernetes API.{%- endcapture -%}
+                            {%- elsif cordoned and steps.find_api_node.output.cordoned != true -%}
+                              {%- capture reason -%}Node {{ api_node }} was cordoned while the approval was pending, by a run for another pod on it or by an operator, so this run leaves its pods and its isolation to them.{%- endcapture -%}
+                            {%- elsif safe.size == 0 -%}
+                              {%- assign reason = "No other Ready node can take the pods any more, so this node is not cordoned or isolated." -%}
+                            {%- endif -%}
+                          {%- endif -%}
+                          {"ready": {% if reason == "" %}"yes"{% else %}"no"{% endif %}, "reason": {{ reason | json }}, "safe_nodes": {{ safe | json }}}
+
                       # Cordon first so an evicted pod cannot come back here.
                       - name: cordon_node
                         type: kubernetes.patchResource
                         connector-id: __install__.kubernetes-connector
+                        if: 'steps.recheck_nodes.output.ready: "yes"'
                         on-failure:
                           continue: true
                         with:
@@ -2509,7 +2569,7 @@ steps:
 
                       - name: check_cordoned
                         type: if
-                        condition: "not steps.cordon_node.error: *"
+                        condition: 'steps.recheck_nodes.output.ready: "yes" and not steps.cordon_node.error: *'
                         steps:
                           - name: reset_pod_wait
                             type: data.set
@@ -2730,7 +2790,7 @@ steps:
                           - name: log_cordon_failed
                             type: console
                             with:
-                              message: "Node {{ steps.plan_move.output.api_node }} was not cordoned, so its pods were not moved and it was not isolated. {{ steps.cordon_node.error.message }}"
+                              message: "Node {{ steps.plan_move.output.api_node }} was not cordoned, so its pods were not moved and it was not isolated. {% if steps.recheck_nodes.output.ready != 'yes' %}{{ steps.recheck_nodes.output.reason | default: steps.recheck_nodes.error.message }}{% else %}{{ steps.cordon_node.error.message }}{% endif %}"
                     else:
                       - name: log_move_not_done
                         type: console
@@ -2774,6 +2834,8 @@ steps:
                 {% if plan.isolate_ready == "yes" -%}
                 {% if variables.node_cordoned == "yes" -%}
                 **Pods moved:** {{ variables.move_evicted | default: 0 }} evicted onto the other Ready nodes, {{ variables.move_refused | default: 0 }} eviction(s) refused.{% if variables.pods_gone != "true" %} {{ variables.pods_left }} pod(s) were still on the node after 3 minutes.{% endif %} DaemonSet pods and pods with no controller stay on the node. Node `{{ steps.plan_move.output.api_node | replace: "`", "'" }}` is unschedulable.
+                {%- elsif variables.move_submit == "yes" and steps.recheck_nodes.output.ready != "yes" -%}
+                **Pods moved:** not moved. {{ steps.recheck_nodes.output.reason | default: steps.recheck_nodes.error.message | replace: "`", "'" }}
                 {%- elsif variables.move_submit == "yes" -%}
                 **Pods moved:** not moved. The node was not cordoned: {{ steps.cordon_node.error.message | replace: "`", "'" }}
                 {%- elsif steps.plan_move.output.ready != "yes" and steps.plan_move.output.reason != blank -%}
@@ -2798,7 +2860,7 @@ steps:
               message: "Skipped alert {{ foreach.item.alert_id }}: {{ foreach.item.skip_reason }}."
 
   # A response action request Kibana refused, for a process or for the
-  # isolation, fails the run after every pod has had its turn. Processes the
+  # isolation, fails the run once containment is done. Processes the
   # endpoint could not act on, for example because they had already exited,
   # and actions still pending on an offline node do not.
   - name: check_containment_refused
@@ -2812,16 +2874,16 @@ steps:
             Kibana refused {{ variables.containment_refused }} response action
             request(s). The run's log and the pods' cases say which.
 
-  # Pods past max_targets were not investigated. Failing after the others had
-  # their turn makes that visible.
-  - name: check_dropped
+  # Alerts on pods other than the first alert's were not investigated.
+  # Failing after the first pod had its turn makes that visible.
+  - name: check_other_pods
     type: if
-    condition: "${{ steps.build_targets.output.dropped > 0 }}"
+    condition: "${{ steps.build_targets.output.other_pods > 0 }}"
     steps:
-      - name: fail_dropped
+      - name: fail_other_pods
         type: workflow.fail
         with:
           message: >-
-            {{ steps.build_targets.output.dropped }} more pod(s) alerted in this
-            run than max_targets ({{ consts.max_targets }}) allows. They were
-            not investigated.
+            Alerts on {{ steps.build_targets.output.other_pods }} other pod(s)
+            were not investigated, since a run handles only its first alert's
+            pod. Set the rule's workflow action to Run per alert.
