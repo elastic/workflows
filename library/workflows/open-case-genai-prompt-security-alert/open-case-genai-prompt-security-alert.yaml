@@ -294,6 +294,8 @@ steps:
           # data are normally known artifacts (build outputs, tools), not
           # credential hashes. Each hash field is checked on its own so an
           # event that stores both SHA-256 and MD5 can match either one.
+          # A missing field is an empty string: MV_APPEND returns null when
+          # either argument is null, and a file event has no process hash.
           - name: query_hash_prevalence
             type: elasticsearch.esql.query
             if: 'steps.alert_ctx.output.kind: "hash" AND steps.classify.output.hash_list: *'
@@ -305,9 +307,9 @@ steps:
                 SET unmapped_fields="nullify";
                 FROM logs-endpoint.events.file-*, logs-endpoint.events.process-*
                 | WHERE @timestamp >= NOW() - {{ consts.hash_lookback_days }} days
-                | EVAL h = MV_APPEND(MV_APPEND(MV_APPEND(MV_APPEND(MV_APPEND(TO_LOWER(file.hash.sha256), TO_LOWER(file.hash.sha1)), TO_LOWER(file.hash.md5)), TO_LOWER(process.hash.sha256)), TO_LOWER(process.hash.sha1)), TO_LOWER(process.hash.md5))
+                | EVAL h = MV_APPEND(MV_APPEND(MV_APPEND(MV_APPEND(MV_APPEND(COALESCE(TO_LOWER(file.hash.sha256), ""), COALESCE(TO_LOWER(file.hash.sha1), "")), COALESCE(TO_LOWER(file.hash.md5), "")), COALESCE(TO_LOWER(process.hash.sha256), "")), COALESCE(TO_LOWER(process.hash.sha1), "")), COALESCE(TO_LOWER(process.hash.md5), ""))
                 | MV_EXPAND h
-                | WHERE h IS NOT NULL AND h IN ({{ steps.classify.output.hash_list }})
+                | WHERE h != "" AND h IN ({{ steps.classify.output.hash_list }})
                 | STATS events = COUNT(*) BY h
                 | LIMIT {{ consts.max_hashes }}
 
@@ -498,7 +500,7 @@ steps:
                     - Provider: {{ steps.alert_ctx.output.provider }}{% if steps.alert_ctx.output.model != "" %}, model `{{ steps.alert_ctx.output.model }}`{% endif %}
                     - Event time: {{ steps.alert_ctx.output.event_time | default: "n/a" }}
                     - Alert: `{{ steps.alert_ctx.output.alert_id | default: "n/a" }}`
-                    - Alert link: {{ kibanaUrl }}{% if workflow.spaceId and workflow.spaceId != 'default' %}/s/{{ workflow.spaceId }}{% endif %}/app/security/alerts/redirect/{{ steps.alert_ctx.output.alert_id }}
+                    - Alert link: {{ kibanaUrl }}{% if workflow.spaceId and workflow.spaceId != 'default' %}/s/{{ workflow.spaceId }}{% endif %}/app/security/alerts/redirect/{{ steps.alert_ctx.output.alert_id }}?index={{ steps.alert_ctx.output.alert_index }}&timestamp={{ steps.alert_ctx.output.event_time }}
                     {%- if steps.attach_alert.error %}
                     - The alert was not attached to this case: {{ steps.attach_alert.error.message | default: "unknown error" }}
                     {%- endif %}
