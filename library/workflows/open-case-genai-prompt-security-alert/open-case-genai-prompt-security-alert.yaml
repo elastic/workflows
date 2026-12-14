@@ -9,14 +9,15 @@ template-metadata:
     malicious assistant response, a leaked credential, a base64-encoded
     payload or a hash string (AWS Bedrock and OpenAI ChatGPT Enterprise logs).
     Reads the alert itself, with no re-run of the rule's query. Each alert is
-    classified (what a base64 payload decodes to, or the
-    hash type checked against your endpoint file and process hashes) and gets a
-    severity. Alerts at or above the minimum severity are added to one open
-    case per user, with a comment that gives the finding and next steps; a
-    later alert for the same user updates that case and raises its severity if
-    needed. Cases hold the user, provider, rule, finding class, scores and the
-    detection rule's own one-line review summary, never prompt text, decoded
-    text or secret values. Takes no response action.
+    classified (what a base64 payload decodes to, or the hash type) and gets a
+    severity. A hash is checked against Elastic Defend file and process events
+    (`logs-endpoint.events.file-*`, `logs-endpoint.events.process-*`). If those
+    indices are missing, the case still opens and says the check did not run.
+    Alerts at or above the minimum severity are added to one open case per
+    user, with a comment that gives the finding and next steps; a later alert
+    for the same user updates that case and raises its severity if needed.
+    Cases hold the user, provider, rule, finding class, and scores, never
+    prompt text, decoded text or secret values. Takes no response action.
   solutions: [security]
   categories: [case-management, detection]
 
@@ -25,7 +26,7 @@ description: >-
   Open or update one case per user when a Security for AI rule fires (prompt
   injection, malicious response, leaked credential, base64 payload, hash
   string). Reads the alert; the case never contains prompt text or secret
-  values.
+  values. A hash is checked against Elastic Defend file and process events.
 enabled: true
 tags:
   - security
@@ -121,7 +122,7 @@ steps:
       - name: alert_ctx
         type: data.set
         with:
-          alert_id: "{{ foreach.item._id | default: '' }}"
+          alert_id: "{% assign a = foreach.item._source | default: foreach.item %}{{ foreach.item._id | default: a['kibana.alert.uuid'] | default: a.kibana.alert.uuid | default: '' }}"
           alert_index: "{{ foreach.item._index | default: '' }}"
           rule_uuid: "{% assign a = foreach.item._source | default: foreach.item %}{{ a['kibana.alert.rule.uuid'] | default: a.kibana.alert.rule.uuid | default: '' }}"
           rule_id: "{% assign a = foreach.item._source | default: foreach.item %}{{ a['kibana.alert.rule.rule_id'] | default: a.kibana.alert.rule.rule_id | default: '' | strip }}"
@@ -145,7 +146,6 @@ steps:
           event_time: "{% assign a = foreach.item._source | default: foreach.item %}{{ a['@timestamp'] | default: '' }}"
           verdict: "{% assign a = foreach.item._source | default: foreach.item %}{{ a['Esql.verdict'] | default: a.Esql.verdict | default: '' | upcase }}"
           confidence: "{% assign a = foreach.item._source | default: foreach.item %}{{ a['Esql.confidence'] | default: a.Esql.confidence | default: '' }}"
-          summary: "{% assign a = foreach.item._source | default: foreach.item %}{{ a['Esql.summary'] | default: a.Esql.summary | default: '' | strip }}"
           model_score: >-
             {%- assign a = foreach.item._source | default: foreach.item -%}
             {%- assign io = a["security_ai.instruction_override.input_messages.probability"] | default: a.security_ai.instruction_override.input_messages.probability | default: "" -%}
@@ -218,40 +218,64 @@ steps:
                 {{ found }}
                 {%- endif -%}
               # Distinct 32, 40 and 64 character hashes on the alert, quoted for
-              # the endpoint check. Quotes are removed so a value cannot end
-              # the string.
+              # the endpoint check. Each value is stripped, lowercased and
+              # unquoted before it is de-duplicated, so the list and the count
+              # describe the same hashes the endpoint query groups together.
               hash_list: >-
                 {%- assign a = foreach.item._source | default: foreach.item -%}
                 {%- assign hin = a["security_ai.hash_string.input_messages.strings"] | default: a.security_ai.hash_string.input_messages.strings | default: "" | join: "," -%}
                 {%- assign hout = a["security_ai.hash_string.output_messages.strings"] | default: a.security_ai.hash_string.output_messages.strings | default: "" | join: "," -%}
-                {%- assign all = hin | append: "," | append: hout | split: "," | uniq -%}
+                {%- assign all = hin | append: "," | append: hout | split: "," -%}
+                {%- assign seen = "|" -%}
                 {%- assign n = 0 -%}
                 {%- for h in all -%}
                 {%- assign t = h | strip | downcase | remove: '"' -%}
+                {%- assign token = "|" | append: t | append: "|" -%}
                 {%- assign len = t | size -%}
+                {%- if t != "" -%}
+                {%- unless seen contains token -%}
+                {%- assign seen = seen | append: t | append: "|" -%}
                 {%- if len == 32 or len == 40 or len == 64 -%}
                 {%- if n < consts.max_hashes -%}{%- if n > 0 -%}, {% endif -%}"""{{ t }}"""{%- assign n = n | plus: 1 -%}{%- endif -%}
+                {%- endif -%}
+                {%- endunless -%}
                 {%- endif -%}
                 {%- endfor -%}
               hash_count: >-
                 {%- assign a = foreach.item._source | default: foreach.item -%}
                 {%- assign hin = a["security_ai.hash_string.input_messages.strings"] | default: a.security_ai.hash_string.input_messages.strings | default: "" | join: "," -%}
                 {%- assign hout = a["security_ai.hash_string.output_messages.strings"] | default: a.security_ai.hash_string.output_messages.strings | default: "" | join: "," -%}
-                {%- assign all = hin | append: "," | append: hout | split: "," | uniq -%}
+                {%- assign all = hin | append: "," | append: hout | split: "," -%}
+                {%- assign seen = "|" -%}
                 {%- assign n = 0 -%}
                 {%- for h in all -%}
-                {%- assign len = h | strip | size -%}
-                {%- if len == 32 or len == 40 or len == 64 -%}{%- if n < consts.max_hashes -%}{%- assign n = n | plus: 1 -%}{%- endif -%}{%- endif -%}
+                {%- assign t = h | strip | downcase | remove: '"' -%}
+                {%- assign token = "|" | append: t | append: "|" -%}
+                {%- assign len = t | size -%}
+                {%- if t != "" -%}
+                {%- unless seen contains token -%}
+                {%- assign seen = seen | append: t | append: "|" -%}
+                {%- if len == 32 or len == 40 or len == 64 -%}
+                {%- if n < consts.max_hashes -%}{%- assign n = n | plus: 1 -%}{%- endif -%}
+                {%- endif -%}
+                {%- endunless -%}
+                {%- endif -%}
                 {%- endfor -%}
                 {{ n }}
               hash_types: >-
                 {%- assign a = foreach.item._source | default: foreach.item -%}
                 {%- assign hin = a["security_ai.hash_string.input_messages.strings"] | default: a.security_ai.hash_string.input_messages.strings | default: "" | join: "," -%}
                 {%- assign hout = a["security_ai.hash_string.output_messages.strings"] | default: a.security_ai.hash_string.output_messages.strings | default: "" | join: "," -%}
-                {%- assign all = hin | append: "," | append: hout | split: "," | uniq -%}
+                {%- assign all = hin | append: "," | append: hout | split: "," -%}
+                {%- assign seen = "|" -%}
                 {%- assign types = "" -%}
                 {%- for h in all -%}
-                {%- assign len = h | strip | size -%}
+                {%- assign t = h | strip | downcase | remove: '"' -%}
+                {%- assign token = "|" | append: t | append: "|" -%}
+                {%- assign len = t | size -%}
+                {%- if t != "" -%}
+                {%- unless seen contains token -%}
+                {%- assign seen = seen | append: t | append: "|" -%}
                 {%- assign ty = "" -%}
                 {%- if len == 32 -%}{%- assign ty = "MD5 or NTLM" -%}
                 {%- elsif len == 40 -%}{%- assign ty = "SHA-1" -%}
@@ -261,12 +285,15 @@ steps:
                 {%- if ty != "" -%}
                 {%- unless types contains ty -%}{%- if types != "" -%}{%- assign types = types | append: ", " -%}{%- endif -%}{%- assign types = types | append: ty -%}{%- endunless -%}
                 {%- endif -%}
+                {%- endunless -%}
+                {%- endif -%}
                 {%- endfor -%}
                 {{ types }}
 
-          # Hashes that also appear as a file or process hash in your own
-          # endpoint data are normally known artifacts (build outputs, tools),
-          # not credential hashes.
+          # Hashes that also appear as a file or process hash in Elastic Defend
+          # data are normally known artifacts (build outputs, tools), not
+          # credential hashes. Each hash field is checked on its own so an
+          # event that stores both SHA-256 and MD5 can match either one.
           - name: query_hash_prevalence
             type: elasticsearch.esql.query
             if: 'steps.alert_ctx.output.kind: "hash" AND steps.classify.output.hash_list: *'
@@ -278,14 +305,15 @@ steps:
                 SET unmapped_fields="nullify";
                 FROM logs-endpoint.events.file-*, logs-endpoint.events.process-*
                 | WHERE @timestamp >= NOW() - {{ consts.hash_lookback_days }} days
-                | EVAL h = TO_LOWER(COALESCE(file.hash.sha256, file.hash.sha1, file.hash.md5, process.hash.sha256, process.hash.sha1, process.hash.md5))
-                | WHERE h IN ({{ steps.classify.output.hash_list }})
+                | EVAL h = MV_APPEND(MV_APPEND(MV_APPEND(MV_APPEND(MV_APPEND(TO_LOWER(file.hash.sha256), TO_LOWER(file.hash.sha1)), TO_LOWER(file.hash.md5)), TO_LOWER(process.hash.sha256)), TO_LOWER(process.hash.sha1)), TO_LOWER(process.hash.md5))
+                | MV_EXPAND h
+                | WHERE h IS NOT NULL AND h IN ({{ steps.classify.output.hash_list }})
                 | STATS events = COUNT(*) BY h
                 | LIMIT {{ consts.max_hashes }}
 
-          # Whether the hashes on the alert also appear in your endpoint data.
-          # check_failed means the endpoint query did not run, so a missing
-          # index or a privilege error is not treated as "no matches".
+          # Whether the hashes on the alert also appear in Elastic Defend data.
+          # check_failed means the query errored. not_checked means there was
+          # no MD5, SHA-1 or SHA-256 value to compare, so the query was skipped.
           - name: hash_verdict
             type: data.set
             with:
@@ -294,6 +322,7 @@ steps:
                 {%- assign matched = steps.query_hash_prevalence.output.values.size | default: 0 | plus: 0 -%}
                 {%- if steps.alert_ctx.output.kind != "hash" -%}
                 {%- elsif steps.query_hash_prevalence.error -%}check_failed
+                {%- elsif steps.classify.output.hash_list == blank -%}not_checked
                 {%- elsif total > 0 and matched >= total -%}known_artifact
                 {%- elsif matched > 0 -%}partly_known
                 {%- else -%}unknown{%- endif -%}
@@ -303,8 +332,9 @@ steps:
           # A base64 payload is high when it decodes to a command or an
           # instruction override, medium for a URL or a possible secret, and
           # not worth a case when it is plain text or undecodable. A hash is low
-          # unless every hash also appears in your endpoint data. A failed
-          # endpoint check opens no case.
+          # unless every compared hash also appears in Elastic Defend data. A
+          # failed check and a hash that was not compared still open a
+          # low-severity case and say the check did not run.
           - name: decide
             type: data.set
             with:
@@ -316,7 +346,7 @@ steps:
                 {%- if b == "shell_command" or b == "instruction_override" -%}high
                 {%- elsif b == "url" or b == "possible_secret" -%}medium{%- endif -%}
                 {%- elsif k == "hash" -%}
-                {%- if steps.hash_verdict.output.state == "unknown" or steps.hash_verdict.output.state == "partly_known" -%}low{%- endif -%}
+                {%- if steps.hash_verdict.output.state == "unknown" or steps.hash_verdict.output.state == "partly_known" or steps.hash_verdict.output.state == "check_failed" or steps.hash_verdict.output.state == "not_checked" -%}low{%- endif -%}
                 {%- endif -%}
               finding: >-
                 {%- assign k = steps.alert_ctx.output.kind -%}
@@ -326,7 +356,7 @@ steps:
                 {%- elsif k == "malicious_response" -%}High-confidence malicious content in an assistant response. The rule's review verdict is {{ ctx.verdict | default: "n/a" }} with confidence {{ ctx.confidence | default: "n/a" }}.{% if ctx.model_score != "" %} Classifier score: {{ ctx.model_score }}.{% endif %}{% if cl.base64_where != "" or cl.obfuscation_where != "" %} Evasion signals on the same alert:{% if cl.base64_where != "" %} base64 in the {{ cl.base64_where }}{% if cl.base64_class != "undecodable" %} that decodes to `{{ cl.base64_class }}`{% endif %}{% endif %}{% if cl.base64_where != "" and cl.obfuscation_where != "" %};{% endif %}{% if cl.obfuscation_where != "" %} obfuscated words in the {{ cl.obfuscation_where }}{% endif %}.{% endif %}
                 {%- elsif k == "credential" -%}A leaked credential matched the rule in the prompt or the model reply. The alert does not say which provider issued it.
                 {%- elsif k == "base64" -%}Base64 payload in the {{ cl.base64_where | default: "prompt or reply" }} that decodes to `{{ cl.base64_class }}`.
-                {%- elsif k == "hash" -%}Hash string in the prompt or reply ({{ cl.hash_types | default: "type unknown" }}). Endpoint check: {% if steps.hash_verdict.output.state == "check_failed" %}could not be run ({{ steps.query_hash_prevalence.error.message | default: "unknown error" }}), so this alert is not added to a case{% elsif steps.hash_verdict.output.state == "partly_known" %}some of the hashes also appear in your endpoint file or process events{% else %}none of the hashes appear in your endpoint file or process events{% endif %}.
+                {%- elsif k == "hash" -%}Hash string in the prompt or reply ({{ cl.hash_types | default: "type unknown" }}). Endpoint check: {% if steps.hash_verdict.output.state == "check_failed" %}could not be run ({{ steps.query_hash_prevalence.error.message | default: "unknown error" }}). Elastic Defend file and process events were not compared, so this hash was not confirmed as a known artifact{% elsif steps.hash_verdict.output.state == "not_checked" %}not run. These hashes are not MD5, SHA-1 or SHA-256, so they were not compared to Elastic Defend file or process hashes{% elsif steps.hash_verdict.output.state == "partly_known" %}some of the hashes also appear in Elastic Defend file or process events{% else %}none of the hashes appear in Elastic Defend file or process events{% endif %}.
                 {%- endif -%}
               next_steps: >-
                 {%- assign k = steps.alert_ctx.output.kind -%}
@@ -335,7 +365,7 @@ steps:
                 {%- elsif k == "prompt_injection" -%}Open the alert and read the conversation. Check whether the assistant complied (the High Confidence Malicious GenAI Assistant Response rule covers that), whether the same user has earlier alerts, and what tools or data the model could reach.
                 {%- elsif k == "malicious_response" -%}Open the alert and read the response. Check what the user asked, whether the model used tools or returned data it should not have, and whether the same user has earlier prompt injection alerts.
                 {%- elsif k == "base64" -%}{% if cl.base64_class == "shell_command" or cl.base64_class == "instruction_override" %}Treat this as a prompt injection or an attempt to run commands. Open the alert and review the conversation, the decoded text and what the model did next.{% else %}Open the alert and check the decoded text. A URL or a word such as password is not proof of an attack.{% endif %}
-                {%- elsif k == "hash" -%}A 32 character hash with no endpoint match could be an NTLM hash, so check whether the prompt discussed credentials or password cracking. If it did, treat it as credential exposure. A hash that matches your own files is normally a build artifact or tool sent for analysis.
+                {%- elsif k == "hash" -%}{%- if steps.hash_verdict.output.state == "check_failed" or steps.hash_verdict.output.state == "not_checked" -%}The endpoint check did not compare this hash to Elastic Defend file or process events. Open the alert and review the hash. Do not treat it as an unmatched NTLM hash.{%- else -%}A 32 character hash with no endpoint match could be an NTLM hash, so check whether the prompt discussed credentials or password cracking. If it did, treat it as credential exposure. A hash that matches your own files is normally a build artifact or tool sent for analysis.{%- endif -%}
                 {%- endif -%}
               user_tag: "genai-prompt-security:{{ steps.alert_ctx.output.user | truncate: 100, '' }}"
 
@@ -409,7 +439,7 @@ steps:
 
                         Security for AI detection rules fired on prompts or model replies from user `{{ steps.alert_ctx.output.user }}`. This case collects the alerts for this user. Each alert adds a comment with the finding and the next steps.
 
-                        The case holds the user, provider, rule, finding class, scores and the detection rule's own one-line review summary. It never holds prompt text, decoded text or secret values: open the attached alert to read the conversation.
+                        The case holds the user, provider, rule, finding class, and scores. It never holds prompt text, decoded text, or secret values. Each comment links to the alert so the conversation can be read there.
 
                         The case severity is the highest severity among its alerts.
                       owner: securitySolution
@@ -467,8 +497,10 @@ steps:
                     - User: `{{ steps.alert_ctx.output.user }}`
                     - Provider: {{ steps.alert_ctx.output.provider }}{% if steps.alert_ctx.output.model != "" %}, model `{{ steps.alert_ctx.output.model }}`{% endif %}
                     - Event time: {{ steps.alert_ctx.output.event_time | default: "n/a" }}
-                    {%- if steps.alert_ctx.output.summary != "" %}
-                    - Rule review summary: {{ steps.alert_ctx.output.summary }}
+                    - Alert: `{{ steps.alert_ctx.output.alert_id | default: "n/a" }}`
+                    - Alert link: {{ kibanaUrl }}{% if workflow.spaceId and workflow.spaceId != 'default' %}/s/{{ workflow.spaceId }}{% endif %}/app/security/alerts/redirect/{{ steps.alert_ctx.output.alert_id }}
+                    {%- if steps.attach_alert.error %}
+                    - The alert was not attached to this case: {{ steps.attach_alert.error.message | default: "unknown error" }}
                     {%- endif %}
 
                     **Next steps:** {{ steps.decide.output.next_steps }}
@@ -482,7 +514,7 @@ steps:
             type: console
             if: 'not steps.decide_case.output.open_case: yes'
             with:
-              message: "{%- if steps.hash_verdict.output.state == 'check_failed' -%}No case: the endpoint hash check failed ({{ steps.query_hash_prevalence.error.message | default: 'unknown error' }}). kind={{ steps.alert_ctx.output.kind }} user={{ steps.alert_ctx.output.user }}{%- else -%}No case: kind={{ steps.alert_ctx.output.kind }} severity={{ steps.decide.output.severity | default: 'none' }} is below consts.min_severity ({{ consts.min_severity }}) or needs no follow-up.{%- endif -%}"
+              message: "No case: kind={{ steps.alert_ctx.output.kind }} severity={{ steps.decide.output.severity | default: 'none' }} is below consts.min_severity ({{ consts.min_severity }}) or needs no follow-up."
 
       - name: log_unsupported
         type: console
