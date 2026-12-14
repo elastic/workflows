@@ -9,10 +9,13 @@ template-metadata:
     Security case per pod. Add it as an action to the Defend for Containers
     escape rules (release_agent and notify_on_release modification, nsenter,
     mount, and debugfs execution) and to Kubernetes Pod Exec Potential Reverse
-    Shell. From 30 minutes before the alert to 60 minutes after, the case
-    timeline joins the Kubernetes audit log (who created and exec'd into the
-    pod, the calls its service account made, and identities that first called
-    the API from the node's IP after the alert), the processes in the pod from
+    Shell, and turn on Run per alert in the action. A run investigates only
+    the first alert's pod, so with a summary action, alerts on other pods are
+    not investigated and the run fails. From 30 minutes before the alert to
+    60 minutes after, the case timeline joins the Kubernetes audit log (who
+    created and exec'd into the pod, the calls its service account made, and
+    identities that first called the API from the node's IP after the
+    alert), the processes in the pod from
     Defend for Containers, what the container's processes did on the node,
     programs first run on the node after the alert, and changes to sensitive
     node paths from Elastic Defend, node logins from System auth logs, and the
@@ -63,10 +66,13 @@ description: |
   Containers, Nsenter Execution with Target Flag Inside Container, Mount
   Execution Detected via Defend for Containers, DebugFS Execution Detected
   via Defend for Containers, and Kubernetes Pod Exec Potential Reverse Shell.
+  Turn on Run per alert in the rule's workflow action. A run investigates
+  only the first alert's pod, so with a summary action, alerts on other pods
+  are not investigated and the run fails once that pod is done.
 
-  Alerts are grouped by pod. The earliest alert on the pod is the escape
-  time, and every source is read from consts.before_minutes before it to
-  consts.after_minutes after it:
+  The alert time is the escape time (the earliest one when the run has
+  several alerts on the pod), and every source is read from
+  consts.before_minutes before it to consts.after_minutes after it:
   - Kubernetes audit logs: who created the pod (up to consts.baseline_hours
     earlier), who exec'd into it and with which command, the calls its
     service account made, and identities that called the API from the node's
@@ -95,7 +101,7 @@ description: |
   is one. Audit logs carry no cluster name, so two clusters with the
   same namespace and pod name share a case.
 
-  After the report, each pod is contained on its node with Elastic Defend.
+  After the report, the pod is contained on its node with Elastic Defend.
   The node's endpoint is looked up in the endpoint metadata by host name.
   When several endpoints report that name, the one reporting the node's IP
   from Kubernetes state metrics is used; if none or more than one does, the
@@ -134,7 +140,7 @@ description: |
   consts.protected_nodes are never cordoned or isolated. The approval is also
   written on the pod's case, with a link to this execution. Each response
   action is logged in that case, which also gets a containment summary. A
-  request Kibana refuses fails the run after every pod has had its turn.
+  request Kibana refuses fails the run once containment is done.
 tags:
   - security
   - kubernetes
@@ -409,7 +415,7 @@ steps:
 
   # Typed inputs override the consts. Alert runs have no inputs, so they use
   # the consts. containment_refused counts the response action requests
-  # Kibana refused, across every pod.
+  # Kibana refused.
   - name: read_request
     type: data.set
     with:
@@ -2872,7 +2878,7 @@ steps:
         with:
           message: >-
             Kibana refused {{ variables.containment_refused }} response action
-            request(s). The run's log and the pods' cases say which.
+            request(s). The run's log and the pod's case say which.
 
   # Alerts on pods other than the first alert's were not investigated.
   # Failing after the first pod had its turn makes that visible.
