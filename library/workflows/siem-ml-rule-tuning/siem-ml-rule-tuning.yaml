@@ -14,9 +14,10 @@ template-metadata:
     narrowed to a second field when that field covers most of the pattern's
     records, and is only suggested after checking that the
     fields exist in the datafeed's indices. Warns when the rule raised only a
-    few alerts. When the evidence is strong enough, an Agent Builder agent
-    weighs the options, cites the evidence behind its claims and assesses
-    whether the pattern looks benign. Advisory by default. On a manual run with
+    few alerts. On a manual run, when the evidence is strong enough, an Agent
+    Builder agent weighs the options, cites the evidence behind its claims and
+    assesses whether the pattern looks benign. An alert-triggered run keeps the
+    report and does not call the agent. Advisory by default. On a manual run with
     apply_changes set to true, it can raise the rule's anomaly threshold or
     replace the datafeed query with the filtered one, but only the single change
     the agent recommends, and only after a person approves it in the run.
@@ -113,7 +114,20 @@ tags:
 settings:
   timeout: 60m
   concurrency:
-    key: "{{ workflow.id }}-{{ inputs.rule_id | default: event.alerts[0].kibana.alert.rule.rule_id | default: 'none' }}"
+    # Same order as resolve_rule: manual input, then the flattened alert key,
+    # then the nested key. An empty input must not hide the alert's rule id,
+    # or two different rules share workflow.id-none and one run is dropped.
+    key: >-
+      {{ workflow.id }}-{%- assign manual = inputs.rule_id | default: "" | strip -%}
+      {%- if manual != "" -%}{{ manual }}
+      {%- elsif event.alerts and event.alerts.size > 0 -%}
+      {%- assign a0 = event.alerts[0] -%}
+      {%- if a0["kibana.alert.rule.rule_id"] -%}{{ a0["kibana.alert.rule.rule_id"] | strip }}
+      {%- elsif a0.kibana.alert.rule.rule_id -%}{{ a0.kibana.alert.rule.rule_id | strip }}
+      {%- else -%}none
+      {%- endif -%}
+      {%- else -%}none
+      {%- endif -%}
     strategy: drop
     max: 1
 consts:
@@ -321,8 +335,10 @@ steps:
         size: 0
         track_total_hits: true
         # Pair each influencer field name with its own values, so a record with
-        # host.name and user.name influencers is never cross-matched. Reading
-        # _source works whether or not the influencers field is mapped as nested.
+        # host.name and user.name influencers is never cross-matched. The job
+        # id is the first segment so a multi-job rule does not assign the pair
+        # to a different job. Reading _source works whether or not the
+        # influencers field is mapped as nested.
         runtime_mappings:
           infl_pair:
             type: keyword
@@ -330,13 +346,15 @@ steps:
               source: |
                 def infl = params._source.influencers;
                 if (infl == null) { return; }
+                def job = params._source.job_id;
+                if (job == null) { job = ''; }
                 for (def i : infl) {
                   def vals = i.influencer_field_values;
                   if (vals == null) { continue; }
                   if (vals instanceof List) {
-                    for (def v : vals) { emit(i.influencer_field_name + '|||' + v); }
+                    for (def v : vals) { emit(job + '|||' + i.influencer_field_name + '|||' + v); }
                   } else {
-                    emit(i.influencer_field_name + '|||' + vals);
+                    emit(job + '|||' + i.influencer_field_name + '|||' + vals);
                   }
                 }
           # One value per record: job, detector and the by / partition / over
@@ -502,9 +520,10 @@ steps:
         {%- assign agg = steps.search_records.output.aggregations.alerting -%}
         {%- assign e = agg.entities.buckets[0] -%}
         {%- assign i = agg.pairs.buckets[0] -%}
-        {%- assign first_job = steps.extract_rule.output.job_ids_csv | split: "," | first -%}
         {%- if e -%}entity@@@{{ e.key }}@@@{{ e.doc_count }}@@@{{ e.first_seen.value }}@@@{{ e.last_seen.value }}
-        {%- elsif i -%}influencer@@@{{ first_job }}|||-1|||{{ i.key }}@@@{{ i.doc_count }}@@@{{ i.first_seen.value }}@@@{{ i.last_seen.value }}
+        {%- elsif i -%}
+        {%- assign ik = i.key | split: "|||" -%}
+        influencer@@@{{ ik[0] }}|||-1|||{{ ik[1] }}|||{{ ik[2] }}@@@{{ i.doc_count }}@@@{{ i.first_seen.value }}@@@{{ i.last_seen.value }}
         {%- endif -%}
 
   - name: compute_top_base
@@ -593,7 +612,7 @@ steps:
         {%- for ib in top.influencers.buckets -%}
         {%- if hit == "" -%}
         {%- assign kv = ib.key | split: "|||" -%}
-        {%- assign needle = "," | append: kv[0] | append: "," -%}
+        {%- assign needle = "," | append: kv[1] | append: "," -%}
         {%- assign within = ib.doc_count | times: 100 | divided_by: tcount | round -%}
         {%- assign overall = 0 -%}
         {%- for g in agg.pairs.buckets -%}
@@ -601,7 +620,8 @@ steps:
         {%- endfor -%}
         {%- unless tuple_fields contains needle -%}
         {%- if within >= consts.narrow_min_pct and overall < consts.generic_influencer_pct -%}
-        {%- assign hit = ib.key | append: "@@@" | append: ib.doc_count | append: "@@@" | append: ib.first_seen.value | append: "@@@" | append: ib.last_seen.value -%}
+        {%- assign pair = kv[1] | append: "|||" | append: kv[2] -%}
+        {%- assign hit = pair | append: "@@@" | append: ib.doc_count | append: "@@@" | append: ib.first_seen.value | append: "@@@" | append: ib.last_seen.value -%}
         {%- endif -%}
         {%- endunless -%}
         {%- endif -%}
@@ -757,12 +777,15 @@ steps:
 
   # Calls the Agent Builder tuning agent (its ID, tool and instructions are
   # described in the prerequisite block at the top of this file). Runs only when
-  # the evidence gate passed. It receives the computed evidence and the
-  # workflow's own candidate recommendation, and returns a schema-constrained
-  # assessment. The report is still built if the agent fails or returns nothing.
+  # the evidence gate passed and the run was not triggered by an alert. Alert
+  # runs keep the search and the report, and they cannot apply a change, so
+  # they do not repeat the agent call on every rule execution. Manual runs
+  # still call the agent. It receives the computed evidence and the workflow's
+  # own candidate recommendation, and returns a schema-constrained assessment.
+  # The report is still built if the agent fails or returns nothing.
   - name: invoke_tuning_agent
     type: ai.agent
-    if: 'steps.compute_gate.output.gate: "pass"'
+    if: 'steps.compute_gate.output.gate: "pass" and not execution.triggeredBy: "alert"'
     agent-id: "{{ consts.agent_id }}"
     create-conversation: false
     timeout: 600s
@@ -820,7 +843,7 @@ steps:
         **Most anomalous patterns (detector|||field|||value... buckets) among records at or above the threshold, with doc_count and first/last seen (epoch ms):**
         {{ steps.search_records.output.aggregations.alerting.entities.buckets | json }}
 
-        **Top influencer (field|||value) buckets, same records:**
+        **Top influencer (job_id|||field|||value) buckets, same records:**
         {{ steps.search_records.output.aggregations.alerting.pairs.buckets | json }}
 
         **Records at or above the threshold per 7 days (oldest first):**
@@ -1003,7 +1026,7 @@ steps:
         |---|---|---|---|
         {%- for b in steps.search_records.output.aggregations.alerting.pairs.buckets %}
         {%- assign kv = b.key | split: "|||" %}
-        | `{{ kv[0] }}` | `{{ kv[1] }}` | {{ b.doc_count }} | {{ b.doc_count | times: 100 | divided_by: a | round }}% |
+        | `{{ kv[1] }}` | `{{ kv[2] }}` | {{ b.doc_count }} | {{ b.doc_count | times: 100 | divided_by: a | round }}% |
         {%- endfor %}
 
         ### Recommendations (safest first)
@@ -1124,7 +1147,7 @@ steps:
         {%- endif -%}
         {%- elsif act == "datafeed_filter" -%}
         {%- if steps.compute_fit.output.dominant != "yes" or steps.compute_fit.output.field_state != "ok" or steps.compute_fit.output.filter_query == "" -%}datafeed_filter_not_ready
-        {%- elsif tv != "" and tv_in_label != "yes" -%}target_mismatch
+        {%- elsif tv == "" or tv_in_label != "yes" -%}target_mismatch
         {%- elsif conf != "high" -%}low_confidence
         {%- else -%}datafeed
         {%- endif -%}
@@ -1344,6 +1367,28 @@ steps:
               method: POST
               path: "/_ml/datafeeds/{{ steps.pick_datafeed.output.datafeed_id }}/_stop"
 
+          # _stop can report an error after the feed has already stopped, or
+          # while it is still stopping. Read stats before deciding whether the
+          # feed is still running, needs a restart, or is in an unknown state.
+          # The query is not applied on this path.
+          - name: get_datafeed_stats_after_stop
+            type: elasticsearch.request
+            if: 'steps.stop_datafeed.error: *'
+            on-failure:
+              continue: true
+            with:
+              method: GET
+              path: "/_ml/datafeeds/{{ steps.pick_datafeed.output.datafeed_id }}/_stats"
+
+          - name: set_stop_reconcile
+            type: data.set
+            if: 'steps.stop_datafeed.error: *'
+            with:
+              state: >-
+                {%- if steps.get_datafeed_stats_after_stop.error -%}unknown
+                {%- else -%}{{ steps.get_datafeed_stats_after_stop.output.datafeeds[0].state | default: "unknown" }}
+                {%- endif -%}
+
           - name: update_datafeed
             type: elasticsearch.request
             if: 'steps.check_datafeed_unchanged.output.state: "unchanged" AND not steps.stop_datafeed.error: *'
@@ -1354,11 +1399,23 @@ steps:
               path: "/_ml/datafeeds/{{ steps.pick_datafeed.output.datafeed_id }}/_update"
               body: "${{ steps.parse_datafeed_body.output }}"
 
-          # Always put the datafeed back to started if this workflow stopped it,
-          # even when the update failed.
+          # Always put the datafeed back to started if this workflow stopped it
+          # cleanly, even when the update failed.
           - name: start_datafeed
             type: elasticsearch.request
             if: 'steps.check_datafeed_unchanged.output.state: "unchanged" AND steps.check_datafeed_unchanged.output.was_started: yes AND not steps.stop_datafeed.error: *'
+            on-failure:
+              continue: true
+            with:
+              method: POST
+              path: "/_ml/datafeeds/{{ steps.pick_datafeed.output.datafeed_id }}/_start"
+
+          # Stop reported an error but stats say the feed is stopped. Do not
+          # change the query. Start it again so a previously running feed is
+          # not left stopped.
+          - name: restart_datafeed
+            type: elasticsearch.request
+            if: 'steps.stop_datafeed.error: * AND steps.set_stop_reconcile.output.state: "stopped"'
             on-failure:
               continue: true
             with:
@@ -1381,7 +1438,13 @@ steps:
                 {%- assign after_q = steps.get_datafeed_after.output.datafeeds[0].query | json -%}
                 {%- assign want_q = steps.parse_datafeed_body.output.query | json -%}
                 {%- if steps.check_datafeed_unchanged.output.state != "unchanged" -%}{{ steps.check_datafeed_unchanged.output.state }}
-                {%- elsif steps.stop_datafeed.error -%}stop_failed
+                {%- elsif steps.stop_datafeed.error -%}
+                {%- assign st = steps.set_stop_reconcile.output.state | default: "unknown" -%}
+                {%- if st == "started" -%}stop_failed
+                {%- elsif st == "stopped" -%}
+                {%- if steps.restart_datafeed.error -%}start_failed{%- else -%}restored{%- endif -%}
+                {%- else -%}stop_unresolved
+                {%- endif -%}
                 {%- elsif steps.start_datafeed.error -%}start_failed
                 {%- elsif steps.update_datafeed.error -%}update_failed
                 {%- elsif after_q == want_q -%}applied
@@ -1397,10 +1460,15 @@ steps:
         {%- elsif plan == "datafeed" -%}
         {%- if steps.datafeed_decision.output.approved == "yes" -%}{{ steps.datafeed_final.output.status | default: "unknown" }}{%- else -%}not_approved{%- endif -%}
         {%- else -%}{{ plan }}{%- endif -%}
-      # Only start_failed leaves something broken: the job is left without a
-      # running datafeed.
+      # start_failed: a feed this workflow stopped could not be started again.
+      # stop_unresolved: a failed stop left the feed neither started nor stopped.
+      # A feed that is still started (stop_failed) or was restarted without a
+      # query change (restored) is not broken.
       broken: >-
-        {%- if steps.datafeed_final.output.status == "start_failed" and steps.datafeed_decision.output.approved == "yes" -%}yes{%- endif -%}
+        {%- assign st = steps.datafeed_final.output.status -%}
+        {%- if steps.datafeed_decision.output.approved == "yes" -%}
+        {%- if st == "start_failed" or st == "stop_unresolved" -%}yes{%- endif -%}
+        {%- endif -%}
 
   - name: log_apply_result
     type: console
@@ -1436,4 +1504,5 @@ steps:
     type: workflow.fail
     if: 'steps.set_apply_result.output.broken: "yes"'
     with:
-      message: "Datafeed {{ steps.pick_datafeed.output.datafeed_id }} was stopped by this workflow and could not be started again. Start it with POST _ml/datafeeds/{{ steps.pick_datafeed.output.datafeed_id }}/_start. Update status: {{ steps.datafeed_final.output.status }}."
+      message: >-
+        Datafeed {{ steps.pick_datafeed.output.datafeed_id }} was running and this workflow could not confirm it is running again (status: {{ steps.datafeed_final.output.status }}). If it is not started, start it with POST _ml/datafeeds/{{ steps.pick_datafeed.output.datafeed_id }}/_start.
