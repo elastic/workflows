@@ -28,12 +28,20 @@ jobs:
           - name: serverless
             schema_url: https://workflows.elastic.co/schema/v1/serverless
             blocking: true
+            # The serverless schema is built with elastic/kibana#309209
+            # (step branches via $ref): no Maglev workaround needed.
+            node_flags: ''
           - name: release
             # Bump both versions to the latest released Kibana minor. Templates
             # whose `availability` excludes `kibana_version` are skipped.
             kibana_version: 9.6.0
             schema_url: https://workflows.elastic.co/schema/v1/9.6.0/release
             blocking: true
+            # TODO(#186): drop once the release schema is built with
+            # elastic/kibana#309209. The 9.6.0 and 9.6.1 schemas still inline
+            # every step branch: Maglev peaks at ~14 GB compiling them (runner
+            # has 16 GB) vs ~1.8 GB with the flag.
+            node_flags: --no-maglev
     name: validate (${{ matrix.name }})
     continue-on-error: ${{ !matrix.blocking }}
     steps:
@@ -60,18 +68,19 @@ jobs:
         env:
           WORKFLOWS_SCHEMA_CDN_URL: ${{ matrix.schema_url }}
           WORKFLOWS_KIBANA_VERSION: ${{ matrix.kibana_version }}
-        # TODO(#186): back to `npm run validate:templates` (and examples below) once
-        # the CDN serves a schema built with elastic/kibana#309209. Maglev needs over
-        # 10 GB to compile the current schema's validator, more than the runner has.
-        # The flag isn't allowed in NODE_OPTIONS, hence calling node directly.
-        run: node --no-maglev scripts/validate-workflows.mjs library/workflows --recursive --variant template --json reports/templates.json
+          NODE_FLAGS: ${{ matrix.node_flags }}
+        # Calls node directly: --no-maglev isn't allowed in NODE_OPTIONS. Once no
+        # matrix entry sets node_flags, go back to `npm run validate:templates`
+        # (and examples below).
+        run: node $NODE_FLAGS scripts/validate-workflows.mjs library/workflows --recursive --variant template --json reports/templates.json
       - name: Validate examples
         # Run even if the templates step failed, so both results are reported.
         if: ${{ !cancelled() && steps.schema.outputs.published == 'true' }}
         env:
           WORKFLOWS_SCHEMA_CDN_URL: ${{ matrix.schema_url }}
           WORKFLOWS_KIBANA_VERSION: ${{ matrix.kibana_version }}
-        run: node --no-maglev scripts/validate-workflows.mjs examples --recursive --variant strict --json reports/examples.json
+          NODE_FLAGS: ${{ matrix.node_flags }}
+        run: node $NODE_FLAGS scripts/validate-workflows.mjs examples --recursive --variant strict --json reports/examples.json
       - name: Upload validation reports
         # Run after failed validation too: validate-report.yml reads these.
         if: ${{ !cancelled() && steps.schema.outputs.published == 'true' }}
