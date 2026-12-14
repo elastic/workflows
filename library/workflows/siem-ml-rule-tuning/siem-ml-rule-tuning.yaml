@@ -151,7 +151,7 @@ consts:
   min_alerts: 5
   # A second field narrows the filter when it appears on at least this
   # percentage of the pattern's own records, unless it is on at least
-  # generic_influencer_pct of all records at or above the threshold (then it
+  # generic_influencer_pct of the alerting records of that job (then it
   # says little, like event.module = endpoint).
   narrow_min_pct: 60
   generic_influencer_pct: 90
@@ -426,6 +426,18 @@ steps:
                   last_seen:
                     max:
                       field: timestamp
+              # Influencer pairs counted per job. The generic-influencer check
+              # divides a pair by this job's alerting records, because a
+              # datafeed change applies to one job.
+              by_job:
+                terms:
+                  field: job_id
+                  size: 50
+                aggs:
+                  pairs:
+                    terms:
+                      field: infl_pair
+                      size: 10
               entities:
                 terms:
                   field: entity_pair
@@ -595,8 +607,8 @@ steps:
 
   # Narrow the pattern with one more field when it covers most of the pattern's
   # own records. A second field is skipped when it is already part of the
-  # pattern, or when it is on nearly all records (so it says little). Encoded as
-  # field|||value@@@records@@@first_ms@@@last_ms, or empty.
+  # pattern, or when it is on nearly all alerting records of that job (so it
+  # says little). Encoded as field|||value@@@records@@@first_ms@@@last_ms, or empty.
   - name: find_narrowing
     type: data.set
     with:
@@ -615,11 +627,19 @@ steps:
         {%- assign needle = "," | append: kv[1] | append: "," -%}
         {%- assign within = ib.doc_count | times: 100 | divided_by: tcount | round -%}
         {%- assign overall = 0 -%}
-        {%- for g in agg.pairs.buckets -%}
-        {%- if g.key == ib.key -%}{%- assign overall = g.doc_count | times: 100 | divided_by: a | round -%}{%- endif -%}
+        {%- assign job_found = "" -%}
+        {%- for jb in agg.by_job.buckets -%}
+        {%- if jb.key == kv[0] -%}
+        {%- assign job_found = "yes" -%}
+        {%- assign pair_n = 0 -%}
+        {%- for g in jb.pairs.buckets -%}
+        {%- if g.key == ib.key -%}{%- assign pair_n = g.doc_count -%}{%- endif -%}
+        {%- endfor -%}
+        {%- if jb.doc_count > 0 -%}{%- assign overall = pair_n | times: 100 | divided_by: jb.doc_count | round -%}{%- endif -%}
+        {%- endif -%}
         {%- endfor -%}
         {%- unless tuple_fields contains needle -%}
-        {%- if within >= consts.narrow_min_pct and overall < consts.generic_influencer_pct -%}
+        {%- if job_found == "yes" and within >= consts.narrow_min_pct and overall < consts.generic_influencer_pct -%}
         {%- assign pair = kv[1] | append: "|||" | append: kv[2] -%}
         {%- assign hit = pair | append: "@@@" | append: ib.doc_count | append: "@@@" | append: ib.first_seen.value | append: "@@@" | append: ib.last_seen.value -%}
         {%- endif -%}
