@@ -1,0 +1,1439 @@
+template-metadata:
+  slug: siem-ml-rule-tuning
+  version: "1.0.0"
+  availability: ">=9.5.0"
+  name: "SIEM ML Rule Tuning"
+  description: >-
+    Recommend how to tune a noisy machine learning detection rule. Reads the
+    rule, its anomaly detection job and its datafeed, then analyses the job's
+    anomaly records and the rule's alerts over the lookback window. Reports
+    the score distribution, the patterns and influencers that drive the
+    anomalies, what a higher anomaly threshold would remove, and whether a
+    datafeed filter fits the dominant pattern. A filter wraps the job's own
+    datafeed query, or matches all events when that query is absent. It is
+    narrowed to a second field when that field covers most of the pattern's
+    records, and is only suggested after checking that the
+    fields exist in the datafeed's indices. Warns when the rule raised only a
+    few alerts. When the evidence is strong enough, an Agent Builder agent
+    weighs the options, cites the evidence behind its claims and assesses
+    whether the pattern looks benign. Advisory by default. On a manual run with
+    apply_changes set to true, it can raise the rule's anomaly threshold or
+    replace the datafeed query with the filtered one, but only the single change
+    the agent recommends, and only after a person approves it in the run.
+    Requires an Agent Builder agent configured at install time.
+  solutions: [security]
+  categories: [detection, ai-agent]
+  install:
+    form:
+      - name: tuning-agent-id
+        label: "Tuning agent ID"
+        description: >-
+          The Agent Builder agent that assesses the anomaly evidence and
+          recommends the tuning action. Create this agent in Agent Builder
+          before running the workflow; the default matches the standard setup.
+        inputType: text
+        required: true
+        default: "ml-rule-tuning"
+
+# Prerequisite: Agent Builder setup
+#
+# After the evidence gate passes, this workflow asks an Agent Builder agent
+# (the one named in consts.agent_id below) to weigh the tuning options. Create
+# that agent before running the workflow, with the custom instructions below,
+# and give it the built-in platform.core.execute_esql tool so it can check the
+# evidence with read-only ES|QL queries. The workflow supplies all the evidence
+# in its prompt, so the agent still works if the tool is not attached. The agent
+# only recommends. The workflow, not the agent, can apply a threshold change or
+# a datafeed filter, and only after a person approves it.
+#
+# Custom instructions:
+#   You are ml-rule-tuning, the Agent Builder agent for the SIEM ML Rule
+#   Tuning workflow. The workflow has already checked that enough anomaly
+#   records exist. Recommend how to tune a noisy machine learning detection
+#   rule from the evidence in the message.
+#   Response format:
+#   - Structured JSON only (no markdown wrapper). Do not ask questions.
+#   - Do not re-fetch the rule, the job or the datafeed; they are in the message.
+#   Evidence rules:
+#   - Quote counts, scores and dates only from the evidence in the message or
+#     from your own query results. Never invent them.
+#   - Every number or fact in recommendation_markdown needs an entry in
+#     evidence_citations: the claim, and where it comes from (a table row in
+#     the message, or a query you ran). Do not generalise a count from all
+#     records to the pattern: if the evidence shows a value on 7 of the 12
+#     records of the pattern, say 7 of 12, not "consistently".
+#   - If a count you get from your own query differs from the workflow's
+#     evidence, add it to evidence_discrepancies, say what differs, and list the
+#     query in queries_run. Use an empty array when everything matches.
+#   Tool use (platform.core.execute_esql, optional):
+#   - Query only .ml-anomalies-* (filter on the job ids given) and the alerts
+#     index named in the message. Every query needs a time bound and a LIMIT.
+#   - Use it to check the candidate pattern, for example: does the pattern also
+#     appear under other detectors, how are alerts for it spread over hosts or
+#     users, how many alerts for it were closed. If a query fails or the tool is
+#     missing, continue with the supplied evidence and say so.
+#   Domain rules (anomaly detection rules):
+#   - Treat the workflow's candidate as a hypothesis. Say whether the evidence
+#     supports it, and change it only when the other patterns, the weekly
+#     counts, the time pattern or the closed-alert ratio argue for a different
+#     action.
+#   - datafeed_filter: only when datafeed_filter_field_check is ok. Use the
+#     supplied candidate_datafeed_query. Never write or edit a query yourself.
+#   - raise_threshold: no single pattern dominates but a higher anomaly score
+#     threshold removes many records and keeps enough to catch real change.
+#   - none: set proceed=false with a skip_reason when the evidence does not
+#     support a change: the pattern is a single entity that may be a real
+#     threat, the noise is spread over many patterns, the count is a recent
+#     spike rather than the usual level, the rule raised too few alerts to be
+#     noisy (alert_volume is low), or a filter would blind the job.
+#   - Do not recommend job custom rules, exception lists or process exclusions.
+#   - Do not build an allowlist from a single host or user without evidence of
+#     routine behaviour (regular timing, many alerts closed as benign).
+#   - Never recommend disabling the job.
+#   Rate benign_confidence high only when the pattern is plausibly routine (a
+#   scanner, service account, backup or scheduled job) and the cited evidence
+#   shows regular timing for this pattern's own records. Always name the
+#   detection you would lose in risks.
+#   Output fields: proceed, skip_reason, recommended_action, target_field,
+#   target_value, suggested_threshold, benign_confidence, risks,
+#   recommendation_summary, recommendation_markdown, evidence_citations,
+#   evidence_discrepancies, queries_run.
+
+name: SIEM ML Rule Tuning
+description: >-
+  Analyse one machine learning detection rule's anomaly records and alerts and
+  recommend tuning actions (datafeed filter, anomaly threshold).
+  An Agent Builder agent assesses the evidence. Advisory unless apply_changes
+  is true and a person approves the change.
+enabled: true
+tags:
+  - security
+  - ml
+  - rule-tuning
+settings:
+  timeout: 60m
+  concurrency:
+    key: "{{ workflow.id }}-{{ inputs.rule_id | default: event.alerts[0].kibana.alert.rule.rule_id | default: 'none' }}"
+    strategy: drop
+    max: 1
+consts:
+  # Days of anomaly records and alerts to analyse.
+  lookback_days: 30
+  # Minimum anomaly records at or above the rule threshold before any
+  # recommendation is made.
+  min_anomalies: 20
+  # The most anomalous pattern counts as dominant when it appears in at least
+  # this percentage of the records at or above the threshold.
+  dominance_pct: 30
+  # A dominant pattern must span at least this many days to be treated as
+  # persistent noise rather than a one-off burst.
+  min_persistence_days: 3
+  # A higher threshold is only suggested when it removes at least this
+  # percentage of records and leaves at least min_remaining_records.
+  min_reduction_pct: 30
+  min_remaining_records: 5
+  # A rule that raised fewer alerts than this in the window is treated as not
+  # noisy in practice, and nothing is applied for it.
+  min_alerts: 5
+  # A second field narrows the filter when it appears on at least this
+  # percentage of the pattern's own records, unless it is on at least
+  # generic_influencer_pct of all records at or above the threshold (then it
+  # says little, like event.module = endpoint).
+  narrow_min_pct: 60
+  generic_influencer_pct: 90
+  results_index: ".ml-anomalies-*"
+  # Agent Builder agent that assesses the evidence.
+  agent_id: __install__.tuning-agent-id
+triggers:
+  - type: alert
+  - type: manual
+    inputs:
+      - name: rule_id
+        type: string
+        description: "Detection rule_id (UUID) of the machine learning rule to analyse."
+        required: true
+        default: ""
+      - name: lookback_days
+        type: string
+        description: "Days of history to analyse. Leave empty to use the lookback_days const."
+        required: false
+        default: ""
+      - name: apply_changes
+        type: string
+        description: "Set to true to offer the recommended change for approval: a higher anomaly threshold on the rule, or a datafeed filter on the job. Nothing is applied without an approval, and alert-triggered runs never apply."
+        required: false
+        default: "false"
+steps:
+  # Resolve the target rule from the manual input or from the alert run.
+  - name: resolve_rule
+    type: data.set
+    with:
+      rule_id: >-
+        {%- assign manual = inputs.rule_id | default: "" | strip -%}
+        {%- if manual != "" -%}{{ manual }}
+        {%- elsif event.alerts and event.alerts.size > 0 -%}
+        {%- assign a0 = event.alerts[0] -%}
+        {%- if a0["kibana.alert.rule.rule_id"] -%}{{ a0["kibana.alert.rule.rule_id"] | strip }}
+        {%- elsif a0.kibana.alert.rule.rule_id -%}{{ a0.kibana.alert.rule.rule_id | strip }}
+        {%- endif -%}
+        {%- endif -%}
+      mixed_rules: >-
+        {%- assign first = "" -%}
+        {%- assign mixed = "" -%}
+        {%- for a in event.alerts -%}
+        {%- assign rid = a["kibana.alert.rule.rule_id"] | default: a.kibana.alert.rule.rule_id | default: "" -%}
+        {%- if first == "" -%}{%- assign first = rid -%}
+        {%- elsif rid != first -%}{%- assign mixed = "yes" -%}
+        {%- endif -%}
+        {%- endfor -%}
+        {{ mixed }}
+      days: >-
+        {%- assign d = inputs.lookback_days | default: "" | strip -%}
+        {%- if d != "" -%}{{ d | plus: 0 }}{%- else -%}{{ consts.lookback_days }}{%- endif -%}
+
+  - name: set_run_state
+    type: data.set
+    with:
+      state: >-
+        {%- if steps.resolve_rule.output.rule_id == "" -%}no_rule
+        {%- elsif steps.resolve_rule.output.mixed_rules == "yes" -%}mixed
+        {%- else -%}ok{%- endif -%}
+
+  - name: fail_no_rule
+    type: workflow.fail
+    if: 'steps.set_run_state.output.state: "no_rule"'
+    with:
+      message: "No rule_id found. Run this workflow manually with a rule_id, or from an alert of a machine learning rule."
+
+  # The workflow analyses exactly one rule per run.
+  - name: fail_mixed_rules
+    type: workflow.fail
+    if: 'steps.set_run_state.output.state: "mixed"'
+    with:
+      message: "The alerts in this run belong to more than one rule. This workflow analyses one rule per run; trigger it per rule."
+
+  - name: get_rule
+    type: kibana.request
+    on-failure:
+      continue: true
+    with:
+      method: GET
+      path: "/api/detection_engine/rules"
+      query:
+        rule_id: "{{ steps.resolve_rule.output.rule_id }}"
+
+  - name: check_rule_lookup
+    type: data.set
+    with:
+      state: "{% if steps.get_rule.error %}{% assign status = steps.get_rule.error.message | default: '' | slice: 0, 9 %}{% if status == 'HTTP 404:' %}missing{% else %}failed{% endif %}{% else %}found{% endif %}"
+
+  - name: fail_rule_missing
+    type: workflow.fail
+    if: 'steps.check_rule_lookup.output.state: "missing"'
+    with:
+      message: "No detection rule with rule_id {{ steps.resolve_rule.output.rule_id }} exists in this space."
+
+  - name: fail_rule_lookup
+    type: workflow.fail
+    if: 'steps.check_rule_lookup.output.state: "failed"'
+    with:
+      message: "Could not read the rule: {{ steps.get_rule.error.message }}"
+
+  - name: fail_not_ml_rule
+    type: workflow.fail
+    if: 'not steps.get_rule.output.type: "machine_learning"'
+    with:
+      message: "Rule \"{{ steps.get_rule.output.name }}\" is type {{ steps.get_rule.output.type }}, not machine_learning. Use the SIEM Rule Tuning template for query-based rules."
+
+  # The rule stores one job id or a list of ids. Normalise both to a CSV (for
+  # the job API) and a query_string clause (for the results search).
+  - name: extract_rule
+    type: data.set
+    with:
+      rule_name: "{{ steps.get_rule.output.name }}"
+      threshold: "{{ steps.get_rule.output.anomaly_threshold | default: 50 }}"
+      job_ids_csv: >-
+        {%- assign ids = steps.get_rule.output.machine_learning_job_id | json | remove: "[" | remove: "]" | remove: '"' | split: "," -%}
+        {%- for id in ids -%}{{ id | strip }}{%- unless forloop.last -%},{%- endunless -%}{%- endfor -%}
+      job_query: >-
+        {%- assign ids = steps.get_rule.output.machine_learning_job_id | json | remove: "[" | remove: "]" | remove: '"' | split: "," -%}
+        job_id:(
+        {%- for id in ids -%}"{{ id | strip }}"{%- unless forloop.last %} OR {% endunless -%}{%- endfor -%}
+        )
+
+  - name: get_job_config
+    type: elasticsearch.request
+    on-failure:
+      continue: true
+    with:
+      method: GET
+      path: "/_ml/anomaly_detectors/{{ steps.extract_rule.output.job_ids_csv }}"
+
+  - name: fail_job_config
+    type: workflow.fail
+    if: 'steps.get_job_config.error: *'
+    with:
+      message: "Could not read the anomaly detection job: {{ steps.get_job_config.error.message }}"
+
+  # The datafeed that feeds the job: its indices and query are the baseline for
+  # any datafeed filter, so the filter wraps the real query instead of guessing.
+  - name: get_datafeeds
+    type: elasticsearch.request
+    on-failure:
+      continue: true
+    with:
+      method: GET
+      path: "/_ml/datafeeds/_all"
+
+  - name: fail_datafeeds
+    type: workflow.fail
+    if: 'steps.get_datafeeds.error: *'
+    with:
+      message: "Could not read the anomaly detection datafeeds: {{ steps.get_datafeeds.error.message }}"
+
+  # Fields the job models (influencers) and its detector by / partition / over
+  # fields.
+  - name: summarize_job
+    type: data.set
+    with:
+      influencers_csv: >-
+        {%- for j in steps.get_job_config.output.jobs -%}
+        {%- for f in j.analysis_config.influencers -%}{{ f }},{%- endfor -%}
+        {%- endfor -%}
+      detector_fields: >-
+        ,
+        {%- for j in steps.get_job_config.output.jobs -%}
+        {%- for d in j.analysis_config.detectors -%}
+        {%- if d.by_field_name -%}{{ d.by_field_name }},{%- endif -%}
+        {%- if d.partition_field_name -%}{{ d.partition_field_name }},{%- endif -%}
+        {%- if d.over_field_name -%}{{ d.over_field_name }},{%- endif -%}
+        {%- endfor -%}
+        {%- endfor -%}
+
+  # One search over the job's anomaly records. "alerting" is the subset at or
+  # above the rule's anomaly threshold, which is what produces alerts.
+  - name: search_records
+    type: elasticsearch.request
+    with:
+      method: POST
+      path: "/{{ consts.results_index }}/_search"
+      body:
+        size: 0
+        track_total_hits: true
+        # Pair each influencer field name with its own values, so a record with
+        # host.name and user.name influencers is never cross-matched. Reading
+        # _source works whether or not the influencers field is mapped as nested.
+        runtime_mappings:
+          infl_pair:
+            type: keyword
+            script:
+              source: |
+                def infl = params._source.influencers;
+                if (infl == null) { return; }
+                for (def i : infl) {
+                  def vals = i.influencer_field_values;
+                  if (vals == null) { continue; }
+                  if (vals instanceof List) {
+                    for (def v : vals) { emit(i.influencer_field_name + '|||' + v); }
+                  } else {
+                    emit(i.influencer_field_name + '|||' + vals);
+                  }
+                }
+          # One value per record: job, detector and the by / partition / over
+          # field values taken together (the entity the detector flagged).
+          entity_pair:
+            type: keyword
+            script:
+              source: |
+                def parts = [];
+                for (def n : ['by', 'partition', 'over']) {
+                  def f = params._source[n + '_field_name'];
+                  def v = params._source[n + '_field_value'];
+                  if (f != null && v != null) { parts.add(f + '|||' + v); }
+                }
+                if (parts.isEmpty()) { return; }
+                def s = params._source.job_id + '|||' + params._source.detector_index;
+                for (def p : parts) { s += '|||' + p; }
+                emit(s);
+        query:
+          bool:
+            filter:
+              - query_string:
+                  query: '{{ steps.extract_rule.output.job_query }}'
+              - term:
+                  result_type: record
+              - range:
+                  timestamp:
+                    gte: "now-{{ steps.resolve_rule.output.days }}d"
+        aggs:
+          bands:
+            filters:
+              filters:
+                gte_50:
+                  range:
+                    record_score:
+                      gte: 50
+                gte_75:
+                  range:
+                    record_score:
+                      gte: 75
+                gte_90:
+                  range:
+                    record_score:
+                      gte: 90
+          alerting:
+            filter:
+              range:
+                record_score:
+                  gte: "{{ steps.extract_rule.output.threshold }}"
+            aggs:
+              by_detector:
+                terms:
+                  field: detector_index
+                  size: 3
+              by_hour:
+                terms:
+                  script:
+                    lang: painless
+                    source: "doc['timestamp'].value.getHour()"
+                  size: 3
+              pairs:
+                terms:
+                  field: infl_pair
+                  size: 10
+                aggs:
+                  first_seen:
+                    min:
+                      field: timestamp
+                  last_seen:
+                    max:
+                      field: timestamp
+              entities:
+                terms:
+                  field: entity_pair
+                  size: 10
+                aggs:
+                  first_seen:
+                    min:
+                      field: timestamp
+                  last_seen:
+                    max:
+                      field: timestamp
+                  # The influencers on this pattern's own records, used to
+                  # narrow a datafeed filter.
+                  influencers:
+                    terms:
+                      field: infl_pair
+                      size: 10
+                    aggs:
+                      first_seen:
+                        min:
+                          field: timestamp
+                      last_seen:
+                        max:
+                          field: timestamp
+              distinct_entities:
+                cardinality:
+                  field: entity_pair
+              weekly:
+                date_histogram:
+                  field: timestamp
+                  fixed_interval: 7d
+                  min_doc_count: 0
+
+  # Alert outcomes for the rule, by workflow status, in the current space.
+  - name: query_alerts
+    type: elasticsearch.esql.query
+    on-failure:
+      continue: true
+    with:
+      format: json
+      query: >-
+        SET unmapped_fields="nullify";
+        FROM .alerts-security.alerts-{{ workflow.spaceId | default: 'default' }}
+        | WHERE @timestamp >= NOW() - {{ steps.resolve_rule.output.days }} days
+        | WHERE kibana.alert.rule.rule_id == "{{ steps.resolve_rule.output.rule_id }}"
+        | STATS n = COUNT(*) BY kibana.alert.workflow_status
+
+  - name: compute_counts
+    type: data.set
+    with:
+      total_records: "{{ steps.search_records.output.hits.total.value | default: 0 }}"
+      alerting: "{{ steps.search_records.output.aggregations.alerting.doc_count | default: 0 }}"
+      gte_50: "{{ steps.search_records.output.aggregations.bands.buckets.gte_50.doc_count | default: 0 }}"
+      gte_75: "{{ steps.search_records.output.aggregations.bands.buckets.gte_75.doc_count | default: 0 }}"
+      gte_90: "{{ steps.search_records.output.aggregations.bands.buckets.gte_90.doc_count | default: 0 }}"
+      alerts_total: >-
+        {%- assign t = 0 -%}
+        {%- for r in steps.query_alerts.output.values -%}{%- assign t = t | plus: r[0] -%}{%- endfor -%}
+        {{ t }}
+      alerts_closed: >-
+        {%- assign t = 0 -%}
+        {%- for r in steps.query_alerts.output.values -%}{%- if r[1] == "closed" -%}{%- assign t = t | plus: r[0] -%}{%- endif -%}{%- endfor -%}
+        {{ t }}
+
+  - name: compute_gate
+    type: data.set
+    with:
+      gate: "{% assign n = steps.compute_counts.output.alerting | plus: 0 %}{% if n >= consts.min_anomalies %}pass{% else %}insufficient{% endif %}"
+
+  # How many alerts the rule actually raised. Anomaly records can predate the
+  # rule or be grouped into few alerts, so a low count means the rule may not
+  # be noisy in practice. unknown means the alert query failed.
+  - name: compute_alert_volume
+    type: data.set
+    with:
+      state: >-
+        {%- if steps.query_alerts.error -%}unknown
+        {%- else -%}
+        {%- assign n = steps.compute_counts.output.alerts_total | plus: 0 -%}
+        {%- if n < consts.min_alerts -%}low{%- else -%}ok{%- endif -%}
+        {%- endif -%}
+
+  # Most anomalous pattern among records at or above the threshold. Prefer the
+  # detector entity (by / partition / over values of one record, taken together)
+  # because it is what the detector flagged. Fall back to the top influencer
+  # pair for jobs whose detectors have no by / partition / over field.
+  # Encoded as kind@@@job|||detector|||field|||value[|||field|||value...]@@@records@@@first_ms@@@last_ms.
+  - name: find_top_target
+    type: data.set
+    with:
+      raw: >-
+        {%- assign agg = steps.search_records.output.aggregations.alerting -%}
+        {%- assign e = agg.entities.buckets[0] -%}
+        {%- assign i = agg.pairs.buckets[0] -%}
+        {%- assign first_job = steps.extract_rule.output.job_ids_csv | split: "," | first -%}
+        {%- if e -%}entity@@@{{ e.key }}@@@{{ e.doc_count }}@@@{{ e.first_seen.value }}@@@{{ e.last_seen.value }}
+        {%- elsif i -%}influencer@@@{{ first_job }}|||-1|||{{ i.key }}@@@{{ i.doc_count }}@@@{{ i.first_seen.value }}@@@{{ i.last_seen.value }}
+        {%- endif -%}
+
+  - name: compute_top_base
+    type: data.set
+    with:
+      kind: "{% assign p = steps.find_top_target.output.raw | split: '@@@' %}{{ p[0] }}"
+      job: "{% assign p = steps.find_top_target.output.raw | split: '@@@' %}{% assign kv = p[1] | split: '|||' %}{{ kv[0] }}"
+      detector: "{% assign p = steps.find_top_target.output.raw | split: '@@@' %}{% assign kv = p[1] | split: '|||' %}{{ kv[1] }}"
+      records: "{% assign p = steps.find_top_target.output.raw | split: '@@@' %}{{ p[2] }}"
+      field: "{% assign p = steps.find_top_target.output.raw | split: '@@@' %}{% assign kv = p[1] | split: '|||' %}{{ kv[2] }}"
+      value: "{% assign p = steps.find_top_target.output.raw | split: '@@@' %}{% assign kv = p[1] | split: '|||' %}{{ kv[3] }}"
+      # Readable "`field` = `value` + `field` = `value`".
+      label: >-
+        {%- assign p = steps.find_top_target.output.raw | split: "@@@" -%}
+        {%- assign kv = p[1] | split: "|||" -%}
+        {%- for i in (2..kv.size) -%}
+        {%- assign m = i | modulo: 2 -%}
+        {%- if m == 0 and i < kv.size -%}
+        {%- assign j = i | plus: 1 -%}
+        {%- if i > 2 -%}{{ " + " }}{%- endif -%}
+        `{{ kv[i] }}` = `{{ kv[j] }}`
+        {%- endif -%}
+        {%- endfor -%}
+      fields_csv: >-
+        {%- assign p = steps.find_top_target.output.raw | split: "@@@" -%}
+        {%- assign kv = p[1] | split: "|||" -%}
+        {%- for i in (2..kv.size) -%}
+        {%- assign m = i | modulo: 2 -%}
+        {%- if m == 0 and i < kv.size -%}
+        {%- if i > 2 -%},{%- endif -%}{{ kv[i] }}
+        {%- endif -%}
+        {%- endfor -%}
+      # Each pattern value wrapped as |||value||| so a later contains check is exact.
+      values_marked: >-
+        {%- assign p = steps.find_top_target.output.raw | split: "@@@" -%}
+        {%- assign kv = p[1] | split: "|||" -%}
+        {%- for i in (2..kv.size) -%}
+        {%- assign m = i | modulo: 2 -%}
+        {%- if m == 0 and i < kv.size -%}
+        {%- assign j = i | plus: 1 -%}
+        |||{{ kv[j] }}|||
+        {%- endif -%}
+        {%- endfor -%}
+      term_list: >-
+        {%- assign p = steps.find_top_target.output.raw | split: "@@@" -%}
+        {%- assign kv = p[1] | split: "|||" -%}
+        {%- for i in (2..kv.size) -%}
+        {%- assign m = i | modulo: 2 -%}
+        {%- if m == 0 and i < kv.size -%}
+        {%- assign j = i | plus: 1 -%}
+        {%- if i > 2 -%}{{ ", " }}{%- endif -%}
+        {"term": { {{ kv[i] | json }}: {{ kv[j] | json }} }}
+        {%- endif -%}
+        {%- endfor -%}
+      share_pct: >-
+        {%- assign p = steps.find_top_target.output.raw | split: "@@@" -%}
+        {%- assign a = steps.compute_counts.output.alerting | plus: 0 -%}
+        {%- if a > 0 and p[2] -%}{{ p[2] | plus: 0 | times: 100 | divided_by: a | round }}{%- else -%}0{%- endif -%}
+      remaining: >-
+        {%- assign p = steps.find_top_target.output.raw | split: "@@@" -%}
+        {%- assign a = steps.compute_counts.output.alerting | plus: 0 -%}
+        {%- if p[2] -%}{{ a | minus: p[2] }}{%- else -%}{{ a }}{%- endif -%}
+      span_days: >-
+        {%- assign p = steps.find_top_target.output.raw | split: "@@@" -%}
+        {%- if p[3] and p[4] -%}
+        {%- assign first_ms = p[3] | plus: 0 -%}
+        {{ p[4] | plus: 0 | minus: first_ms | divided_by: 86400000 | round }}
+        {%- else -%}0{%- endif -%}
+
+  # Narrow the pattern with one more field when it covers most of the pattern's
+  # own records. A second field is skipped when it is already part of the
+  # pattern, or when it is on nearly all records (so it says little). Encoded as
+  # field|||value@@@records@@@first_ms@@@last_ms, or empty.
+  - name: find_narrowing
+    type: data.set
+    with:
+      raw: >-
+        {%- assign tm = steps.compute_top_base.output -%}
+        {%- assign agg = steps.search_records.output.aggregations.alerting -%}
+        {%- assign top = agg.entities.buckets[0] -%}
+        {%- assign a = steps.compute_counts.output.alerting | plus: 0 -%}
+        {%- assign tcount = tm.records | plus: 0 -%}
+        {%- assign hit = "" -%}
+        {%- if tm.kind == "entity" and tcount > 0 and a > 0 -%}
+        {%- assign tuple_fields = "," | append: tm.fields_csv | append: "," -%}
+        {%- for ib in top.influencers.buckets -%}
+        {%- if hit == "" -%}
+        {%- assign kv = ib.key | split: "|||" -%}
+        {%- assign needle = "," | append: kv[0] | append: "," -%}
+        {%- assign within = ib.doc_count | times: 100 | divided_by: tcount | round -%}
+        {%- assign overall = 0 -%}
+        {%- for g in agg.pairs.buckets -%}
+        {%- if g.key == ib.key -%}{%- assign overall = g.doc_count | times: 100 | divided_by: a | round -%}{%- endif -%}
+        {%- endfor -%}
+        {%- unless tuple_fields contains needle -%}
+        {%- if within >= consts.narrow_min_pct and overall < consts.generic_influencer_pct -%}
+        {%- assign hit = ib.key | append: "@@@" | append: ib.doc_count | append: "@@@" | append: ib.first_seen.value | append: "@@@" | append: ib.last_seen.value -%}
+        {%- endif -%}
+        {%- endunless -%}
+        {%- endif -%}
+        {%- endfor -%}
+        {%- endif -%}
+        {{ hit }}
+
+  # The pattern the report, the agent and any change work from: the detector
+  # pattern, narrowed by one more field when find_narrowing found one.
+  - name: compute_top_metrics
+    type: data.set
+    with:
+      kind: "{{ steps.compute_top_base.output.kind }}"
+      job: "{{ steps.compute_top_base.output.job }}"
+      detector: "{{ steps.compute_top_base.output.detector }}"
+      field: "{{ steps.compute_top_base.output.field }}"
+      value: "{{ steps.compute_top_base.output.value }}"
+      base_label: "{{ steps.compute_top_base.output.label }}"
+      base_records: "{{ steps.compute_top_base.output.records }}"
+      base_share_pct: "{{ steps.compute_top_base.output.share_pct }}"
+      narrowed: "{% if steps.find_narrowing.output.raw != '' %}yes{% endif %}"
+      narrow_label: >-
+        {%- assign n = steps.find_narrowing.output.raw | split: "@@@" -%}
+        {%- if steps.find_narrowing.output.raw != "" -%}{%- assign nk = n[0] | split: "|||" -%}`{{ nk[0] }}` = `{{ nk[1] }}`{%- endif -%}
+      narrow_pct: >-
+        {%- assign n = steps.find_narrowing.output.raw | split: "@@@" -%}
+        {%- if steps.find_narrowing.output.raw != "" -%}{{ n[1] | plus: 0 | times: 100 | divided_by: steps.compute_top_base.output.records | round }}{%- endif -%}
+      label: >-
+        {%- assign n = steps.find_narrowing.output.raw | split: "@@@" -%}
+        {{ steps.compute_top_base.output.label }}
+        {%- if steps.find_narrowing.output.raw != "" -%}{%- assign nk = n[0] | split: "|||" -%}{{ " + " }}`{{ nk[0] }}` = `{{ nk[1] }}`{%- endif -%}
+      fields_csv: >-
+        {%- assign n = steps.find_narrowing.output.raw | split: "@@@" -%}
+        {{ steps.compute_top_base.output.fields_csv }}
+        {%- if steps.find_narrowing.output.raw != "" -%}{%- assign nk = n[0] | split: "|||" -%},{{ nk[0] }}{%- endif -%}
+      values_marked: >-
+        {%- assign n = steps.find_narrowing.output.raw | split: "@@@" -%}
+        {{ steps.compute_top_base.output.values_marked }}
+        {%- if steps.find_narrowing.output.raw != "" -%}{%- assign nk = n[0] | split: "|||" -%}|||{{ nk[1] }}|||{%- endif -%}
+      term_list: >-
+        {%- assign n = steps.find_narrowing.output.raw | split: "@@@" -%}
+        {{ steps.compute_top_base.output.term_list }}
+        {%- if steps.find_narrowing.output.raw != "" -%}{%- assign nk = n[0] | split: "|||" -%}{{ ", " }}{"term": { {{ nk[0] | json }}: {{ nk[1] | json }} }}{%- endif -%}
+      records: >-
+        {%- assign n = steps.find_narrowing.output.raw | split: "@@@" -%}
+        {%- if steps.find_narrowing.output.raw != "" -%}{{ n[1] }}{%- else -%}{{ steps.compute_top_base.output.records }}{%- endif -%}
+      share_pct: >-
+        {%- assign n = steps.find_narrowing.output.raw | split: "@@@" -%}
+        {%- assign a = steps.compute_counts.output.alerting | plus: 0 -%}
+        {%- if steps.find_narrowing.output.raw != "" and a > 0 -%}{{ n[1] | plus: 0 | times: 100 | divided_by: a | round }}
+        {%- else -%}{{ steps.compute_top_base.output.share_pct }}{%- endif -%}
+      remaining: >-
+        {%- assign n = steps.find_narrowing.output.raw | split: "@@@" -%}
+        {%- assign a = steps.compute_counts.output.alerting | plus: 0 -%}
+        {%- if steps.find_narrowing.output.raw != "" -%}{{ a | minus: n[1] }}{%- else -%}{{ steps.compute_top_base.output.remaining }}{%- endif -%}
+      span_days: >-
+        {%- assign n = steps.find_narrowing.output.raw | split: "@@@" -%}
+        {%- if steps.find_narrowing.output.raw != "" and n[2] and n[3] -%}
+        {%- assign first_ms = n[2] | plus: 0 -%}
+        {{ n[3] | plus: 0 | minus: first_ms | divided_by: 86400000 | round }}
+        {%- else -%}{{ steps.compute_top_base.output.span_days }}{%- endif -%}
+
+  # Datafeed of the pattern's job. Its indices are used to check the fields.
+  - name: pick_datafeed
+    type: data.set
+    with:
+      datafeed_id: >-
+        {%- assign d = steps.get_datafeeds.output.datafeeds | where: "job_id", steps.compute_top_metrics.output.job | first -%}
+        {{ d.datafeed_id }}
+      indices_csv: >-
+        {%- assign d = steps.get_datafeeds.output.datafeeds | where: "job_id", steps.compute_top_metrics.output.job | first -%}
+        {{ d.indices | join: "," }}
+
+  # A datafeed filter only works if every field exists in the datafeed's indices
+  # and is not text-only (a term filter on a text field matches nothing).
+  - name: check_fields
+    type: elasticsearch.request
+    if: 'steps.pick_datafeed.output.datafeed_id: * AND steps.compute_top_metrics.output.fields_csv: *'
+    on-failure:
+      continue: true
+    with:
+      method: GET
+      path: "/{{ steps.pick_datafeed.output.indices_csv }}/_field_caps?fields={{ steps.compute_top_metrics.output.fields_csv }}"
+
+  # Whether the pattern is dominant, and whether a datafeed filter on its fields
+  # is valid.
+  - name: compute_fit
+    type: data.set
+    with:
+      dominant: >-
+        {%- assign s = steps.compute_top_metrics.output.share_pct | plus: 0 -%}
+        {%- assign d = steps.compute_top_metrics.output.span_days | plus: 0 -%}
+        {%- if s >= consts.dominance_pct and d >= consts.min_persistence_days -%}yes{%- endif -%}
+      # ok, missing, text_only, check_failed or no_datafeed.
+      field_state: >-
+        {%- assign state = "ok" -%}
+        {%- assign caps = steps.check_fields.output.fields -%}
+        {%- if steps.pick_datafeed.output.datafeed_id == "" -%}{%- assign state = "no_datafeed" -%}
+        {%- elsif steps.check_fields.error or caps == nil -%}{%- assign state = "check_failed" -%}
+        {%- else -%}
+        {%- assign fl = steps.compute_top_metrics.output.fields_csv | split: "," -%}
+        {%- for f in fl -%}
+        {%- assign c = caps[f] | json | default: "" -%}
+        {%- if caps[f] == nil or c == "" or c == "null" or c == "{}" -%}
+        {%- assign state = "missing" -%}{%- break -%}
+        {%- elsif c contains '"text"' -%}
+        {%- unless c contains '"keyword"' -%}{%- assign state = "text_only" -%}{%- break -%}{%- endunless -%}
+        {%- endif -%}
+        {%- endfor -%}
+        {%- endif -%}
+        {{ state }}
+      # The datafeed's own query with the pattern excluded. A datafeed with no
+      # query matches every event in its indices, so the filter starts from
+      # match_all. Empty unless the datafeed exists and the pattern has terms.
+      filter_query: >-
+        {%- assign d = steps.get_datafeeds.output.datafeeds | where: "job_id", steps.compute_top_metrics.output.job | first -%}
+        {%- assign terms = steps.compute_top_metrics.output.term_list -%}
+        {%- if steps.pick_datafeed.output.datafeed_id != "" and terms != "" -%}
+        {%- if d.query -%}
+        {"bool": {"must": [{{ d.query | json }}], "must_not": [{"bool": {"filter": [{{ terms }}]}}]}}
+        {%- else -%}
+        {"bool": {"must": [{"match_all": {}}], "must_not": [{"bool": {"filter": [{{ terms }}]}}]}}
+        {%- endif -%}
+        {%- endif -%}
+
+  # Next higher anomaly threshold (50 / 75 / 90) that removes enough records
+  # while keeping a meaningful number. Encoded as threshold|||remaining|||reduction_pct.
+  - name: compute_threshold_pick
+    type: data.set
+    with:
+      pick: >-
+        {%- assign thr = steps.extract_rule.output.threshold | plus: 0 -%}
+        {%- assign a = steps.compute_counts.output.alerting | plus: 0 -%}
+        {%- assign out = "" -%}
+        {%- if a > 0 -%}
+        {%- if thr < 50 and out == "" -%}
+        {%- assign rem = steps.compute_counts.output.gte_50 | plus: 0 -%}
+        {%- assign red = a | minus: rem | times: 100 | divided_by: a | round -%}
+        {%- if red >= consts.min_reduction_pct and rem >= consts.min_remaining_records -%}{%- assign out = "50|||" | append: rem | append: "|||" | append: red -%}{%- endif -%}
+        {%- endif -%}
+        {%- if thr < 75 and out == "" -%}
+        {%- assign rem = steps.compute_counts.output.gte_75 | plus: 0 -%}
+        {%- assign red = a | minus: rem | times: 100 | divided_by: a | round -%}
+        {%- if red >= consts.min_reduction_pct and rem >= consts.min_remaining_records -%}{%- assign out = "75|||" | append: rem | append: "|||" | append: red -%}{%- endif -%}
+        {%- endif -%}
+        {%- if thr < 90 and out == "" -%}
+        {%- assign rem = steps.compute_counts.output.gte_90 | plus: 0 -%}
+        {%- assign red = a | minus: rem | times: 100 | divided_by: a | round -%}
+        {%- if red >= consts.min_reduction_pct and rem >= consts.min_remaining_records -%}{%- assign out = "90|||" | append: rem | append: "|||" | append: red -%}{%- endif -%}
+        {%- endif -%}
+        {%- endif -%}
+        {{ out }}
+
+  # Calls the Agent Builder tuning agent (its ID, tool and instructions are
+  # described in the prerequisite block at the top of this file). Runs only when
+  # the evidence gate passed. It receives the computed evidence and the
+  # workflow's own candidate recommendation, and returns a schema-constrained
+  # assessment. The report is still built if the agent fails or returns nothing.
+  - name: invoke_tuning_agent
+    type: ai.agent
+    if: 'steps.compute_gate.output.gate: "pass"'
+    agent-id: "{{ consts.agent_id }}"
+    create-conversation: false
+    timeout: 600s
+    on-failure:
+      continue: true
+    with:
+      message: >-
+        ML rule tuning: return structured JSON only (no markdown wrapper).
+        The workflow has already checked that enough anomaly records exist.
+        Use the evidence below. Treat the workflow's candidate as a hypothesis:
+        say whether the evidence supports it.
+
+        | Field | Value |
+        |---|---|
+        | rule_id | `{{ steps.resolve_rule.output.rule_id }}` |
+        | rule_name | {{ steps.extract_rule.output.rule_name }} |
+        | job_ids | {{ steps.extract_rule.output.job_ids_csv }} |
+        | anomaly_threshold | {{ steps.extract_rule.output.threshold }} |
+        | lookback_days | {{ steps.resolve_rule.output.days }} |
+        | results_index | `{{ consts.results_index }}` |
+        | alerts_index | `.alerts-security.alerts-{{ workflow.spaceId | default: 'default' }}` |
+        | records_in_window | {{ steps.compute_counts.output.total_records }} |
+        | records_at_or_above_threshold | {{ steps.compute_counts.output.alerting }} |
+        | records_score_50_plus | {{ steps.compute_counts.output.gte_50 }} |
+        | records_score_75_plus | {{ steps.compute_counts.output.gte_75 }} |
+        | records_score_90_plus | {{ steps.compute_counts.output.gte_90 }} |
+        | distinct_patterns_at_or_above_threshold | {{ steps.search_records.output.aggregations.alerting.distinct_entities.value | default: 0 }} |
+        | alerts_total | {{ steps.compute_counts.output.alerts_total }} |
+        | alerts_closed | {{ steps.compute_counts.output.alerts_closed }} |
+        | alert_volume | {{ steps.compute_alert_volume.output.state }} (low = fewer than {{ consts.min_alerts }} alerts; a low-volume rule is probably not noisy) |
+        | job_influencers | {{ steps.summarize_job.output.influencers_csv }} |
+        | detector_by_partition_over_fields | {{ steps.summarize_job.output.detector_fields }} |
+        | datafeed_id | {{ steps.pick_datafeed.output.datafeed_id | default: "none" }} |
+        | datafeed_indices | {{ steps.pick_datafeed.output.indices_csv | default: "none" }} |
+
+        **Workflow candidate (deterministic):**
+        - target_kind: {{ steps.compute_top_metrics.output.kind }} (entity = detector by/partition/over values of one record; influencer = job influencer pair)
+        - target_pattern: {{ steps.compute_top_metrics.output.label }}
+        - pattern_before_narrowing: {{ steps.compute_top_metrics.output.base_label }} ({{ steps.compute_top_metrics.output.base_records }} records, {{ steps.compute_top_metrics.output.base_share_pct }}%)
+        {%- if steps.compute_top_metrics.output.narrowed == "yes" %}
+        - narrowed_with: {{ steps.compute_top_metrics.output.narrow_label }}, on {{ steps.compute_top_metrics.output.narrow_pct }}% of the pattern's own records. The filter and the target_* counts use the narrowed pattern.
+        {%- endif %}
+        - target_job: {{ steps.compute_top_metrics.output.job }}
+        - target_detector_index: {{ steps.compute_top_metrics.output.detector }}
+        - target_records: {{ steps.compute_top_metrics.output.records }} ({{ steps.compute_top_metrics.output.share_pct }}% of records at or above the threshold)
+        - records_remaining_if_suppressed: {{ steps.compute_top_metrics.output.remaining }}
+        - target_span_days: {{ steps.compute_top_metrics.output.span_days }}
+        - dominant: {{ steps.compute_fit.output.dominant | default: "no" }}
+        - datafeed_filter_field_check: {{ steps.compute_fit.output.field_state }} (a datafeed filter is only valid when this is `ok`)
+        - higher_threshold_pick (threshold|||records kept|||percent removed): {{ steps.compute_threshold_pick.output.pick | default: "none" }}
+        {%- if steps.compute_fit.output.field_state == "ok" %}
+        - candidate_datafeed_query: `{{ steps.compute_fit.output.filter_query }}`
+        {%- endif %}
+
+        **Most anomalous patterns (detector|||field|||value... buckets) among records at or above the threshold, with doc_count and first/last seen (epoch ms):**
+        {{ steps.search_records.output.aggregations.alerting.entities.buckets | json }}
+
+        **Top influencer (field|||value) buckets, same records:**
+        {{ steps.search_records.output.aggregations.alerting.pairs.buckets | json }}
+
+        **Records at or above the threshold per 7 days (oldest first):**
+        {{ steps.search_records.output.aggregations.alerting.weekly.buckets | json }}
+
+        **Detector index buckets:**
+        {{ steps.search_records.output.aggregations.alerting.by_detector.buckets | json }}
+
+        **Hour-of-day (UTC) buckets:**
+        {{ steps.search_records.output.aggregations.alerting.by_hour.buckets | json }}
+
+        **Alert counts by workflow status:**
+        {{ steps.query_alerts.output.values | json }}
+
+        **Anomaly detection job configuration:**
+        ```json
+        {{ steps.get_job_config.output.jobs | json }}
+        ```
+
+        **Datafeed configuration:**
+        ```json
+        {% assign d = steps.get_datafeeds.output.datafeeds | where: "job_id", steps.compute_top_metrics.output.job | first %}{{ d | json }}
+        ```
+
+        **Rule definition (Detection Engine API):**
+        ```json
+        {{ steps.get_rule.output | json }}
+        ```
+
+        Recommend one action: `datafeed_filter`, `raise_threshold` or `none`.
+        Cite the evidence behind each number you use (`evidence_citations`). If a count from your own query differs from the evidence above, list it in `evidence_discrepancies` and the query in `queries_run`.
+        Set `proceed` to false (and `recommended_action` to `none`) when the evidence does not support a change.
+        Put the full explanation in `recommendation_markdown` (Markdown, no headings above level 4).
+      schema:
+        type: "object"
+        required:
+          - proceed
+          - skip_reason
+          - recommended_action
+          - benign_confidence
+          - risks
+          - recommendation_summary
+          - recommendation_markdown
+          - evidence_citations
+          - evidence_discrepancies
+        properties:
+          proceed:
+            type: "boolean"
+          skip_reason:
+            type: "string"
+          recommended_action:
+            type: "string"
+            enum: ["datafeed_filter", "raise_threshold", "none"]
+          target_field:
+            type: "string"
+          target_value:
+            type: "string"
+          suggested_threshold:
+            type: "integer"
+          benign_confidence:
+            type: "string"
+            enum: ["low", "medium", "high"]
+          risks:
+            type: "array"
+            items:
+              type: "string"
+          recommendation_summary:
+            type: "string"
+          recommendation_markdown:
+            type: "string"
+          evidence_citations:
+            type: "array"
+            items:
+              type: "object"
+              required: ["claim", "source"]
+              properties:
+                claim:
+                  type: "string"
+                source:
+                  type: "string"
+          evidence_discrepancies:
+            type: "array"
+            items:
+              type: "string"
+          queries_run:
+            type: "array"
+            items:
+              type: "object"
+              required: ["query", "result"]
+              properties:
+                query:
+                  type: "string"
+                result:
+                  type: "string"
+
+  - name: set_agent_state
+    type: data.set
+    with:
+      state: >-
+        {%- if steps.invoke_tuning_agent.output.structured_output or steps.invoke_tuning_agent.output.message -%}ok{%- endif -%}
+
+  - name: capture_agent_json
+    type: data.set
+    if: 'steps.set_agent_state.output.state: "ok"'
+    with:
+      agent_json: >-
+        {% if steps.invoke_tuning_agent.output.structured_output -%}
+        {{ steps.invoke_tuning_agent.output.structured_output | json }}
+        {% else -%}
+        {{ steps.invoke_tuning_agent.output.message }}
+        {% endif %}
+
+  # The report below only shows the agent section when this parse succeeds.
+  - name: parse_agent
+    type: data.parseJson
+    if: 'steps.set_agent_state.output.state: "ok"'
+    source: "${{ steps.capture_agent_json.output.agent_json }}"
+    with: {}
+    on-failure:
+      continue: true
+
+  - name: build_report
+    type: data.set
+    with:
+      report: |
+        ## ML rule tuning: {{ steps.extract_rule.output.rule_name }}
+
+        **Rule:** `{{ steps.resolve_rule.output.rule_id }}` · **Job:** {{ steps.extract_rule.output.job_ids_csv }} · **Anomaly threshold:** {{ steps.extract_rule.output.threshold }} · **Lookback:** {{ steps.resolve_rule.output.days }} days
+
+        ### Evidence
+
+        - Anomaly records in the window: {{ steps.compute_counts.output.total_records }} (score 50 or more: {{ steps.compute_counts.output.gte_50 }}, 75 or more: {{ steps.compute_counts.output.gte_75 }}, 90 or more: {{ steps.compute_counts.output.gte_90 }})
+        - Records at or above the rule threshold ({{ steps.extract_rule.output.threshold }}): {{ steps.compute_counts.output.alerting }}
+        - Alerts raised by the rule: {{ steps.compute_counts.output.alerts_total }}, of which closed: {{ steps.compute_counts.output.alerts_closed }}
+        {%- if steps.compute_alert_volume.output.state == "low" %}
+        - **Low alert volume:** the rule raised fewer than {{ consts.min_alerts }} alerts in this window, so it may not be noisy in practice. The anomaly records can predate the rule or be grouped into few alerts. Nothing is applied for this rule.
+        {%- elsif steps.compute_alert_volume.output.state == "unknown" %}
+        - **Alert count unavailable:** the alerts could not be read, so nothing is applied for this rule.
+        {%- endif %}
+        {%- assign wk = steps.search_records.output.aggregations.alerting.weekly.buckets %}
+        {%- if wk.size > 1 %}
+        - Records at or above the threshold per 7 days, oldest first: {% for w in wk %}{{ w.doc_count }}{% unless forloop.last %}, {% endunless %}{% endfor %} (the last period may be partial)
+        {%- endif %}
+        {%- assign dets = steps.search_records.output.aggregations.alerting.by_detector.buckets %}
+        {%- if dets.size > 0 %}
+        - Detector index with most records: {{ dets[0].key }} ({{ dets[0].doc_count }} records)
+        {%- endif %}
+        {%- assign hrs = steps.search_records.output.aggregations.alerting.by_hour.buckets %}
+        {%- assign a = steps.compute_counts.output.alerting | plus: 0 %}
+        {%- if hrs.size > 0 and a > 0 %}
+        {%- assign hpct = hrs[0].doc_count | times: 100 | divided_by: a | round %}
+        {%- if hpct >= 40 %}
+        - Time pattern: {{ hpct }}% of these records fall in hour {{ hrs[0].key }} UTC.
+        {%- endif %}
+        {%- endif %}
+        - Influencers the job models: {{ steps.summarize_job.output.influencers_csv | remove_last: "," | default: "unknown" }}
+
+        {% if steps.compute_gate.output.gate != "pass" -%}
+        ### Recommendation
+
+        Not enough evidence: {{ steps.compute_counts.output.alerting }} records at or above the threshold, and at least {{ consts.min_anomalies }} are needed. No tuning change is recommended. Re-run with a longer lookback, or review the individual anomalies in Anomaly Explorer.
+        {%- else -%}
+        {%- assign ent = steps.search_records.output.aggregations.alerting.entities.buckets %}
+        {%- if ent.size > 0 %}
+        ### Most anomalous patterns (records at or above the threshold)
+
+        The detector's by, partition and over values of each record, taken together. This is what the job flagged.
+
+        | Detector | Pattern | Records | Share |
+        |---|---|---|---|
+        {%- for b in ent %}
+        {%- assign kv = b.key | split: "|||" %}
+        | {{ kv[1] }} | {% for i in (2..kv.size) %}{% assign m = i | modulo: 2 %}{% if m == 0 and i < kv.size %}{% assign j = i | plus: 1 %}{% if i > 2 %} + {% endif %}`{{ kv[i] }}` = `{{ kv[j] }}`{% endif %}{% endfor %} | {{ b.doc_count }} | {{ b.doc_count | times: 100 | divided_by: a | round }}% |
+        {%- endfor %}
+        {%- endif %}
+
+        ### Top influencers (context, not necessarily the cause)
+
+        | Field | Value | Records | Share |
+        |---|---|---|---|
+        {%- for b in steps.search_records.output.aggregations.alerting.pairs.buckets %}
+        {%- assign kv = b.key | split: "|||" %}
+        | `{{ kv[0] }}` | `{{ kv[1] }}` | {{ b.doc_count }} | {{ b.doc_count | times: 100 | divided_by: a | round }}% |
+        {%- endfor %}
+
+        ### Recommendations (safest first)
+        {% assign pick = steps.compute_threshold_pick.output.pick | split: "|||" -%}
+        {%- assign tm = steps.compute_top_metrics.output -%}
+        {%- assign ft = steps.compute_fit.output -%}
+        {%- if ft.dominant == "yes" %}
+        **1. Suppress the dominant pattern.** {{ tm.label }} accounts for {{ tm.share_pct }}% of the records at or above the threshold ({{ tm.records }} of {{ a }}) and spans {{ tm.span_days }} days, so it is persistent rather than a one-off burst. Suppressing it would leave {{ tm.remaining }} records. Confirm it is benign before suppressing: an anomaly job flags unusual activity by design, so a suppression also stops the job alerting if that pattern is later abused.{% if tm.narrowed == "yes" %} On its own, {{ tm.base_label }} has {{ tm.base_records }} records ({{ tm.base_share_pct }}%), but {{ tm.narrow_pct }}% of those also have {{ tm.narrow_label }}, so the filter is narrowed to that combination to avoid hiding other activity with the same value. The counts above are for the narrowed pattern.{% endif %}
+        {% if ft.field_state == "ok" %}
+        A datafeed filter fits this pattern. Every field exists in the datafeed's indices (`{{ steps.pick_datafeed.output.indices_csv }}`). Stop datafeed `{{ steps.pick_datafeed.output.datafeed_id }}`, replace its query with the one below (it keeps the datafeed's current query, or matches all events when the datafeed has none, and excludes the pattern), then start it again:
+
+        ```
+        POST _ml/datafeeds/{{ steps.pick_datafeed.output.datafeed_id }}/_stop
+        POST _ml/datafeeds/{{ steps.pick_datafeed.output.datafeed_id }}/_update
+        {"query": {{ ft.filter_query }}}
+        POST _ml/datafeeds/{{ steps.pick_datafeed.output.datafeed_id }}/_start
+        ```
+
+        A datafeed filter removes the matching events before the job sees them, so the model stops learning from them, and it does not change results already stored.
+        {%- else %}
+        No datafeed filter is suggested: {% if ft.field_state == "missing" %}a field of the pattern (`{{ tm.fields_csv }}`) was not found in the datafeed's indices.{% elsif ft.field_state == "text_only" %}a field of the pattern (`{{ tm.fields_csv }}`) is mapped as text only, so a term filter would match nothing.{% elsif ft.field_state == "no_datafeed" %}no datafeed was found for job `{{ tm.job }}`.{% else %}the field check on the datafeed's indices failed.{% endif %}
+        {%- endif %}
+        {%- endif %}
+        {%- if pick.size > 1 %}
+
+        **{% if ft.dominant == "yes" %}2{% else %}1{% endif %}. Raise the anomaly threshold from {{ steps.extract_rule.output.threshold }} to {{ pick[0] }}.** On this window it would keep {{ pick[1] }} of {{ steps.compute_counts.output.alerting }} records and remove {{ pick[2] }}%. Records are scored relative to this job's own history, so base the choice on these counts and not on a universal value. Change it in the rule's Anomaly score threshold setting.
+        {%- endif %}
+        {%- if ft.dominant != "yes" and pick.size < 2 %}
+        No tuning change is recommended. No single pattern dominates the records ({{ tm.share_pct }}% for the largest, below the {{ consts.dominance_pct }}% bar, or not persistent over {{ consts.min_persistence_days }} days), and a higher threshold would not remove enough records without leaving too few. The noise looks distributed, which more often means real behaviour change than a fixable false positive. Review a sample of the anomalies before changing the job.
+        {%- endif %}
+        {%- assign ai = steps.parse_agent.output %}
+        {%- if ai.recommendation_markdown %}
+
+        ### AI assessment
+
+        {%- if ai.proceed == false %}
+
+        **The agent does not recommend a change:** {{ ai.skip_reason | default: "no reason given" }}
+        {%- else %}
+
+        **Suggested action:** `{{ ai.recommended_action | default: "none" }}`{% if ai.target_field %} on `{{ ai.target_field }}` = `{{ ai.target_value }}`{% endif %}{% if ai.suggested_threshold %} (threshold {{ ai.suggested_threshold }}){% endif %} · **Confidence the pattern is benign:** {{ ai.benign_confidence | default: "unknown" }}
+        {%- endif %}
+
+        {{ ai.recommendation_markdown }}
+        {%- if ai.risks and ai.risks.size > 0 %}
+
+        **Risks:**
+        {%- for r in ai.risks %}
+        - {{ r }}
+        {%- endfor %}
+        {%- endif %}
+        {%- if ai.evidence_citations and ai.evidence_citations.size > 0 %}
+
+        **Evidence cited by the agent:**
+
+        | Claim | Source |
+        |---|---|
+        {%- for c in ai.evidence_citations %}
+        | {{ c.claim }} | {{ c.source }} |
+        {%- endfor %}
+        {%- endif %}
+        {%- if ai.evidence_discrepancies and ai.evidence_discrepancies.size > 0 %}
+
+        **Counts that differ from the workflow's evidence (nothing is applied until this is resolved):**
+        {%- for x in ai.evidence_discrepancies %}
+        - {{ x }}
+        {%- endfor %}
+        {%- endif %}
+        {%- if ai.queries_run and ai.queries_run.size > 0 %}
+
+        **Queries the agent ran:**
+        {%- for q in ai.queries_run %}
+
+        ```
+        {{ q.query }}
+        ```
+        Result: {{ q.result }}
+        {%- endfor %}
+        {%- endif %}
+        {%- endif %}
+        {%- endif %}
+
+        _Nothing is changed by this report. Influencer and pattern values come from your own anomaly results; verify them before applying a suppression._
+
+  - name: log_report
+    type: console
+    with:
+      message: "{{ steps.build_report.output.report }}"
+
+  # Optional apply stage. Off unless apply_changes is true on a manual run. It
+  # applies at most one change (a threshold change or a datafeed filter), only
+  # when the agent agrees with the workflow's own candidate, and only after a
+  # person approves the exact change.
+  - name: set_apply_plan
+    type: data.set
+    with:
+      plan: >-
+        {%- assign v = inputs.apply_changes | default: "false" | downcase | strip -%}
+        {%- assign ai = steps.parse_agent.output -%}
+        {%- assign act = ai.recommended_action | default: "" -%}
+        {%- assign conf = ai.benign_confidence | default: "" -%}
+        {%- assign pick = steps.compute_threshold_pick.output.pick | split: "|||" -%}
+        {%- assign st = ai.suggested_threshold | append: "" -%}
+        {%- assign tv = ai.target_value | default: "" -%}
+        {%- assign tv_in_label = "" -%}
+        {%- assign needle = "|||" | append: tv | append: "|||" -%}
+        {%- if tv != "" and steps.compute_top_metrics.output.values_marked contains needle -%}{%- assign tv_in_label = "yes" -%}{%- endif -%}
+        {%- if v != "true" and v != "1" and v != "yes" -%}off
+        {%- elsif steps.compute_gate.output.gate != "pass" -%}no_evidence
+        {%- elsif steps.compute_alert_volume.output.state != "ok" -%}alert_volume_{{ steps.compute_alert_volume.output.state }}
+        {%- elsif ai.proceed != true -%}agent_did_not_proceed
+        {%- elsif ai.evidence_discrepancies.size > 0 -%}evidence_discrepancy
+        {%- elsif act == "raise_threshold" -%}
+        {%- if pick.size < 2 -%}no_threshold_candidate
+        {%- elsif conf != "medium" and conf != "high" -%}low_confidence
+        {%- elsif st != "" and st != pick[0] -%}threshold_mismatch
+        {%- else -%}threshold
+        {%- endif -%}
+        {%- elsif act == "datafeed_filter" -%}
+        {%- if steps.compute_fit.output.dominant != "yes" or steps.compute_fit.output.field_state != "ok" or steps.compute_fit.output.filter_query == "" -%}datafeed_filter_not_ready
+        {%- elsif tv != "" and tv_in_label != "yes" -%}target_mismatch
+        {%- elsif conf != "high" -%}low_confidence
+        {%- else -%}datafeed
+        {%- endif -%}
+        {%- else -%}not_applicable
+        {%- endif -%}
+      new_threshold: "{{ steps.compute_threshold_pick.output.pick | split: '|||' | first }}"
+      # State of the rule's datafeed before any change.
+      datafeed_id: "{{ steps.pick_datafeed.output.datafeed_id }}"
+
+  - name: log_apply_plan
+    type: console
+    with:
+      message: >-
+        apply_plan={{ steps.set_apply_plan.output.plan }}
+        apply_changes={{ inputs.apply_changes | default: "false" }}
+        agent_action={{ steps.parse_agent.output.recommended_action | default: "not_run" }}
+
+  # Raise the rule's anomaly score threshold after approval.
+  - name: apply_threshold
+    type: if
+    condition: 'steps.set_apply_plan.output.plan: "threshold"'
+    steps:
+      - name: approve_threshold
+        type: waitForApproval
+        timeout: 20m
+        on-failure:
+          continue: true
+        with:
+          message: |
+            Raise the anomaly score threshold of rule "{{ steps.extract_rule.output.rule_name }}" from {{ steps.extract_rule.output.threshold }} to {{ steps.set_apply_plan.output.new_threshold }}?
+            {% assign pick = steps.compute_threshold_pick.output.pick | split: "|||" -%}
+            Over the last {{ steps.resolve_rule.output.days }} days this keeps {{ pick[1] }} of {{ steps.compute_counts.output.alerting }} anomaly records that are at or above the current threshold and removes {{ pick[2] }}%.
+            Agent: confidence the pattern is benign is {{ steps.parse_agent.output.benign_confidence | default: "unknown" }}. {{ steps.parse_agent.output.recommendation_summary }}
+            Approving changes only the rule's anomaly threshold. Alerts already raised are not affected. To undo, set the threshold back to {{ steps.extract_rule.output.threshold }}.
+          approveLabel: "Raise the threshold"
+          rejectLabel: "Do not change"
+
+      - name: threshold_decision
+        type: data.set
+        with:
+          approved: "{% if steps.approve_threshold.error %}no{% elsif steps.approve_threshold.output.response.approved == true %}yes{% else %}no{% endif %}"
+
+      - name: if_threshold_approved
+        type: if
+        condition: 'steps.threshold_decision.output.approved: yes'
+        steps:
+          # Re-read the rule so the change is applied to what was approved.
+          - name: get_rule_fresh
+            type: kibana.request
+            on-failure:
+              continue: true
+            with:
+              method: GET
+              path: "/api/detection_engine/rules"
+              query:
+                rule_id: "{{ steps.resolve_rule.output.rule_id }}"
+
+          - name: check_rule_unchanged
+            type: data.set
+            with:
+              state: >-
+                {%- assign now_thr = steps.get_rule_fresh.output.anomaly_threshold | append: "" -%}
+                {%- assign old_thr = steps.extract_rule.output.threshold | append: "" -%}
+                {%- if steps.get_rule_fresh.error -%}check_failed
+                {%- elsif now_thr == old_thr -%}unchanged
+                {%- else -%}rule_changed{%- endif -%}
+              body_json: '{"rule_id": {{ steps.resolve_rule.output.rule_id | json }}, "anomaly_threshold": {{ steps.set_apply_plan.output.new_threshold }}}'
+
+          - name: parse_threshold_body
+            type: data.parseJson
+            if: 'steps.check_rule_unchanged.output.state: "unchanged"'
+            source: "${{ steps.check_rule_unchanged.output.body_json }}"
+            with: {}
+
+          - name: patch_threshold
+            type: kibana.request
+            if: 'steps.check_rule_unchanged.output.state: "unchanged"'
+            on-failure:
+              continue: true
+            with:
+              method: PATCH
+              path: "/api/detection_engine/rules"
+              headers:
+                elastic-api-version: "2023-10-31"
+              body: "${{ steps.parse_threshold_body.output }}"
+
+          - name: get_rule_after
+            type: kibana.request
+            if: 'steps.check_rule_unchanged.output.state: "unchanged"'
+            on-failure:
+              continue: true
+            with:
+              method: GET
+              path: "/api/detection_engine/rules"
+              query:
+                rule_id: "{{ steps.resolve_rule.output.rule_id }}"
+
+          - name: threshold_final
+            type: data.set
+            with:
+              status: >-
+                {%- assign after_thr = steps.get_rule_after.output.anomaly_threshold | append: "" -%}
+                {%- if steps.check_rule_unchanged.output.state != "unchanged" -%}{{ steps.check_rule_unchanged.output.state }}
+                {%- elsif steps.patch_threshold.error -%}patch_failed
+                {%- elsif after_thr == steps.set_apply_plan.output.new_threshold -%}applied
+                {%- else -%}applied_unverified{%- endif -%}
+
+  # Replace the datafeed query with the one that excludes the pattern, after
+  # approval. Restores the datafeed to its previous run state.
+  - name: apply_datafeed
+    type: if
+    condition: 'steps.set_apply_plan.output.plan: "datafeed"'
+    steps:
+      - name: get_datafeed_stats_before
+        type: elasticsearch.request
+        on-failure:
+          continue: true
+        with:
+          method: GET
+          path: "/_ml/datafeeds/{{ steps.pick_datafeed.output.datafeed_id }}/_stats"
+
+      # Detection rules that use the same job are affected too.
+      - name: find_rules_using_job
+        type: kibana.request
+        on-failure:
+          continue: true
+        with:
+          method: GET
+          path: "/api/detection_engine/rules/_find"
+          query:
+            filter: 'alert.attributes.params.machineLearningJobId: "{{ steps.compute_top_metrics.output.job }}"'
+            per_page: 1
+
+      - name: approve_datafeed
+        type: waitForApproval
+        timeout: 20m
+        on-failure:
+          continue: true
+        with:
+          message: |
+            Change the query of datafeed {{ steps.pick_datafeed.output.datafeed_id }} (job {{ steps.compute_top_metrics.output.job }}) so it no longer feeds {{ steps.compute_top_metrics.output.label }}?
+            That pattern is {{ steps.compute_top_metrics.output.share_pct }}% ({{ steps.compute_top_metrics.output.records }} of {{ steps.compute_counts.output.alerting }}) of the anomaly records at or above the threshold over {{ steps.resolve_rule.output.days }} days, and spans {{ steps.compute_top_metrics.output.span_days }} days.
+            {%- assign st = steps.get_datafeed_stats_before.output.datafeeds[0].state | default: "unknown" %}
+            Datafeed state: {{ st }}. {% if st == "started" %}It will be stopped, updated and started again.{% elsif st == "stopped" %}It is stopped and will stay stopped.{% else %}Its state could not be confirmed; the change is refused if it is neither started nor stopped when you approve.{% endif %}
+            Detection rules that use this job: {% if steps.find_rules_using_job.error %}unknown{% else %}{{ steps.find_rules_using_job.output.total | default: "unknown" }}{% endif %}. The change affects all of them.
+            Agent: confidence the pattern is benign is {{ steps.parse_agent.output.benign_confidence | default: "unknown" }}. {{ steps.parse_agent.output.recommendation_summary }}
+
+            Current query:
+            {% assign d = steps.get_datafeeds.output.datafeeds | where: "job_id", steps.compute_top_metrics.output.job | first %}
+            {%- if d.query -%}
+            {{ d.query | json }}
+            {%- else -%}
+            The datafeed has no query, so it matches all events in its indices.
+            {%- endif %}
+
+            New query:
+            {{ steps.compute_fit.output.filter_query }}
+
+            The model stops learning from the excluded events and results already stored do not change. To undo, {% if d.query %}update the datafeed with the current query above{% else %}update the datafeed and remove the query{% endif %}.
+          approveLabel: "Change the datafeed query"
+          rejectLabel: "Do not change"
+
+      - name: datafeed_decision
+        type: data.set
+        with:
+          approved: "{% if steps.approve_datafeed.error %}no{% elsif steps.approve_datafeed.output.response.approved == true %}yes{% else %}no{% endif %}"
+
+      - name: if_datafeed_approved
+        type: if
+        condition: 'steps.datafeed_decision.output.approved: yes'
+        steps:
+          - name: get_datafeed_fresh
+            type: elasticsearch.request
+            on-failure:
+              continue: true
+            with:
+              method: GET
+              path: "/_ml/datafeeds/{{ steps.pick_datafeed.output.datafeed_id }}"
+
+          - name: get_datafeed_stats_fresh
+            type: elasticsearch.request
+            on-failure:
+              continue: true
+            with:
+              method: GET
+              path: "/_ml/datafeeds/{{ steps.pick_datafeed.output.datafeed_id }}/_stats"
+
+          # The query must still be the one that was shown, and the datafeed
+          # must be plainly started or stopped.
+          - name: check_datafeed_unchanged
+            type: data.set
+            with:
+              state: >-
+                {%- assign orig = steps.get_datafeeds.output.datafeeds | where: "job_id", steps.compute_top_metrics.output.job | first -%}
+                {%- assign run_state = steps.get_datafeed_stats_fresh.output.datafeeds[0].state | default: "" -%}
+                {%- assign orig_q = orig.query | json -%}
+                {%- assign now_q = steps.get_datafeed_fresh.output.datafeeds[0].query | json -%}
+                {%- if steps.get_datafeed_fresh.error or steps.get_datafeed_stats_fresh.error -%}check_failed
+                {%- elsif now_q != orig_q -%}datafeed_changed
+                {%- elsif run_state != "started" and run_state != "stopped" -%}datafeed_busy
+                {%- else -%}unchanged{%- endif -%}
+              was_started: "{% if steps.get_datafeed_stats_fresh.output.datafeeds[0].state == 'started' %}yes{% endif %}"
+              body_json: '{"query": {{ steps.compute_fit.output.filter_query }}}'
+
+          - name: parse_datafeed_body
+            type: data.parseJson
+            if: 'steps.check_datafeed_unchanged.output.state: "unchanged"'
+            source: "${{ steps.check_datafeed_unchanged.output.body_json }}"
+            with: {}
+
+          - name: stop_datafeed
+            type: elasticsearch.request
+            if: 'steps.check_datafeed_unchanged.output.state: "unchanged" AND steps.check_datafeed_unchanged.output.was_started: yes'
+            on-failure:
+              continue: true
+            with:
+              method: POST
+              path: "/_ml/datafeeds/{{ steps.pick_datafeed.output.datafeed_id }}/_stop"
+
+          - name: update_datafeed
+            type: elasticsearch.request
+            if: 'steps.check_datafeed_unchanged.output.state: "unchanged" AND not steps.stop_datafeed.error: *'
+            on-failure:
+              continue: true
+            with:
+              method: POST
+              path: "/_ml/datafeeds/{{ steps.pick_datafeed.output.datafeed_id }}/_update"
+              body: "${{ steps.parse_datafeed_body.output }}"
+
+          # Always put the datafeed back to started if this workflow stopped it,
+          # even when the update failed.
+          - name: start_datafeed
+            type: elasticsearch.request
+            if: 'steps.check_datafeed_unchanged.output.state: "unchanged" AND steps.check_datafeed_unchanged.output.was_started: yes AND not steps.stop_datafeed.error: *'
+            on-failure:
+              continue: true
+            with:
+              method: POST
+              path: "/_ml/datafeeds/{{ steps.pick_datafeed.output.datafeed_id }}/_start"
+
+          - name: get_datafeed_after
+            type: elasticsearch.request
+            if: 'steps.check_datafeed_unchanged.output.state: "unchanged"'
+            on-failure:
+              continue: true
+            with:
+              method: GET
+              path: "/_ml/datafeeds/{{ steps.pick_datafeed.output.datafeed_id }}"
+
+          - name: datafeed_final
+            type: data.set
+            with:
+              status: >-
+                {%- assign after_q = steps.get_datafeed_after.output.datafeeds[0].query | json -%}
+                {%- assign want_q = steps.parse_datafeed_body.output.query | json -%}
+                {%- if steps.check_datafeed_unchanged.output.state != "unchanged" -%}{{ steps.check_datafeed_unchanged.output.state }}
+                {%- elsif steps.stop_datafeed.error -%}stop_failed
+                {%- elsif steps.start_datafeed.error -%}start_failed
+                {%- elsif steps.update_datafeed.error -%}update_failed
+                {%- elsif after_q == want_q -%}applied
+                {%- else -%}applied_unverified{%- endif -%}
+
+  - name: set_apply_result
+    type: data.set
+    with:
+      status: >-
+        {%- assign plan = steps.set_apply_plan.output.plan -%}
+        {%- if plan == "threshold" -%}
+        {%- if steps.threshold_decision.output.approved == "yes" -%}{{ steps.threshold_final.output.status | default: "unknown" }}{%- else -%}not_approved{%- endif -%}
+        {%- elsif plan == "datafeed" -%}
+        {%- if steps.datafeed_decision.output.approved == "yes" -%}{{ steps.datafeed_final.output.status | default: "unknown" }}{%- else -%}not_approved{%- endif -%}
+        {%- else -%}{{ plan }}{%- endif -%}
+      # Only start_failed leaves something broken: the job is left without a
+      # running datafeed.
+      broken: >-
+        {%- if steps.datafeed_final.output.status == "start_failed" and steps.datafeed_decision.output.approved == "yes" -%}yes{%- endif -%}
+
+  - name: log_apply_result
+    type: console
+    with:
+      message: >-
+        apply_status={{ steps.set_apply_result.output.status }}
+        plan={{ steps.set_apply_plan.output.plan }}
+
+  - name: output_report
+    type: workflow.output
+    with:
+      status: "{{ steps.compute_gate.output.gate }}"
+      rule_id: "{{ steps.resolve_rule.output.rule_id }}"
+      rule_name: "{{ steps.extract_rule.output.rule_name }}"
+      anomaly_threshold: "{{ steps.extract_rule.output.threshold }}"
+      records_at_or_above_threshold: "{{ steps.compute_counts.output.alerting }}"
+      dominant_pattern: "{{ steps.compute_top_metrics.output.label }}"
+      dominant_pattern_kind: "{{ steps.compute_top_metrics.output.kind }}"
+      dominant_pattern_narrowed: "{{ steps.compute_top_metrics.output.narrowed | default: 'no' }}"
+      alert_volume: "{{ steps.compute_alert_volume.output.state }}"
+      datafeed_filter_check: "{{ steps.compute_fit.output.field_state }}"
+      threshold_suggestion: "{{ steps.compute_threshold_pick.output.pick | split: '|||' | first | default: 'none' }}"
+      agent_action: "{{ steps.parse_agent.output.recommended_action | default: 'not_run' }}"
+      agent_proceed: "{{ steps.parse_agent.output.proceed | default: 'not_run' }}"
+      agent_benign_confidence: "{{ steps.parse_agent.output.benign_confidence | default: 'not_run' }}"
+      apply_plan: "{{ steps.set_apply_plan.output.plan }}"
+      apply_status: "{{ steps.set_apply_result.output.status }}"
+      report: "{{ steps.build_report.output.report }}"
+
+  # Fails the run after the output is emitted, so a datafeed left stopped is
+  # visible instead of looking like a completed run.
+  - name: fail_datafeed_not_restarted
+    type: workflow.fail
+    if: 'steps.set_apply_result.output.broken: "yes"'
+    with:
+      message: "Datafeed {{ steps.pick_datafeed.output.datafeed_id }} was stopped by this workflow and could not be started again. Start it with POST _ml/datafeeds/{{ steps.pick_datafeed.output.datafeed_id }}/_start. Update status: {{ steps.datafeed_final.output.status }}."
