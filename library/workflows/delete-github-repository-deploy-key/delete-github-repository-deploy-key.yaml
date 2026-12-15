@@ -1,0 +1,512 @@
+template-metadata:
+  slug: delete-github-repository-deploy-key
+  version: "1.0.0"
+  availability: ">=9.7.0"
+  name: "Delete GitHub Repository Deploy Key"
+  description: >-
+    Delete one GitHub repository deploy key by immutable numeric key ID.
+    Validates all path inputs, presents only non-secret key metadata for
+    explicit analyst approval bound to an immutable repository ID, refreshes
+    the target immediately before one non-retried DELETE request, and verifies
+    deletion with an exact HTTP 404 response plus a matching repository-ID
+    check. This removes a repository deploy key, not a user's personal SSH key.
+    The credential used by the HTTP connector needs repository Administration:
+    write.
+  solutions: [security]
+  categories: [response]
+  install:
+    form:
+      - name: github-api-connector
+        label: "GitHub API HTTP connector"
+        description: >-
+          HTTP connector with base URL https://api.github.com, authenticated as
+          a principal with repository Administration: write for every
+          repository this workflow may remediate. Prefer a fine-grained
+          personal access token whose expiration covers the entire workflow,
+          including the one-hour approval wait. A pasted GitHub App installation
+          token is not a durable connector credential: installation tokens
+          expire after one hour, and this workflow cannot refresh them. Use one
+          only if external automation supplies a current token for every API
+          request.
+        inputType: connector
+        connectorType: .http
+        required: true
+
+name: Delete GitHub Repository Deploy Key
+description: |
+  Manually delete one deploy key from one GitHub repository after explicit
+  analyst approval. This workflow deletes a repository deploy key, not a user's
+  personal SSH key. Approval and explicit console audit messages omit
+  deploy-key material. GitHub's full GET responses, including the public key,
+  remain in persisted workflow step outputs and must be protected through
+  execution-history access controls and retention.
+
+triggers:
+  - type: manual
+    inputs:
+      - name: owner
+        type: string
+        description: GitHub organization or user that owns the repository.
+        required: true
+        default: ""
+      - name: repository
+        type: string
+        description: GitHub repository containing the deploy key.
+        required: true
+        default: ""
+      - name: key_id
+        type: string
+        description: >-
+          Immutable positive numeric ID of the repository deploy key to delete.
+          This is not an SSH key fingerprint or a user's personal SSH key ID.
+        required: true
+        default: ""
+
+steps:
+  # Canonicalize once. All reads and the sole DELETE use these immutable step
+  # outputs, so approval cannot be redirected to a different path or key ID.
+  - name: validate_inputs
+    type: data.set
+    with:
+      owner: "{{ inputs.owner | default: '' | strip }}"
+      repository: "{{ inputs.repository | default: '' | strip }}"
+      key_id: "{{ inputs.key_id | default: '' | strip }}"
+      owner_valid: >-
+        {%- assign value = inputs.owner | default: '' | strip -%}
+        {%- assign allowed =
+        'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-' -%}
+        {%- assign valid = true -%}
+        {%- assign first = value | slice: 0, 1 -%}
+        {%- assign last = value | slice: -1, 1 -%}
+        {%- if value == blank or value.size > 39 or first == '-' or last == '-'
+        or value contains '--' -%}{%- assign valid = false -%}{%- endif -%}
+        {%- if value != blank and value.size <= 39 -%}
+          {%- assign last_index = value.size | minus: 1 -%}
+          {%- for index in (0..last_index) -%}
+            {%- assign character = value | slice: index, 1 -%}
+            {%- unless allowed contains character -%}
+              {%- assign valid = false -%}
+            {%- endunless -%}
+          {%- endfor -%}
+        {%- endif -%}
+        {%- if valid -%}true{%- else -%}false{%- endif -%}
+      repository_valid: >-
+        {%- assign value = inputs.repository | default: '' | strip -%}
+        {%- assign allowed =
+        'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-' -%}
+        {%- assign valid = true -%}
+        {%- if value == blank or value.size > 100 or value == '.' or value ==
+        '..' -%}{%- assign valid = false -%}{%- endif -%}
+        {%- if value != blank and value.size <= 100 -%}
+          {%- assign last_index = value.size | minus: 1 -%}
+          {%- for index in (0..last_index) -%}
+            {%- assign character = value | slice: index, 1 -%}
+            {%- unless allowed contains character -%}
+              {%- assign valid = false -%}
+            {%- endunless -%}
+          {%- endfor -%}
+        {%- endif -%}
+        {%- if valid -%}true{%- else -%}false{%- endif -%}
+      key_id_valid: >-
+        {%- assign value = inputs.key_id | default: '' | strip -%}
+        {%- assign digits = '0123456789' -%}
+        {%- assign valid = true -%}
+        {%- assign first = value | slice: 0, 1 -%}
+        {%- if value == blank or value.size > 20 or first == '0' -%}
+        {%- assign valid = false -%}{%- endif -%}
+        {%- if value != blank and value.size <= 20 -%}
+          {%- assign last_index = value.size | minus: 1 -%}
+          {%- for index in (0..last_index) -%}
+            {%- assign character = value | slice: index, 1 -%}
+            {%- unless digits contains character -%}
+              {%- assign valid = false -%}
+            {%- endunless -%}
+          {%- endfor -%}
+        {%- endif -%}
+        {%- if valid -%}true{%- else -%}false{%- endif -%}
+
+  - name: continue_only_with_valid_inputs
+    type: if
+    condition: "${{ steps.validate_inputs.output.owner_valid == 'true' and steps.validate_inputs.output.repository_valid == 'true' and steps.validate_inputs.output.key_id_valid == 'true' }}"
+    steps:
+      - name: get_repository_for_review
+        type: http
+        connector-id: __install__.github-api-connector
+        with:
+          path: "/repos/{{ steps.validate_inputs.output.owner }}/{{ steps.validate_inputs.output.repository }}"
+          method: GET
+          headers:
+            Accept: "application/vnd.github+json"
+            X-GitHub-Api-Version: "2022-11-28"
+            User-Agent: "elastic-security-response-workflow"
+        on-failure:
+          continue: true
+
+      - name: classify_repository_for_review
+        type: data.set
+        with:
+          status: "{% if steps.get_repository_for_review.error %}{{ steps.get_repository_for_review.error.message | slice: 0, 5 }}{% else %}{{ steps.get_repository_for_review.output.status }}{% endif %}"
+          repository_id: "{{ steps.get_repository_for_review.output.data.id | default: '' | append: '' }}"
+          repository_id_valid: >-
+            {%- assign value = steps.get_repository_for_review.output.data.id |
+            default: '' | append: '' -%}
+            {%- assign digits = '0123456789' -%}
+            {%- assign valid = true -%}
+            {%- assign first = value | slice: 0, 1 -%}
+            {%- if steps.get_repository_for_review.error != blank or value ==
+            blank or value.size > 20 or first == '0' -%}
+              {%- assign valid = false -%}
+            {%- endif -%}
+            {%- if value != blank and value.size <= 20 -%}
+              {%- assign last_index = value.size | minus: 1 -%}
+              {%- for index in (0..last_index) -%}
+                {%- assign character = value | slice: index, 1 -%}
+                {%- unless digits contains character -%}
+                  {%- assign valid = false -%}
+                {%- endunless -%}
+              {%- endfor -%}
+            {%- endif -%}
+            {%- if valid -%}true{%- else -%}false{%- endif -%}
+
+      - name: get_deploy_key_for_review
+        type: http
+        connector-id: __install__.github-api-connector
+        with:
+          path: "/repos/{{ steps.validate_inputs.output.owner }}/{{ steps.validate_inputs.output.repository }}/keys/{{ steps.validate_inputs.output.key_id }}"
+          method: GET
+          headers:
+            Accept: "application/vnd.github+json"
+            X-GitHub-Api-Version: "2022-11-28"
+            User-Agent: "elastic-security-response-workflow"
+        on-failure:
+          continue: true
+
+      - name: classify_review_read
+        type: data.set
+        with:
+          status: "{% if steps.get_deploy_key_for_review.error %}{{ steps.get_deploy_key_for_review.error.message | slice: 0, 5 }}{% else %}{{ steps.get_deploy_key_for_review.output.status }}{% endif %}"
+          returned_id: "{{ steps.get_deploy_key_for_review.output.data.id | default: '' | append: '' }}"
+          safe_to_review: >-
+            {%- assign returned_id =
+            steps.get_deploy_key_for_review.output.data.id | default: '' |
+            append: '' -%}
+            {%- if steps.get_deploy_key_for_review.error == blank and
+            returned_id == steps.validate_inputs.output.key_id and
+            steps.classify_repository_for_review.output.repository_id_valid ==
+            'true' -%}true{%- else -%}false{%- endif -%}
+
+      - name: request_approval_only_for_exact_key
+        type: if
+        condition: "${{ steps.classify_review_read.output.safe_to_review == 'true' }}"
+        steps:
+          - name: request_approval
+            type: waitForInput
+            timeout: 1h
+            with:
+              message: |-
+                Approve deletion of GitHub repository deploy key {{ steps.validate_inputs.output.key_id }}
+                from {{ steps.validate_inputs.output.owner }}/{{ steps.validate_inputs.output.repository }}?
+
+                This deletes a repository deploy key, not a user's personal SSH
+                key. No public key or other key material is shown in this
+                approval or explicitly written to console audit messages.
+                GitHub's full GET response, including the public key, remains
+                in persisted workflow step output.
+
+                Non-secret deploy-key metadata:
+                - Repository ID: {{ steps.classify_repository_for_review.output.repository_id }}
+                - Title: {{ steps.get_deploy_key_for_review.output.data.title }}
+                - ID: {{ steps.get_deploy_key_for_review.output.data.id }}
+                - Read only: {{ steps.get_deploy_key_for_review.output.data.read_only }}
+                - Verified: {{ steps.get_deploy_key_for_review.output.data.verified }}
+                - Created at: {{ steps.get_deploy_key_for_review.output.data.created_at }}
+
+                Blast radius: deletion revokes this deploy key's access to this
+                repository for every system holding its private counterpart.
+                Automation, deployments, mirrors, or integrations using the key
+                may fail immediately. A key with Read only=false can currently
+                write to the repository; Read only=true limits it to read access.
+              schema:
+                type: object
+                properties:
+                  approved:
+                    type: boolean
+                    title: Delete this repository deploy key
+                    default: false
+                  notes:
+                    type: string
+                    title: Analyst notes
+                required:
+                  - approved
+
+          - name: delete_only_when_approved
+            type: if
+            condition: "${{ steps.request_approval.output.response.approved == true }}"
+            steps:
+              # Refresh the exact immutable target after approval. Any error or
+              # mismatched response ID stops before the DELETE.
+              - name: get_deploy_key_fresh
+                type: http
+                connector-id: __install__.github-api-connector
+                with:
+                  path: "/repos/{{ steps.validate_inputs.output.owner }}/{{ steps.validate_inputs.output.repository }}/keys/{{ steps.validate_inputs.output.key_id }}"
+                  method: GET
+                  headers:
+                    Accept: "application/vnd.github+json"
+                    X-GitHub-Api-Version: "2022-11-28"
+                    User-Agent: "elastic-security-response-workflow"
+                on-failure:
+                  continue: true
+
+              - name: get_repository_fresh
+                type: http
+                connector-id: __install__.github-api-connector
+                with:
+                  path: "/repos/{{ steps.validate_inputs.output.owner }}/{{ steps.validate_inputs.output.repository }}"
+                  method: GET
+                  headers:
+                    Accept: "application/vnd.github+json"
+                    X-GitHub-Api-Version: "2022-11-28"
+                    User-Agent: "elastic-security-response-workflow"
+                on-failure:
+                  continue: true
+
+              - name: classify_fresh_read
+                type: data.set
+                with:
+                  status: "{% if steps.get_deploy_key_fresh.error %}{{ steps.get_deploy_key_fresh.error.message | slice: 0, 5 }}{% else %}{{ steps.get_deploy_key_fresh.output.status }}{% endif %}"
+                  returned_id: "{{ steps.get_deploy_key_fresh.output.data.id | default: '' | append: '' }}"
+                  repository_status: "{% if steps.get_repository_fresh.error %}{{ steps.get_repository_fresh.error.message | slice: 0, 5 }}{% else %}{{ steps.get_repository_fresh.output.status }}{% endif %}"
+                  returned_repository_id: "{{ steps.get_repository_fresh.output.data.id | default: '' | append: '' }}"
+                  safe_to_delete: >-
+                    {%- assign returned_id =
+                    steps.get_deploy_key_fresh.output.data.id | default: '' |
+                    append: '' -%}
+                    {%- assign returned_repository_id =
+                    steps.get_repository_fresh.output.data.id | default: '' |
+                    append: '' -%}
+                    {%- if steps.get_deploy_key_fresh.error == blank and
+                    returned_id == steps.validate_inputs.output.key_id and
+                    steps.get_repository_fresh.error == blank and
+                    returned_repository_id ==
+                    steps.classify_repository_for_review.output.repository_id
+                    -%}true{%- else -%}false{%- endif -%}
+
+              - name: delete_after_exact_fresh_read
+                type: if
+                condition: "${{ steps.classify_fresh_read.output.safe_to_delete == 'true' }}"
+                steps:
+                  # Exactly one DELETE is issued. No retry policy is configured.
+                  - name: delete_deploy_key
+                    type: http
+                    connector-id: __install__.github-api-connector
+                    with:
+                      path: "/repos/{{ steps.validate_inputs.output.owner }}/{{ steps.validate_inputs.output.repository }}/keys/{{ steps.validate_inputs.output.key_id }}"
+                      method: DELETE
+                      headers:
+                        Accept: "application/vnd.github+json"
+                        X-GitHub-Api-Version: "2022-11-28"
+                        User-Agent: "elastic-security-response-workflow"
+                    on-failure:
+                      continue: true
+
+                  # A single follow-up read must return exactly HTTP 404.
+                  - name: get_deploy_key_after
+                    type: http
+                    connector-id: __install__.github-api-connector
+                    with:
+                      path: "/repos/{{ steps.validate_inputs.output.owner }}/{{ steps.validate_inputs.output.repository }}/keys/{{ steps.validate_inputs.output.key_id }}"
+                      method: GET
+                      headers:
+                        Accept: "application/vnd.github+json"
+                        X-GitHub-Api-Version: "2022-11-28"
+                        User-Agent: "elastic-security-response-workflow"
+                    on-failure:
+                      continue: true
+
+                  # Confirm that a key-specific 404 did not result from losing
+                  # access to the private repository between DELETE and
+                  # verification. This endpoint does not return deploy keys.
+                  - name: get_repository_after
+                    type: http
+                    connector-id: __install__.github-api-connector
+                    with:
+                      path: "/repos/{{ steps.validate_inputs.output.owner }}/{{ steps.validate_inputs.output.repository }}"
+                      method: GET
+                      headers:
+                        Accept: "application/vnd.github+json"
+                        X-GitHub-Api-Version: "2022-11-28"
+                        User-Agent: "elastic-security-response-workflow"
+                    on-failure:
+                      continue: true
+
+                  - name: classify_verification
+                    type: data.set
+                    with:
+                      delete_status: "{% if steps.delete_deploy_key.error %}{{ steps.delete_deploy_key.error.message | slice: 0, 5 }}{% else %}{{ steps.delete_deploy_key.output.status }}{% endif %}"
+                      verification_status: "{% if steps.get_deploy_key_after.error %}{{ steps.get_deploy_key_after.error.message | slice: 0, 5 }}{% else %}{{ steps.get_deploy_key_after.output.status }}{% endif %}"
+                      repository_access_status: "{% if steps.get_repository_after.error %}{{ steps.get_repository_after.error.message | slice: 0, 5 }}{% else %}{{ steps.get_repository_after.output.status }}{% endif %}"
+                      expected_repository_id: "{{ steps.classify_repository_for_review.output.repository_id }}"
+                      returned_repository_id: "{{ steps.get_repository_after.output.data.id | default: '' | append: '' }}"
+                      delete_result: >-
+                        {%- assign prefix = steps.delete_deploy_key.error.message
+                        | default: '' | slice: 0, 5 -%}
+                        {%- assign server_prefix = prefix | slice: 0, 2 -%}
+                        {%- if steps.delete_deploy_key.error == blank -%}accepted
+                        {%- elsif prefix == '[401]' -%}authentication_failed
+                        {%- elsif prefix == '[403]' -%}forbidden_or_rate_limited
+                        {%- elsif prefix == '[404]' -%}not_found_at_delete
+                        {%- elsif prefix == '[429]' -%}rate_limited
+                        {%- elsif server_prefix == '[5' -%}github_server_error
+                        {%- else -%}transport_failure{%- endif -%}
+                      result: >-
+                        {%- assign verification_prefix =
+                        steps.get_deploy_key_after.error.message | default: '' |
+                        slice: 0, 5 -%}
+                        {%- assign verification_server_prefix =
+                        verification_prefix | slice: 0, 2 -%}
+                        {%- assign repository_status =
+                        steps.get_repository_after.output.status | default: 0 |
+                        plus: 0 -%}
+                        {%- assign returned_repository_id =
+                        steps.get_repository_after.output.data.id | default: ''
+                        | append: '' -%}
+                        {%- if steps.delete_deploy_key.error != blank -%}
+                        delete_failed
+                        {%- elsif steps.get_deploy_key_after.error != blank and
+                        verification_prefix == '[404]' and
+                        steps.get_repository_after.error == blank and
+                        repository_status == 200 and returned_repository_id ==
+                        steps.classify_repository_for_review.output.repository_id
+                        -%}
+                        verified
+                        {%- elsif steps.get_deploy_key_after.error != blank and
+                        verification_prefix == '[404]' -%}
+                        key_state_unknown_repository_identity_unconfirmed
+                        {%- elsif steps.get_deploy_key_after.error == blank -%}
+                        still_present
+                        {%- elsif verification_prefix == '[401]' -%}
+                        authentication_failed
+                        {%- elsif verification_prefix == '[403]' -%}
+                        forbidden_or_rate_limited
+                        {%- elsif verification_prefix == '[429]' -%}
+                        rate_limited
+                        {%- elsif verification_server_prefix == '[5' -%}
+                        github_server_error
+                        {%- else -%}
+                        transport_failure
+                        {%- endif -%}
+
+                  - name: finish_only_when_verified
+                    type: if
+                    condition: "${{ steps.classify_verification.output.result == 'verified' }}"
+                    steps:
+                      - name: log_verified_deletion
+                        type: console
+                        with:
+                          message: |-
+                            Outcome: verified; the sole DELETE completed without error, the key-specific verification GET returned an exact numeric HTTP 404, and a separate repository GET returned the same immutable repository ID approved by the responder.
+                            Repository: {{ steps.validate_inputs.output.owner }}/{{ steps.validate_inputs.output.repository }}.
+                            Repository ID: {{ steps.classify_verification.output.returned_repository_id }}.
+                            Repository deploy key ID: {{ steps.validate_inputs.output.key_id }}.
+                            DELETE classification: {{ steps.classify_verification.output.delete_result }}.
+                            Repository-access check status: {{ steps.classify_verification.output.repository_access_status }}.
+                            This was a repository deploy key, not a user's personal SSH key.
+                            Responder: {{ steps.request_approval.output.respondedBy }}.
+                            Notes: {{ steps.request_approval.output.response.notes | default: '(none)' }}.
+                    else:
+                      - name: log_failed_verification
+                        type: console
+                        with:
+                          message: |-
+                            Outcome: verification_failed; repository deploy-key deletion was not verified.
+                            Repository: {{ steps.validate_inputs.output.owner }}/{{ steps.validate_inputs.output.repository }}.
+                            Repository deploy key ID: {{ steps.validate_inputs.output.key_id }}.
+                            DELETE status: {{ steps.classify_verification.output.delete_status }}.
+                            DELETE classification: {{ steps.classify_verification.output.delete_result }}.
+                            Follow-up GET status: {{ steps.classify_verification.output.verification_status }}.
+                            Repository-access check status: {{ steps.classify_verification.output.repository_access_status }}.
+                            Expected repository ID: {{ steps.classify_verification.output.expected_repository_id }}.
+                            Returned repository ID: {{ steps.classify_verification.output.returned_repository_id | default: '(none)' }}.
+                            Classification: {{ steps.classify_verification.output.result }}.
+                            Verification requires an error-free DELETE, an exact numeric HTTP 404 from the key-specific follow-up GET, and a repository GET returning the same immutable repository ID approved by the responder. If DELETE failed or repository identity could not be confirmed, this workflow does not claim it deleted the key.
+                            No key material is included in this audit output.
+                            Responder: {{ steps.request_approval.output.respondedBy }}.
+                            Notes: {{ steps.request_approval.output.response.notes | default: '(none)' }}.
+                      - name: fail_unverified_deletion
+                        type: workflow.fail
+                        with:
+                          message: >-
+                            GitHub repository deploy key deletion was not
+                            verified by an error-free DELETE, an exact numeric
+                            HTTP 404 from the key-specific follow-up GET, and a
+                            repository GET returning the approved immutable
+                            repository ID.
+                else:
+                  - name: log_fresh_read_failure
+                    type: console
+                    with:
+                      message: |-
+                        Outcome: failed_closed; no DELETE request was made because the fresh reads did not return the immutable deploy key ID and the approved immutable repository ID.
+                        Repository: {{ steps.validate_inputs.output.owner }}/{{ steps.validate_inputs.output.repository }}.
+                        Repository deploy key ID: {{ steps.validate_inputs.output.key_id }}.
+                        Fresh GET status: {{ steps.classify_fresh_read.output.status }}.
+                        Returned ID: {{ steps.classify_fresh_read.output.returned_id | default: '(none)' }}.
+                        Fresh repository GET status: {{ steps.classify_fresh_read.output.repository_status }}.
+                        Expected repository ID: {{ steps.classify_repository_for_review.output.repository_id }}.
+                        Returned repository ID: {{ steps.classify_fresh_read.output.returned_repository_id | default: '(none)' }}.
+                        No key material is included in this audit output.
+                  - name: fail_fresh_read
+                    type: workflow.fail
+                    with:
+                      message: >-
+                        Deletion failed closed because the fresh GitHub deploy
+                        key and repository GETs did not verify the immutable
+                        target.
+            else:
+              - name: log_rejected_deletion
+                type: console
+                with:
+                  message: |-
+                    Outcome: no_change; no DELETE request was made because repository deploy-key deletion was rejected.
+                    Repository: {{ steps.validate_inputs.output.owner }}/{{ steps.validate_inputs.output.repository }}.
+                    Repository deploy key ID: {{ steps.validate_inputs.output.key_id }}.
+                    This was a repository deploy key, not a user's personal SSH key.
+                    Responder: {{ steps.request_approval.output.respondedBy }}.
+                    Notes: {{ steps.request_approval.output.response.notes | default: '(none)' }}.
+                    No key material is included in this audit output.
+        else:
+          - name: log_review_read_failure
+            type: console
+            with:
+              message: |-
+                Outcome: failed_closed; no approval was requested and no DELETE request was made because the initial reads did not return a valid immutable repository ID and the immutable deploy key ID.
+                Repository: {{ steps.validate_inputs.output.owner }}/{{ steps.validate_inputs.output.repository }}.
+                Repository deploy key ID: {{ steps.validate_inputs.output.key_id }}.
+                Initial repository GET status: {{ steps.classify_repository_for_review.output.status }}.
+                Returned repository ID: {{ steps.classify_repository_for_review.output.repository_id | default: '(none)' }}.
+                Initial GET status: {{ steps.classify_review_read.output.status }}.
+                Returned ID: {{ steps.classify_review_read.output.returned_id | default: '(none)' }}.
+                No key material is included in this audit output.
+          - name: fail_review_read
+            type: workflow.fail
+            with:
+              message: >-
+                Deletion failed closed because the initial GitHub deploy key
+                and repository GETs did not verify the immutable target.
+    else:
+      - name: log_invalid_inputs
+        type: console
+        with:
+          message: |-
+            Outcome: failed_closed; no GitHub API request was made because owner, repository, or key_id was not a safe canonical path input.
+            Owner valid: {{ steps.validate_inputs.output.owner_valid }}.
+            Repository valid: {{ steps.validate_inputs.output.repository_valid }}.
+            Key ID valid: {{ steps.validate_inputs.output.key_id_valid }}.
+            owner must be a canonical GitHub login; repository must be one URL-safe path segment; key_id must be a canonical positive integer.
+      - name: fail_invalid_inputs
+        type: workflow.fail
+        with:
+          message: >-
+            GitHub repository deploy-key deletion requires safe owner and
+            repository path segments and a canonical positive numeric key ID.
