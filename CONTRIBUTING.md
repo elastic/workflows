@@ -27,7 +27,7 @@ Thanks for your interest in contributing. This document is the authoring guide f
 1. **Add a new template.** Submit a new YAML under `library/workflows/<slug>/<slug>.yaml` with a valid `template-metadata` block.
 2. **Improve an existing template.** Tighten a description, fix a bug, swap a generic `http` step for a dedicated vendor step type, add helpful install-form fields.
 3. **Extend the categories vocabulary.** When a new template genuinely needs a category not in `library/categories.yaml`, add the entry in the same PR.
-4. **Improve documentation.** Fix unclear wording, add examples, clarify the authoring rules.
+4. **Improve documentation.** Point out unclear wording, missing examples, or authoring rules that need clarifying in an issue; repo admins make the changes (see [Pull request flow](#pull-request-flow)).
 5. **Report issues.** File a GitHub issue for bugs, suggestions, or missing capabilities.
 
 ---
@@ -351,6 +351,8 @@ Multi-version coexistence (the `<slug>/<slug>-v2.yaml` sibling layout) lands in 
    - Any migration decisions worth flagging (e.g. "promoted `X` from `consts:` to install form", "swapped raw `http` for dedicated `vendor.action` step").
    - Validation output (paste the last few lines of `npm run build:catalog`).
    - A short test plan (e.g. "installed in local 9.5, ran with `ip_address=8.8.8.8`, output report rendered as expected").
+
+PRs may only change files under `library/` and `examples/`. The `path-guard` check blocks any other change (build scripts, CI, dependencies, documentation) unless a repo admin authored the PR; if you need one, open an issue or ask a repo admin to make it.
 
 A reviewer from `@elastic/workflows-eng` is assigned automatically and will either request changes or merge. Once merged, the next push to `main` republishes the catalog and the template becomes installable from the Kibana UI on every active Kibana version whose semver satisfies your `availability:` range.
 
