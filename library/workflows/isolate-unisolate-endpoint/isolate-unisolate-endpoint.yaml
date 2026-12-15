@@ -1,0 +1,324 @@
+template-metadata:
+  slug: isolate-unisolate-endpoint
+  version: "1.0.0"
+  availability: ">=9.5.0"
+  name: "Isolate / Unisolate Endpoint"
+  description: >-
+    Isolates or unisolates an Elastic endpoint by agent ID (action_type input, default isolate).
+    Accepts requests from analysts via Kibana Cases (alert) or automation platform
+    (http/webhook/manual), and runs automatically on detections (isolate only).
+    For alert launches, the agent ID is pulled automatically from the alert context.
+    Sends an immediate Slack notification then polls once to confirm the new state is applied.
+  solutions: [security]
+  categories: [response, notification, case-management]
+  install:
+    form:
+      - name: defend-http-connector
+        label: "Elastic Defend HTTP connector"
+        description: >-
+          HTTP connector pointed at your Kibana base URL, used to call the
+          Elastic Defend isolate, unisolate, and endpoint-metadata APIs.
+          Authenticate with credentials that can isolate and release hosts
+          (typically a Kibana API key or basic auth for a user with endpoint
+          response privileges).
+        inputType: connector
+        connectorType: .http
+        required: true
+      - name: slack-connector
+        label: "Slack connector"
+        description: >-
+          Slack connector used for submitted, confirmed, pending, and failed
+          notifications. Configure it with a webhook or bot that posts to the
+          channel where responders watch endpoint actions.
+        inputType: connector
+        connectorType: .slack
+        required: true
+      - name: defend-endpoint-lookup
+        label: "Defend endpoint lookup URL prefix"
+        description: >-
+          Kibana URL prefix for the Security → Endpoints page, including the
+          space path and query up through selected_endpoint=. Concatenated with
+          the agent ID in Slack and case links. Example:
+          https://placeholder.elasticnet.co/s/placeholder-team/app/security/administration/endpoints?page_index=0&page_size=10&selected_endpoint=
+        inputType: text
+        required: true
+        default: "https://placeholder.elasticnet.co/s/placeholder-team/app/security/administration/endpoints?page_index=0&page_size=10&selected_endpoint="
+
+name: Isolate / Unisolate Endpoint
+description: >
+  Isolates or unisolates an Elastic endpoint by agent ID (action_type input, default isolate).
+  Accepts requests from analysts via Kibana Cases (alert) or automation platform
+  (http/webhook/manual), and runs automatically on detections (isolate only).
+
+  For alert launches, the agent ID is pulled automatically from the alert context.
+  Sends an immediate Slack notification then polls once to confirm the new state is applied.
+
+triggers:
+  - type: alert
+  - type: manual
+
+    inputs:
+      - name: action_type
+        description: >
+          "isolate" (default) or "unisolate" (lowercase). Ignored for detection-launched runs, which always isolate.
+        type: string
+        required: false
+
+      - name: agent_id
+        description: >
+          Elastic agent UUID. Required when run from Automation Platform or manually.
+          You can leave it blank when launched from an alert — the agent ID is read from the alert context.
+        type: string
+        required: false #set to false in-case it is run directly from an alert.
+
+      - name: analyst_name
+        description: >
+          Name of the analyst requesting this action. Informational only: it is shown as
+          "Requested by (unverified)" and is never used as the identity of who ran the workflow.
+        type: string
+        required: false #set to false in-case it is run directly from an alert.
+
+consts:
+  defend_endpoint_lookup: __install__.defend-endpoint-lookup
+  status_check_wait: "5m"
+
+
+steps:
+# ── 1. Resolve the action ─────────────────────────────────────────────────
+# Detection → isolate. Otherwise: blank/isolate → isolate, unisolate → unisolate, else invalid.
+  - name: resolve_action
+    type: data.set
+    with:
+      action: >-
+        {% if execution.triggeredBy == 'alert' %}isolate{% elsif inputs.action_type == blank or inputs.action_type == 'isolate' %}isolate{% elsif inputs.action_type == 'unisolate' %}unisolate{% else %}invalid{% endif %}
+
+  - name: validate_action
+    type: if
+    condition: "${{ steps.resolve_action.output.action != 'invalid' }}"
+    steps:
+      - name: action_valid
+        type: console
+        with:
+          message: "action_type resolved, continuing."
+    else:
+      - name: abort_invalid_action
+        type: workflow.fail
+        with:
+          message: "Invalid action_type. Use 'isolate' or 'unisolate' (lowercase). Workflow aborted."
+  # ── 2. Resolve the agent ID ───────────────────────────────────────────────
+  # Priority: raw UUID input → alert context
+  - name: resolve_agent_id
+    type: data.set
+    with:
+      agent_id: >-
+        {{ inputs.agent_id
+        | default: event.alerts[0].elastic_agent.id }}
+
+  # ── 3. Validate we have an agent ID from one source or the other ──────────
+  - name: validate_agent_id
+    type: if
+    condition: "${{ steps.resolve_agent_id.output.agent_id != blank }}"
+    steps:
+      - name: validation_passed
+        type: console
+        with:
+          message: "agent_id resolved, continuing."
+    else:
+      - name: abort
+        type: workflow.fail
+        with:
+          message: "No agent_id available from input or alert context. Workflow aborted."
+
+# ── 4. Resolve the trigger source ──────────────────────────────────────────
+  #look for the trigger source (detection or manually launched)
+  - name: resolve_trigger_source
+    type: data.set
+    with:
+      source: >-
+        {% if execution.triggeredBy == 'alert' %}Detection rule: {{ event.rule.name | default: event.alerts[0].kibana.alert.rule.name }}{% elsif event.alerts[0]._id != blank %}Manual from alert{% else %}Manual / webhook{% endif %}
+
+  # ── 4b. Resolve who executed vs. who requested ───────────────────────────
+  # executed_by: always execution.executedBy (trustworthy, cannot be set by the caller)
+  # requested_by: analyst_name input, informational only (caller-supplied, unverified)
+  - name: resolve_actor
+    type: data.set
+    with:
+      executed_by: "{{ execution.executedBy | default: 'unknown' }}"
+      requested_by: >-
+        {% if execution.triggeredBy == 'alert' %}n/a (detection){% elsif inputs.analyst_name != blank %}{{ inputs.analyst_name }}{% else %}not provided{% endif %}
+
+
+  # ── 5. Build the isolation comment ───────────────────────────────────────
+  - name: build_comment
+    type: data.set
+    with:
+      comment: >-
+        {% if execution.triggeredBy == 'alert' %}Auto-isolated. Triggered by {{ steps.resolve_trigger_source.output.source }}.{% else %}{{ steps.resolve_action.output.action | capitalize }}d via workflow. Executed by {{ steps.resolve_actor.output.executed_by }}. Requested by {{ steps.resolve_actor.output.requested_by }}.{% endif %}
+
+  # ── 6. Look up the case this alert is attached to (alert trigger only) ────── [OPTIONAL]
+  # GET /api/cases/alerts/{alertId} returns [{id, title}] for each case.
+  # on-failure: continue so a missing/unattached alert never blocks isolation.
+  - name: lookup_case_by_alert
+    type: kibana.request
+    if: "${{ event.alerts[0]._id != blank }}"
+    with:
+      method: GET
+      path: "/s/{{ workflow.spaceId }}/api/cases/alerts/{{ event.alerts[0]._id }}"
+      headers:
+        kbn-xsrf: "true"
+      use_server_info: true
+      fetcher:
+        skip_ssl_verification: true
+    timeout: 10m
+    on-failure:
+      continue: true
+
+  # ── 7. Resolve the case ID ──────────────────────────────────────────────── [OPTIONAL]
+  # Priority: first case from alert lookup → empty (default)
+  - name: resolve_case_id
+    type: data.set
+    with:
+      case_id: >-
+        {{ steps.lookup_case_by_alert.output[0].id
+        | default: '' }}
+
+  # ── 8. Call the Fleet isolate/unisolate API ──────────────────────────────────────────
+  - name: submit_action
+    type: http
+    connector-id: __install__.defend-http-connector
+    with:
+      path: "/api/endpoint/action/{{ steps.resolve_action.output.action }}"
+      method: POST
+      headers:
+        kbn-xsrf: "true"
+        Content-Type: "application/json"
+      body:
+        endpoint_ids:
+          - "{{ steps.resolve_agent_id.output.agent_id }}"
+        comment: "{{ steps.build_comment.output.comment }}"
+    on-failure:
+      fallback:
+        - name: slack_action_failed
+          type: slack
+          connector-id: __install__.slack-connector
+          with:
+            message: |-
+              :x: *{{ steps.resolve_action.output.action | upcase }} FAILED* — agent {{ steps.resolve_agent_id.output.agent_id }}
+              API call unsuccessful.
+              *EXECUTED BY:* {{ steps.resolve_actor.output.executed_by }}
+              *REQUESTED BY:* {{ steps.resolve_actor.output.requested_by }}
+              *TRIGGERED BY:* {{ steps.resolve_trigger_source.output.source }}
+              <{{ kibanaUrl }}/s/{{ workflow.spaceId }}/app/workflows/{{workflow.id}}?executionId={{ execution.id }}|:kibana: Link to Kibana Workflow Execution>
+        - name: abort_action_failed
+          type: workflow.fail
+          with:
+            message: "{{ steps.resolve_action.output.action | capitalize }} API call failed for agent {{ steps.resolve_agent_id.output.agent_id }}. Workflow aborted."
+
+  # ── 9. Add Case comment after isolation submitted ───────────── [OPTIONAL: if Case ID exists]
+  # Only runs if a case ID was resolved.
+  - name: add_case_comment_start
+    type: cases.addComment
+    if: "${{ steps.resolve_case_id.output.case_id != blank }}"
+    with:
+      case_id: "{{ steps.resolve_case_id.output.case_id }}"
+      comment: |-
+        **Endpoint {{ steps.resolve_action.output.action }} request submitted** by {{ steps.resolve_actor.output.requested_by }}
+        **EXECUTED BY:** {{ steps.resolve_actor.output.executed_by }}
+        **REQUESTED BY:** {{ steps.resolve_actor.output.requested_by }}
+        **TRIGGERED BY:** {{ steps.resolve_trigger_source.output.source }}
+        **COMMAND:** `{{ steps.submit_action.output.data.data.command | upcase }}`
+        **STARTED AT:** `{{ steps.submit_action.output.data.data.startedAt }}`
+        **STATUS:** `{{ steps.submit_action.output.data.data.status }}`
+        **COMMENT:** `{{ steps.build_comment.output.comment }}`
+        **AGENT:** `{{ steps.resolve_agent_id.output.agent_id }}`
+        [Link to Endpoint in Defend]({{ consts.defend_endpoint_lookup }}{{ steps.resolve_agent_id.output.agent_id }})
+        [⚡ Link to Kibana Workflow Execution]({{ kibanaUrl }}/s/{{ workflow.spaceId }}/app/workflows/{{ workflow.id }}?executionId={{ execution.id }})
+    on-failure:
+      continue: true
+
+
+  # ── 10. Initial Slack notification ────────────────────────────────────────
+  - name: slack_submitted
+    type: slack
+    connector-id: __install__.slack-connector
+    with:
+      message: |-
+        :kibana: *{{ steps.resolve_action.output.action | upcase }} SUBMITTED — {{ steps.resolve_agent_id.output.agent_id }}*
+        *EXECUTED BY:* {{ steps.resolve_actor.output.executed_by }}
+        *REQUESTED BY:* {{ steps.resolve_actor.output.requested_by }}
+        *TRIGGERED BY:* {{ steps.resolve_trigger_source.output.source }}
+        *STARTED AT:* {{ steps.submit_action.output.data.data.startedAt }}
+        *STATUS:* {{ steps.submit_action.output.data.data.status }}
+        *COMMENT:* {{ steps.build_comment.output.comment }}
+        <{{ kibanaUrl }}/s/{{ workflow.spaceId }}/app/workflows/{{workflow.id}}?executionId={{ execution.id }}|:kibana: Link to Kibana Workflow Execution>
+        <{{consts.defend_endpoint_lookup}}{{ steps.resolve_agent_id.output.agent_id }}|:computer: Link to Endpoint in Defend>
+
+  # ── 11. Wait then check once ──────────────────────────────────
+  - name: wait
+    type: wait
+    with:
+      duration: "{{consts.status_check_wait}}"
+
+  - name: get_status
+    type: http
+    connector-id: __install__.defend-http-connector
+    with:
+      path: "/api/endpoint/metadata/{{ steps.resolve_agent_id.output.agent_id }}"
+      method: GET
+      headers:
+        kbn-xsrf: "true"
+        Content-Type: "application/json"
+    on-failure:
+      retry:
+        max-attempts: 2
+        delay: "15s"
+      continue: true
+
+# CONFIRMED when the endpoint's isolation state matches the requested action
+  # (isolate → true, unisolate → false). Output is a word, not a boolean, so the
+  # condition below is a plain string comparison.
+  - name: evaluate_result
+    type: data.set
+    with:
+      result: >-
+        {% if steps.resolve_action.output.action == 'isolate' and steps.get_status.output.data.metadata.Endpoint.state.isolation == true %}CONFIRMED{% elsif steps.resolve_action.output.action == 'unisolate' and steps.get_status.output.data.metadata.Endpoint.state.isolation == false %}CONFIRMED{% else %}TIMED OUT{% endif %}
+
+  - name: check_result
+    type: if
+    condition: "${{ steps.evaluate_result.output.result == 'CONFIRMED' }}"
+    steps:
+      - name: slack_confirmed
+        type: slack
+        connector-id: __install__.slack-connector
+        with:
+          message: |-
+            :white_check_mark: *{{ steps.resolve_action.output.action | upcase }} CONFIRMED — {{ steps.resolve_agent_id.output.agent_id }}*
+            *COMMENT:* {{ steps.build_comment.output.comment }}
+            *ISOLATION STATE:* {{ steps.get_status.output.data.metadata.Endpoint.state.isolation }}
+            *EXECUTED BY:* {{ steps.resolve_actor.output.executed_by }}
+            *REQUESTED BY:* {{ steps.resolve_actor.output.requested_by }}
+            <{{ kibanaUrl }}/s/{{ workflow.spaceId }}/app/workflows/{{workflow.id}}?executionId={{ execution.id }}|:kibana: Link to Kibana Workflow Execution>
+            <{{consts.defend_endpoint_lookup}}{{ steps.resolve_agent_id.output.agent_id }}|:computer: Link to Endpoint in Defend>
+    else:
+      - name: slack_timeout
+        type: slack
+        connector-id: __install__.slack-connector
+        with:
+          message: |-
+            :warning: *{{ steps.resolve_action.output.action | upcase }} STILL PENDING — {{ steps.resolve_agent_id.output.agent_id }}*
+            Did not confirm after {{consts.status_check_wait}}. Verify the state in Defend.
+            *EXECUTED BY:* {{ steps.resolve_actor.output.executed_by }}
+            *REQUESTED BY:* {{ steps.resolve_actor.output.requested_by }}
+            <{{ kibanaUrl }}/s/{{workflow.spaceId}}/app/workflows/{{workflow.id}}?executionId={{ execution.id }}|:kibana: Link to Kibana Workflow Execution>
+            <{{consts.defend_endpoint_lookup}}{{ steps.resolve_agent_id.output.agent_id }}|:computer: Link to Endpoint in Defend>
+
+  # ── 12. Add Case comment with final result ───────────────────── [OPTIONAL: if Case ID exists]
+  - name: add_case_comment_result
+    type: cases.addComment
+    if: "${{ steps.resolve_case_id.output.case_id != blank }}"
+    with:
+      case_id: "{{ steps.resolve_case_id.output.case_id }}"
+      comment: |-
+        **{{ steps.resolve_action.output.action | capitalize }} result:**
+        `{{ steps.evaluate_result.output.result }}`
+        — agent `{{ steps.resolve_agent_id.output.agent_id }}`.
