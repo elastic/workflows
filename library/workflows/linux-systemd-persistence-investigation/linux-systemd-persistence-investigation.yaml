@@ -225,6 +225,7 @@ steps:
               _source: ["@timestamp", event.id, event.action, agent.id, elastic.agent.id, host.name, container.id, user.name, user.id,
                 file.path, file.Ext.original.path, file.size, file.hash.sha256, file.created, file.mode, file.uid,
                 process.entity_id, process.pid, process.executable, process.hash.sha256, process.entry_leader.entity_id,
+                process.entry_leader.pid, process.entry_leader.entry_meta.type,
                 process.parent.entity_id, process.parent.pid, process.parent.executable]
               query:
                 bool:
@@ -264,7 +265,7 @@ steps:
                "parent_pid":{{ raw.process.parent.pid | default: a.process.parent.pid | default: "" | json }},
                "parent_exe":{{ raw.process.parent.executable | default: a.process.parent.executable | default: "" | json }},
                "event_id":{{ raw.event.id | default: a.event.id | default: "" | json }},
-               "session":{{ raw.process.entry_leader.entity_id | default: a.process.entry_leader.entity_id | default: "" | json }},
+               "file_leader":{{ raw.process.entry_leader | default: "" | json }},
                "hostname":{{ raw.host.name | default: a.host.name | default: t.host | json }},
                "user":{{ raw.user.name | default: a.user.name | default: "" | json }},
                "uid":{{ raw.user.id | default: a.user.id | default: "" | json }},
@@ -328,7 +329,7 @@ steps:
               sort: [_score, { "@timestamp": asc }]
               _source: [process.entity_id, process.pid, process.executable, process.hash.sha256,
                 process.parent.entity_id, process.parent.pid, process.parent.executable, process.parent.hash.sha256, process.Ext.ancestry, process.entry_leader.entity_id,
-                process.entry_leader.user.name, process.entry_leader.entry_meta.type, process.entry_leader.entry_meta.source.ip,
+                process.entry_leader.pid, process.entry_leader.user.name, process.entry_leader.entry_meta.type, process.entry_leader.entry_meta.source.ip,
                 user.name, user.id]
               query:
                 bool:
@@ -353,6 +354,8 @@ steps:
                           - term: { process.parent.entity_id: "{{ steps.evidence.output.writer | default: 'unavailable' }}" }
                           - term: { process.Ext.ancestry: "{{ steps.evidence.output.writer | default: 'unavailable' }}" }
 
+          # Only score a scoped login or terminal session. Services can share
+          # an init leader; its ID alone cannot link unrelated activity.
           - name: branch_ids
             type: data.parseJson
             source: |
@@ -380,14 +383,27 @@ steps:
                   {%- endunless -%}
                 {%- endif -%}
               {%- endfor -%}
-              {%- assign session = origin.entity_id | default: e.session | default: "" -%}
-              {%- if e.writer == blank or session == blank -%}
-                {%- assign session = "" -%}
-              {%- elsif e.session != blank and session != e.session -%}
-                {%- assign session = "" -%}
-              {%- endif -%}
+              {%- assign leaders = "" | split: "" | push: origin | push: e.file_leader | push: foreach.item.process.entry_leader -%}
+              {%- assign scoped = "sshd,ssm,teleport,terminal,console" | split: "," -%}
+              {%- assign session = "" -%}
+              {%- assign skip = "No verified login or terminal session" -%}
+              {%- for leader in leaders -%}
+                {%- assign kind = leader.entry_meta.type | default: "" | downcase -%}
+                {%- assign pid = leader.pid | append: "" -%}
+                {%- if kind == "init" or kind == "systemd" or pid == "1" -%}
+                  {%- assign skip = "Shared init or PID 1 leader" -%}{%- break -%}
+                {%- endif -%}
+                {%- if leader.entity_id == blank -%}{%- continue -%}{%- endif -%}
+                {%- if session != blank and session != leader.entity_id -%}
+                  {%- assign skip = "Conflicting entry leaders" -%}{%- break -%}
+                {%- endif -%}
+                {%- assign session = leader.entity_id -%}
+                {%- if scoped contains kind -%}{%- assign skip = "" -%}{%- endif -%}
+              {%- endfor -%}
+              {%- if e.writer == blank -%}{%- assign skip = "Writer not identified" -%}{%- endif -%}
+              {%- if skip != "" -%}{%- assign session = "" -%}{%- endif -%}
               {"direct":{{ ids | json }},"all":{{ ids | concat: parents | json }},"origin":{{ origin | default: "" | json }},
-               "session":{{ session | json }},
+               "session":{{ session | json }},"session_skip":{{ skip | json }},
                "children":{{ children | json }},"parent_user":{{ parent_user | default: "" | json }},
                "writer":{{ writer | default: "" | json }},"parent":{{ parent | default: "" | json }}}
 
@@ -420,10 +436,13 @@ steps:
                         # A newly written unit may not yet be known to the manager.
                         file_only() { printf 'Manager unavailable\nInspection complete\n'; exit 0; }
                         show() { systemctl --no-pager show --property="$1" -- "$2" 2>/dev/null; }
+                        # Check the opened file before reading its contents or hash.
+                        same_file() {
+                          [ "$(readlink /proc/self/fd/3)" = "$real" ] &&
+                          [ "$(stat -Lc '%d:%i %u:%g %a %s %Y' /proc/self/fd/3)" = "$before" ]
+                        }
                         unit_text() {
-                          # Recheck the opened file, not just its name. Never follow a redirected path.
-                          [ "$(readlink /proc/self/fd/3)" = "$real" ] || return
-                          [ "$(stat -Lc '%d:%i %u:%g %a %s %Y' /proc/self/fd/3)" = "$before" ] || return
+                          same_file || return
                           awk -v tag="$1" '
                             {
                               sub(/\r$/, "")
@@ -455,19 +474,23 @@ steps:
                           done
                         }
                         metadata() {
-                          role=$1 f=$2
+                          role=$1 f=$2 collectable=yes
                           case "$f" in *[!a-zA-Z0-9_./@:+-]*|*/../*|*/./*|*//*) return;; esac
                           case "$role:$f" in
                             unit:/etc/systemd/system/*|unit:/usr/lib/systemd/system/*|unit:/lib/systemd/system/*|unit:/usr/local/lib/systemd/system/*|unit:/run/systemd/system/*) ;;
                             dropin:/etc/systemd/system/"$unit".d/*.conf|dropin:/run/systemd/system/"$unit".d/*.conf|dropin:/usr/lib/systemd/system/"$unit".d/*.conf) ;;
                             tree:/opt/*|tree:/usr/local/*|exe:/bin/*|exe:/sbin/*|exe:/usr/bin/*|exe:/usr/sbin/*|exe:/lib/*|exe:/usr/lib/*|exe:/usr/libexec/*|exe:/usr/local/*|exe:/opt/*)
                               [ -x "$f" ] || { printf 'Not executable or missing: %s\n' "$f"; return; };;
+                            # Additional ExecStart locations are metadata-only, even for root-owned files.
+                            exe:/tmp/*|exe:/var/tmp/*|exe:/dev/shm/*|exe:/home/*/*|exe:/root/*)
+                              [ "$phase" = ExecStart ] || return
+                              collectable=no;;
                             *) printf 'Metadata outside supported roots: %s\n' "$f"; return;;
                           esac
                           if [ -L "$f" ] || [ ! -f "$f" ]; then printf 'Link, missing or nonregular: %s\n' "$f"; return; fi
                           real=$(readlink -f "$f" 2>/dev/null) || { printf 'Cannot resolve: %s\n' "$f"; return; }
-                          if [ "$real" != "$f" ] && [ "$real" != "/usr$f" ]; then
-                            printf 'Redirected path skipped: %s\n' "$f"; return
+                          if [ "$real" != "$f" ]; then
+                            case "$f" in /bin/*|/sbin/*|/lib/*) [ "$real" = "/usr$f" ] || return;; *) return;; esac
                           fi
                           before=$(stat -c '%d:%i %u:%g %a %s %Y' "$real" 2>/dev/null) || { printf 'stat unavailable: %s\n' "$f"; return; }
                           birth=$(stat -c %W "$real" 2>/dev/null) || birth=0
@@ -494,12 +517,12 @@ steps:
                             esac
                           fi
                           if [ "$size" -le 104857600 ] 2>/dev/null && command -v sha256sum >/dev/null; then
-                            sum=$(sha256sum "$real" 2>/dev/null) && digest=${sum%% *}
+                            sum=$( { same_file && sha256sum <&3; } 3< "$real" 2>/dev/null) && digest=${sum%% *}
                           fi
                           after=$(stat -c '%d:%i %u:%g %a %s %Y' "$real" 2>/dev/null)
                           [ "$before" = "$after" ] || { printf 'Changed during inspection: %s\n' "$f"; return; }
                           printf 'Metadata|%s|%s|%s|%s|%s|SHA256=%s\n' "$role" "$f" "$real" "$before" "$birth" "$digest"
-                          if [ "$real" = "$f" ] && [ "${#digest}" = 64 ] && trusted "$real"; then
+                          if [ "$collectable" = yes ] && [ "$real" = "$f" ] && [ "${#digest}" = 64 ] && trusted "$real"; then
                             printf 'Collect|%s|%s|%s\n' "$role" "$real" "$digest"
                           fi
                           if [ -n "$text" ]; then printf '%s\n' "$text"; fi
@@ -687,7 +710,11 @@ steps:
                   {%- endif -%}
                 {%- endif -%}
               {%- endif -%}
-              {"unit":{{ unit | json }},"exe":{{ exe | json }},"active":{{ active }},"status":{{ status | json }},
+              {%- assign images = "" | split: "" | push: exe -%}
+              {%- if binary.path != blank and binary.path != exe -%}
+                {%- assign images = images | push: binary.path -%}
+              {%- endif -%}
+              {"unit":{{ unit | json }},"exe":{{ exe | json }},"images":{{ images | json }},"active":{{ active }},"status":{{ status | json }},
                "contents":{{ contents | join: newline | json }},"service":{{ service | join: newline | json }},
                "eligible":[{{ eligible | join: "," }}],
                "manager":{"timers":{{ timers | json }}{{ properties }}},
@@ -700,9 +727,16 @@ steps:
           # the query's child action ID, not the parent live-query request ID.
           - name: check_image
             type: data.regexReplace
-            source: "{{ steps.snapshot.output.exe | default: 'none' }}"
+            # Require prior inspection for the extra metadata-only roots.
+            # Preserve the Osquery fallback for standard executable locations.
+            source: >-
+              {%- assign s = steps.snapshot.output -%}
+              {%- assign root = s.exe | split: "/" -%}
+              {%- assign extra = "tmp,var,dev,home,root" | split: "," -%}
+              {%- if extra contains root[1] and s.binary.path != s.exe -%}none
+              {%- else -%}{{ s.exe | default: "none" }}{%- endif -%}
             with:
-              pattern: '^/(?:s?bin|lib|usr/(?:s?bin|lib|libexec|local)|opt)/(?:[a-zA-Z0-9_@:+-][a-zA-Z0-9_@.:+-]*/)*[a-zA-Z0-9_@:+-][a-zA-Z0-9_@.:+-]*$'
+              pattern: '^/(?:s?bin|lib|usr/(?:s?bin|lib|libexec|local)|opt|tmp|var/tmp|dev/shm|home/\.?[a-zA-Z0-9_@:+-][a-zA-Z0-9_@.:+-]*|root)/(?:\.?[a-zA-Z0-9_@:+-][a-zA-Z0-9_@.:+-]*/)*\.?[a-zA-Z0-9_@:+-][a-zA-Z0-9_@.:+-]*$'
               replacement: "VALID"
           - name: live_inventory
             type: if
@@ -840,7 +874,8 @@ steps:
                     - term: { event.type: start }
                     - term: { process.parent.name: systemd }
                     - term: { process.pid: "${{ steps.snapshot.output.pid }}" }
-                    - term: { process.executable: "{{ steps.snapshot.output.exe }}" }
+                    # On usr-merged hosts, telemetry may use the inspected canonical path.
+                    - terms: { process.executable: "${{ steps.snapshot.output.images }}" }
                     - range: { process.start: { gte: "{{ steps.evidence.output.at }}", lte: "{{ steps.evidence.output.end }}" } }
                     - range:
                         process.start:
@@ -1539,13 +1574,13 @@ steps:
                 {% else %}{% for hit in steps.effects.output.hits.hits limit: 10 -%}
                 {% assign row = hit._source -%}
                 {% unless row.file.path == t.path or row.process.entity_id == steps.investigation_ids.output.workload -%}
-                - **Writer branch:** `{{ row['@timestamp'] }}` · `{{ row.event.action | strip_newlines | replace: "`", "'" }}` · `{{ row.file.path | default: row.dns.question.name | default: row.destination.ip | default: "event" | strip_newlines | replace: "`", "'" | truncate: 180 }}`{% if row.destination.port %}:{{ row.destination.port }}{% endif %}
+                - **Writer branch:** `{{ row['@timestamp'] }}` · `{{ row.event.action | join: ", " | default: "unknown" | strip_newlines | replace: "`", "'" }}` · `{{ row.file.path | default: row.dns.question.name | default: row.destination.ip | default: "event" | strip_newlines | replace: "`", "'" | truncate: 180 }}{% if row.destination.port %}:{{ row.destination.port }}{% endif %}`
                 {% endunless %}{% endfor %}{% endif %}
                 ### Collection
 
                 - **Host ID:** `{{ t.host | strip_newlines | replace: "`", "'" | truncate: 100 }}`
                 - **Window:** ±{{ consts.window_minutes }} minutes · run started {{ execution.startedAt | date: "%Y-%m-%d %H:%M:%S", 0 }} UTC
-                - **Entry session:** {% if branch.session != blank %}`{{ branch.session | strip_newlines | replace: "`", "'" | truncate: 100 }}` · {{ plan.session_count }} distinct events{% if steps.session_processes.error %} · process lookup failed; coverage limited{% elsif steps.session_processes.output.aggregations.members.sum_other_doc_count > 0 %} · process lookup limited to 200 IDs{% endif %}{% else %}No reliable session ID; session scoring skipped{% endif %}
+                - **Entry session:** {% if branch.session != blank %}`{{ branch.session | strip_newlines | replace: "`", "'" | truncate: 100 }}` · {{ plan.session_count }} distinct events{% if steps.session_processes.error %} · process lookup failed; coverage limited{% elsif steps.session_processes.output.aggregations.members.sum_other_doc_count > 0 %} · process lookup limited to 200 IDs{% endif %}{% else %}{{ branch.session_skip }}; session scoring skipped{% endif %}
                 {% if disabled.size > 0 %}- **Disabled:** {{ disabled | join: ", " }}
                 {% endif %}{% if inspect == "true" %}- **Endpoint inspection:** {{ s.status }}
                 {% endif %}{% if collect == "true" %}- **get-file:** {% if steps.prepare_targets.output.manual %}skipped in preview{% elsif inspect != "true" %}requires endpoint inspection{% elsif plan.confidence != "High" %}skipped (requires high confidence){% else %}see the case for retrieval results on eligible new alerts{% endif %}
