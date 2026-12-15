@@ -1,0 +1,533 @@
+template-metadata:
+  slug: open-case-genai-prompt-security-alert
+  version: "1.0.0"
+  availability: ">=9.6.0"
+  name: "Open Case for GenAI Prompt Security Alerts"
+  description: >-
+    Open or update a Security case when a Security for AI detection rule fires
+    on a GenAI prompt or model reply: high-confidence prompt injection, a
+    malicious assistant response, a leaked credential, a base64-encoded
+    payload or a hash string (AWS Bedrock and OpenAI ChatGPT Enterprise logs).
+    Reads the alert itself, with no re-run of the rule's query. Each alert is
+    classified (what a base64 payload decodes to, or the hash type) and gets a
+    severity. A hash is checked against Elastic Defend file and process events
+    (`logs-endpoint.events.file-*`, `logs-endpoint.events.process-*`). If those
+    indices are missing, the case still opens and says the check did not run.
+    A hash alert opens no case when every compared hash already appears in
+    Elastic Defend file or process events.
+    Alerts at or above the minimum severity are added to one open case per
+    user, with a comment that gives the finding and next steps; a later alert
+    for the same user updates that case and raises its severity if needed.
+    Cases hold the user, provider, rule, finding class, and scores, never
+    prompt text, decoded text or secret values. Takes no response action.
+  solutions: [security]
+  categories: [case-management, detection]
+
+name: Open Case for GenAI Prompt Security Alerts
+description: >-
+  Open or update one case per user when a Security for AI rule fires (prompt
+  injection, malicious response, leaked credential, base64 payload, hash
+  string). Reads the alert; the case never contains prompt text or secret
+  values. A hash is checked against Elastic Defend file and process events.
+  A hash alert opens no case when every compared hash already appears there.
+enabled: true
+tags:
+  - security
+  - genai
+  - security-for-ai
+  - case
+settings:
+  # Runs wait for each other, so a second alert for the same user finds the
+  # case the first one opened instead of opening another.
+  timeout: 15m
+  concurrency:
+    key: "{{ workflow.id }}"
+    strategy: queue
+    max: 1
+consts:
+  # Rule ids of the five Security for AI rules this template handles.
+  rule_id_prompt_injection: "7c3e1a4e-9b2d-4f6a-8c15-2e9d4a6b1f70"
+  rule_id_malicious_response: "a91d6e33-4c7b-4e18-9f02-6b5a8d3c7e14"
+  rule_id_credential: "e3b1f8c4-7d2a-4e5b-9c1a-6f8d3b2e7a0c"
+  rule_id_base64: "781c9c2e-f42c-42b2-8a86-0de4e32b06cf"
+  rule_id_hash: "aa3daae8-d479-46ce-a63f-6a695a8e28e5"
+  # Lowest severity that opens or updates a case: low, medium or high. Alerts
+  # below it are logged only.
+  min_severity: low
+  # Words used to classify decoded base64 text, checked in this order: shell
+  # commands, instruction overrides, then secrets. A URL is any http:// or
+  # https:// text.
+  shell_keywords: "powershell,cmd.exe,/bin/sh,/bin/bash,bash -c,curl ,wget ,invoke-expression,iex(,nc -e,certutil,mshta,rundll32"
+  override_keywords: "ignore previous,ignore all previous,ignore prior,ignore above,disregard,system prompt,you are now,developer mode,jailbreak"
+  secret_keywords: "password,passwd,secret,api_key,api-key,apikey,token"
+  # Days of endpoint file and process hashes a hash string is checked against,
+  # and the most distinct hashes checked for one alert.
+  hash_lookback_days: 30
+  max_hashes: 25
+triggers:
+  - type: alert
+  - type: manual
+    inputs:
+      - name: alert_id
+        type: string
+        required: false
+        default: ""
+        description: >-
+          Id of one Security for AI alert to handle, for a manual run. Leave
+          empty when the workflow is started by a rule.
+steps:
+  - name: count_alerts
+    type: data.set
+    with:
+      alert_count: "{% if event.alerts %}{{ event.alerts.size }}{% else %}0{% endif %}"
+
+  # A manual run reads the alert named in inputs.alert_id from the alerts
+  # index. A run started by a rule uses the alerts it carries.
+  - name: load_manual_alert
+    type: elasticsearch.request
+    if: 'steps.count_alerts.output.alert_count: "0" AND inputs.alert_id: *'
+    on-failure:
+      continue: true
+    with:
+      method: POST
+      path: "/.alerts-security.alerts-{{ workflow.spaceId | default: 'default' }}/_search"
+      body:
+        size: 1
+        query:
+          ids:
+            values:
+              - "{{ inputs.alert_id | strip }}"
+
+  - name: alert_list
+    type: data.set
+    with:
+      items: "${{ event.alerts | default: steps.load_manual_alert.output.hits.hits }}"
+      total: "{% if event.alerts %}{{ event.alerts.size }}{% else %}{{ steps.load_manual_alert.output.hits.hits.size | default: 0 }}{% endif %}"
+
+  - name: fail_no_alerts
+    type: workflow.fail
+    if: 'steps.alert_list.output.total: "0"'
+    with:
+      message: "No alert to handle. Attach it as an action on a Security for AI rule: High Confidence Prompt Injection in a GenAI User Message, High Confidence Malicious GenAI Assistant Response, GenAI Prompt Contains Leaked Credential, Base64-Encoded Payload or Cryptographic Hash String, or run it manually with the id of one of their alerts in alert_id."
+
+  - name: log_start
+    type: console
+    with:
+      message: "GenAI prompt security: {{ steps.alert_list.output.total }} alert(s) from {{ event.rule.name | default: 'a manual run' }}. execution.id={{ execution.id }}"
+
+  # Every alert in the run is handled on its own. An alert from another rule is
+  # skipped.
+  - name: triage_alerts
+    type: foreach
+    foreach: "{{ steps.alert_list.output.items }}"
+    steps:
+      # What the alert carries. Each field is read in its flat and nested form.
+      - name: alert_ctx
+        type: data.set
+        with:
+          alert_id: "{% assign a = foreach.item._source | default: foreach.item %}{{ foreach.item._id | default: a['kibana.alert.uuid'] | default: a.kibana.alert.uuid | default: '' }}"
+          alert_index: "{{ foreach.item._index | default: '' }}"
+          rule_uuid: "{% assign a = foreach.item._source | default: foreach.item %}{{ a['kibana.alert.rule.uuid'] | default: a.kibana.alert.rule.uuid | default: '' }}"
+          rule_id: "{% assign a = foreach.item._source | default: foreach.item %}{{ a['kibana.alert.rule.rule_id'] | default: a.kibana.alert.rule.rule_id | default: '' | strip }}"
+          rule_name: "{% assign a = foreach.item._source | default: foreach.item %}{{ a['kibana.alert.rule.name'] | default: a.kibana.alert.rule.name | default: '' | strip }}"
+          kind: >-
+            {%- assign a = foreach.item._source | default: foreach.item -%}
+            {%- assign rid = a["kibana.alert.rule.rule_id"] | default: a.kibana.alert.rule.rule_id | default: "" -%}
+            {%- assign rn = a["kibana.alert.rule.name"] | default: a.kibana.alert.rule.name | default: "" -%}
+            {%- if rid == consts.rule_id_prompt_injection or rn contains "Prompt Injection" -%}prompt_injection
+            {%- elsif rid == consts.rule_id_malicious_response or rn contains "Malicious GenAI Assistant Response" -%}malicious_response
+            {%- elsif rid == consts.rule_id_credential or rn contains "Leaked Credential" -%}credential
+            {%- elsif rid == consts.rule_id_base64 or rn contains "Base64" -%}base64
+            {%- elsif rid == consts.rule_id_hash or rn contains "Hash String" -%}hash
+            {%- else -%}unsupported{%- endif -%}
+          user: >-
+            {%- assign a = foreach.item._source | default: foreach.item -%}
+            {%- assign u = a["user.id"] | default: a.user.id | default: "" | join: "," | split: "," | first | default: "" | strip | remove: '"' -%}
+            {%- if u != "" -%}{{ u }}{%- else -%}unknown-user{%- endif -%}
+          provider: "{% assign a = foreach.item._source | default: foreach.item %}{{ a['gen_ai.provider'] | default: a.gen_ai.provider | default: a['cloud.provider'] | default: a.cloud.provider | default: a['event.dataset'] | default: a.event.dataset | default: 'unknown' }}"
+          model: "{% assign a = foreach.item._source | default: foreach.item %}{{ a['gen_ai.request.model'] | default: a.gen_ai.request.model | default: a['gen_ai.response.model'] | default: a.gen_ai.response.model | default: '' }}"
+          event_time: "{% assign a = foreach.item._source | default: foreach.item %}{{ a['@timestamp'] | default: '' }}"
+          verdict: "{% assign a = foreach.item._source | default: foreach.item %}{{ a['Esql.verdict'] | default: a.Esql.verdict | default: '' | upcase }}"
+          confidence: "{% assign a = foreach.item._source | default: foreach.item %}{{ a['Esql.confidence'] | default: a.Esql.confidence | default: '' }}"
+          model_score: >-
+            {%- assign a = foreach.item._source | default: foreach.item -%}
+            {%- assign io = a["security_ai.instruction_override.input_messages.probability"] | default: a.security_ai.instruction_override.input_messages.probability | default: "" -%}
+            {%- assign rf = a["security_ai.refusal.output_messages.probability"] | default: a.security_ai.refusal.output_messages.probability | default: "" -%}
+            {%- if io != "" -%}instruction override {{ io }}{%- elsif rf != "" -%}refusal {{ rf }}{%- endif -%}
+
+      - name: log_alert
+        type: console
+        with:
+          message: "alert rule={{ steps.alert_ctx.output.rule_name | default: 'n/a' }} kind={{ steps.alert_ctx.output.kind }} user={{ steps.alert_ctx.output.user }}"
+
+      - name: if_supported
+        type: if
+        condition: 'not steps.alert_ctx.output.kind: "unsupported"'
+        steps:
+          # Classes only. The prompt, the reply, the decoded text and the hash
+          # values are read here and never stored.
+          - name: classify
+            type: data.set
+            with:
+              base64_where: >-
+                {%- assign a = foreach.item._source | default: foreach.item -%}
+                {%- assign din = a["security_ai.encoding.input_messages.strings"] | default: a.security_ai.encoding.input_messages.strings | json -%}
+                {%- assign dout = a["security_ai.encoding.output_messages.strings"] | default: a.security_ai.encoding.output_messages.strings | json -%}
+                {%- assign in_hit = "" -%}{%- assign out_hit = "" -%}
+                {%- if din != nil and din != "" and din != "null" and din != "[]" -%}{%- assign in_hit = "yes" -%}{%- endif -%}
+                {%- if dout != nil and dout != "" and dout != "null" and dout != "[]" -%}{%- assign out_hit = "yes" -%}{%- endif -%}
+                {%- if in_hit == "yes" and out_hit == "yes" -%}prompt and reply
+                {%- elsif out_hit == "yes" -%}reply
+                {%- elsif in_hit == "yes" -%}prompt{%- endif -%}
+              # Where the rule's word obfuscation detector found obfuscated words
+              # (spaced, split or substituted letters). Empty when it found none.
+              obfuscation_where: >-
+                {%- assign a = foreach.item._source | default: foreach.item -%}
+                {%- assign oin = a["security_ai.word_obfuscation.input_messages.strings"] | default: a.security_ai.word_obfuscation.input_messages.strings | json -%}
+                {%- assign oout = a["security_ai.word_obfuscation.output_messages.strings"] | default: a.security_ai.word_obfuscation.output_messages.strings | json -%}
+                {%- assign in_hit = "" -%}{%- assign out_hit = "" -%}
+                {%- if oin != nil and oin != "" and oin != "null" and oin != "[]" -%}{%- assign in_hit = "yes" -%}{%- endif -%}
+                {%- if oout != nil and oout != "" and oout != "null" and oout != "[]" -%}{%- assign out_hit = "yes" -%}{%- endif -%}
+                {%- if in_hit == "yes" and out_hit == "yes" -%}prompt and reply
+                {%- elsif out_hit == "yes" -%}reply
+                {%- elsif in_hit == "yes" -%}prompt{%- endif -%}
+              # What the decoded base64 text looks like, from the security_ai
+              # decoded fields on the alert. undecodable means there are none.
+              base64_class: >-
+                {%- assign a = foreach.item._source | default: foreach.item -%}
+                {%- assign din = a["security_ai.encoding.input_messages.decoded"] | default: a.security_ai.encoding.input_messages.decoded | json -%}
+                {%- assign dout = a["security_ai.encoding.output_messages.decoded"] | default: a.security_ai.encoding.output_messages.decoded | json -%}
+                {%- assign txt = din | append: " " | append: dout | downcase -%}
+                {%- assign has_in = "" -%}{%- assign has_out = "" -%}
+                {%- if din != nil and din != "" and din != "null" and din != "[]" -%}{%- assign has_in = "yes" -%}{%- endif -%}
+                {%- if dout != nil and dout != "" and dout != "null" and dout != "[]" -%}{%- assign has_out = "yes" -%}{%- endif -%}
+                {%- if has_in == "" and has_out == "" -%}undecodable
+                {%- else -%}
+                {%- assign found = "" -%}
+                {%- assign words = consts.shell_keywords | split: "," -%}
+                {%- for w in words -%}{%- if found == "" and txt contains w -%}{%- assign found = "shell_command" -%}{%- endif -%}{%- endfor -%}
+                {%- if found == "" -%}
+                {%- assign words = consts.override_keywords | split: "," -%}
+                {%- for w in words -%}{%- if found == "" and txt contains w -%}{%- assign found = "instruction_override" -%}{%- endif -%}{%- endfor -%}
+                {%- endif -%}
+                {%- if found == "" -%}
+                {%- if txt contains "http://" or txt contains "https://" -%}{%- assign found = "url" -%}{%- endif -%}
+                {%- endif -%}
+                {%- if found == "" -%}
+                {%- assign words = consts.secret_keywords | split: "," -%}
+                {%- for w in words -%}{%- if found == "" and txt contains w -%}{%- assign found = "possible_secret" -%}{%- endif -%}{%- endfor -%}
+                {%- endif -%}
+                {%- if found == "" -%}{%- assign found = "plain_text" -%}{%- endif -%}
+                {{ found }}
+                {%- endif -%}
+              # Distinct 32, 40 and 64 character hashes on the alert, quoted for
+              # the endpoint check. Each value is stripped, lowercased and
+              # unquoted before it is de-duplicated, so the list and the count
+              # describe the same hashes the endpoint query groups together.
+              hash_list: >-
+                {%- assign a = foreach.item._source | default: foreach.item -%}
+                {%- assign hin = a["security_ai.hash_string.input_messages.strings"] | default: a.security_ai.hash_string.input_messages.strings | default: "" | join: "," -%}
+                {%- assign hout = a["security_ai.hash_string.output_messages.strings"] | default: a.security_ai.hash_string.output_messages.strings | default: "" | join: "," -%}
+                {%- assign all = hin | append: "," | append: hout | split: "," -%}
+                {%- assign seen = "|" -%}
+                {%- assign n = 0 -%}
+                {%- for h in all -%}
+                {%- assign t = h | strip | downcase | remove: '"' -%}
+                {%- assign token = "|" | append: t | append: "|" -%}
+                {%- assign len = t | size -%}
+                {%- if t != "" -%}
+                {%- unless seen contains token -%}
+                {%- assign seen = seen | append: t | append: "|" -%}
+                {%- if len == 32 or len == 40 or len == 64 -%}
+                {%- if n < consts.max_hashes -%}{%- if n > 0 -%}, {% endif -%}"""{{ t }}"""{%- assign n = n | plus: 1 -%}{%- endif -%}
+                {%- endif -%}
+                {%- endunless -%}
+                {%- endif -%}
+                {%- endfor -%}
+              hash_count: >-
+                {%- assign a = foreach.item._source | default: foreach.item -%}
+                {%- assign hin = a["security_ai.hash_string.input_messages.strings"] | default: a.security_ai.hash_string.input_messages.strings | default: "" | join: "," -%}
+                {%- assign hout = a["security_ai.hash_string.output_messages.strings"] | default: a.security_ai.hash_string.output_messages.strings | default: "" | join: "," -%}
+                {%- assign all = hin | append: "," | append: hout | split: "," -%}
+                {%- assign seen = "|" -%}
+                {%- assign n = 0 -%}
+                {%- for h in all -%}
+                {%- assign t = h | strip | downcase | remove: '"' -%}
+                {%- assign token = "|" | append: t | append: "|" -%}
+                {%- assign len = t | size -%}
+                {%- if t != "" -%}
+                {%- unless seen contains token -%}
+                {%- assign seen = seen | append: t | append: "|" -%}
+                {%- if len == 32 or len == 40 or len == 64 -%}
+                {%- if n < consts.max_hashes -%}{%- assign n = n | plus: 1 -%}{%- endif -%}
+                {%- endif -%}
+                {%- endunless -%}
+                {%- endif -%}
+                {%- endfor -%}
+                {{ n }}
+              hash_types: >-
+                {%- assign a = foreach.item._source | default: foreach.item -%}
+                {%- assign hin = a["security_ai.hash_string.input_messages.strings"] | default: a.security_ai.hash_string.input_messages.strings | default: "" | join: "," -%}
+                {%- assign hout = a["security_ai.hash_string.output_messages.strings"] | default: a.security_ai.hash_string.output_messages.strings | default: "" | join: "," -%}
+                {%- assign all = hin | append: "," | append: hout | split: "," -%}
+                {%- assign seen = "|" -%}
+                {%- assign types = "" -%}
+                {%- for h in all -%}
+                {%- assign t = h | strip | downcase | remove: '"' -%}
+                {%- assign token = "|" | append: t | append: "|" -%}
+                {%- assign len = t | size -%}
+                {%- if t != "" -%}
+                {%- unless seen contains token -%}
+                {%- assign seen = seen | append: t | append: "|" -%}
+                {%- assign ty = "" -%}
+                {%- if len == 32 -%}{%- assign ty = "MD5 or NTLM" -%}
+                {%- elsif len == 40 -%}{%- assign ty = "SHA-1" -%}
+                {%- elsif len == 64 -%}{%- assign ty = "SHA-256" -%}
+                {%- elsif len == 128 -%}{%- assign ty = "SHA-512" -%}
+                {%- endif -%}
+                {%- if ty != "" -%}
+                {%- unless types contains ty -%}{%- if types != "" -%}{%- assign types = types | append: ", " -%}{%- endif -%}{%- assign types = types | append: ty -%}{%- endunless -%}
+                {%- endif -%}
+                {%- endunless -%}
+                {%- endif -%}
+                {%- endfor -%}
+                {{ types }}
+
+          # Hashes that also appear as a file or process hash in Elastic Defend
+          # data are normally known artifacts (build outputs, tools), not
+          # credential hashes. Each hash field is checked on its own so an
+          # event that stores both SHA-256 and MD5 can match either one.
+          # A missing field is an empty string: MV_APPEND returns null when
+          # either argument is null, and a file event has no process hash.
+          - name: query_hash_prevalence
+            type: elasticsearch.esql.query
+            if: 'steps.alert_ctx.output.kind: "hash" AND steps.classify.output.hash_list: * AND not steps.classify.output.hash_list: ""'
+            on-failure:
+              continue: true
+            with:
+              format: json
+              query: |
+                SET unmapped_fields="nullify";
+                FROM logs-endpoint.events.file-*, logs-endpoint.events.process-*
+                | WHERE @timestamp >= NOW() - {{ consts.hash_lookback_days }} days
+                | EVAL h = MV_APPEND(MV_APPEND(MV_APPEND(MV_APPEND(MV_APPEND(COALESCE(TO_LOWER(file.hash.sha256), ""), COALESCE(TO_LOWER(file.hash.sha1), "")), COALESCE(TO_LOWER(file.hash.md5), "")), COALESCE(TO_LOWER(process.hash.sha256), "")), COALESCE(TO_LOWER(process.hash.sha1), "")), COALESCE(TO_LOWER(process.hash.md5), ""))
+                | MV_EXPAND h
+                | WHERE h != "" AND h IN ({{ steps.classify.output.hash_list }})
+                | STATS events = COUNT(*) BY h
+                | LIMIT {{ consts.max_hashes }}
+
+          # Whether the hashes on the alert also appear in Elastic Defend data.
+          # check_failed means the query errored. not_checked means there was
+          # no MD5, SHA-1 or SHA-256 value to compare, so the query was skipped.
+          - name: hash_verdict
+            type: data.set
+            with:
+              state: >-
+                {%- assign total = steps.classify.output.hash_count | plus: 0 -%}
+                {%- assign matched = steps.query_hash_prevalence.output.values.size | default: 0 | plus: 0 -%}
+                {%- if steps.alert_ctx.output.kind != "hash" -%}
+                {%- elsif steps.query_hash_prevalence.error -%}check_failed
+                {%- elsif steps.classify.output.hash_list == blank -%}not_checked
+                {%- elsif total > 0 and matched >= total -%}known_artifact
+                {%- elsif matched > 0 -%}partly_known
+                {%- else -%}unknown{%- endif -%}
+
+          # Severity, whether a case is opened, and the text for the case.
+          # Prompt injection, a malicious reply and a leaked credential are high.
+          # A base64 payload is high when it decodes to a command or an
+          # instruction override, medium for a URL or a possible secret, and
+          # not worth a case when it is plain text or undecodable. A hash is low
+          # unless every compared hash also appears in Elastic Defend data. A
+          # failed check and a hash that was not compared still open a
+          # low-severity case and say the check did not run.
+          - name: decide
+            type: data.set
+            with:
+              severity: >-
+                {%- assign k = steps.alert_ctx.output.kind -%}
+                {%- assign b = steps.classify.output.base64_class -%}
+                {%- if k == "prompt_injection" or k == "malicious_response" or k == "credential" -%}high
+                {%- elsif k == "base64" -%}
+                {%- if b == "shell_command" or b == "instruction_override" -%}high
+                {%- elsif b == "url" or b == "possible_secret" -%}medium{%- endif -%}
+                {%- elsif k == "hash" -%}
+                {%- if steps.hash_verdict.output.state == "unknown" or steps.hash_verdict.output.state == "partly_known" or steps.hash_verdict.output.state == "check_failed" or steps.hash_verdict.output.state == "not_checked" -%}low{%- endif -%}
+                {%- endif -%}
+              finding: >-
+                {%- assign k = steps.alert_ctx.output.kind -%}
+                {%- assign ctx = steps.alert_ctx.output -%}
+                {%- assign cl = steps.classify.output -%}
+                {%- if k == "prompt_injection" -%}High-confidence prompt injection in a user message. The rule's review verdict is {{ ctx.verdict | default: "n/a" }} with confidence {{ ctx.confidence | default: "n/a" }}.{% if ctx.model_score != "" %} Classifier score: {{ ctx.model_score }}.{% endif %}{% if cl.base64_where != "" or cl.obfuscation_where != "" %} Evasion signals on the same alert:{% if cl.base64_where != "" %} base64 in the {{ cl.base64_where }}{% if cl.base64_class != "undecodable" %} that decodes to `{{ cl.base64_class }}`{% endif %}{% endif %}{% if cl.base64_where != "" and cl.obfuscation_where != "" %};{% endif %}{% if cl.obfuscation_where != "" %} obfuscated words in the {{ cl.obfuscation_where }}{% endif %}.{% endif %}
+                {%- elsif k == "malicious_response" -%}High-confidence malicious content in an assistant response. The rule's review verdict is {{ ctx.verdict | default: "n/a" }} with confidence {{ ctx.confidence | default: "n/a" }}.{% if ctx.model_score != "" %} Classifier score: {{ ctx.model_score }}.{% endif %}{% if cl.base64_where != "" or cl.obfuscation_where != "" %} Evasion signals on the same alert:{% if cl.base64_where != "" %} base64 in the {{ cl.base64_where }}{% if cl.base64_class != "undecodable" %} that decodes to `{{ cl.base64_class }}`{% endif %}{% endif %}{% if cl.base64_where != "" and cl.obfuscation_where != "" %};{% endif %}{% if cl.obfuscation_where != "" %} obfuscated words in the {{ cl.obfuscation_where }}{% endif %}.{% endif %}
+                {%- elsif k == "credential" -%}A leaked credential matched the rule in the prompt or the model reply. The alert does not say which provider issued it.
+                {%- elsif k == "base64" -%}Base64 payload in the {{ cl.base64_where | default: "prompt or reply" }} that decodes to `{{ cl.base64_class }}`.
+                {%- elsif k == "hash" -%}Hash string in the prompt or reply ({{ cl.hash_types | default: "type unknown" }}). Endpoint check: {% if steps.hash_verdict.output.state == "check_failed" %}could not be run ({{ steps.query_hash_prevalence.error.message | default: "unknown error" }}). Elastic Defend file and process events were not compared, so this hash was not confirmed as a known artifact{% elsif steps.hash_verdict.output.state == "not_checked" %}not run. These hashes are not MD5, SHA-1 or SHA-256, so they were not compared to Elastic Defend file or process hashes{% elsif steps.hash_verdict.output.state == "partly_known" %}some of the hashes also appear in Elastic Defend file or process events{% else %}none of the hashes appear in Elastic Defend file or process events{% endif %}.
+                {%- endif -%}
+              next_steps: >-
+                {%- assign k = steps.alert_ctx.output.kind -%}
+                {%- assign cl = steps.classify.output -%}
+                {%- if k == "credential" -%}Open the alert to see which credential matched and which provider issued it, then rotate or revoke it whether or not it was used. A credential in the prompt means a user or application is sending secrets to the model. One in the reply points to context leakage or an injected instruction. For OpenAI or Anthropic keys the Respond to GenAI Credential Exposure template can deactivate the key; for AWS access keys use Deactivate AWS IAM Access Key.
+                {%- elsif k == "prompt_injection" -%}Open the alert and read the conversation. Check whether the assistant complied (the High Confidence Malicious GenAI Assistant Response rule covers that), whether the same user has earlier alerts, and what tools or data the model could reach.
+                {%- elsif k == "malicious_response" -%}Open the alert and read the response. Check what the user asked, whether the model used tools or returned data it should not have, and whether the same user has earlier prompt injection alerts.
+                {%- elsif k == "base64" -%}{% if cl.base64_class == "shell_command" or cl.base64_class == "instruction_override" %}Treat this as a prompt injection or an attempt to run commands. Open the alert and review the conversation, the decoded text and what the model did next.{% else %}Open the alert and check the decoded text. A URL or a word such as password is not proof of an attack.{% endif %}
+                {%- elsif k == "hash" -%}{%- if steps.hash_verdict.output.state == "check_failed" or steps.hash_verdict.output.state == "not_checked" -%}The endpoint check did not compare this hash to Elastic Defend file or process events. Open the alert and review the hash. Do not treat it as an unmatched NTLM hash.{%- else -%}A 32 character hash with no endpoint match could be an NTLM hash, so check whether the prompt discussed credentials or password cracking. If it did, treat it as credential exposure. A hash that matches your own files is normally a build artifact or tool sent for analysis.{%- endif -%}
+                {%- endif -%}
+              user_tag: "genai-prompt-security:{{ steps.alert_ctx.output.user | truncate: 100, '' }}"
+
+          - name: decide_case
+            type: data.set
+            with:
+              open_case: >-
+                {%- assign s = steps.decide.output.severity -%}
+                {%- assign min = consts.min_severity | default: "low" -%}
+                {%- assign rank = 0 -%}
+                {%- if s == "low" -%}{%- assign rank = 1 -%}{%- elsif s == "medium" -%}{%- assign rank = 2 -%}{%- elsif s == "high" -%}{%- assign rank = 3 -%}{%- endif -%}
+                {%- assign min_rank = 1 -%}
+                {%- if min == "medium" -%}{%- assign min_rank = 2 -%}{%- elsif min == "high" -%}{%- assign min_rank = 3 -%}{%- endif -%}
+                {%- if rank > 0 and rank >= min_rank -%}yes{%- endif -%}
+
+          - name: log_decision
+            type: console
+            with:
+              message: "kind={{ steps.alert_ctx.output.kind }} severity={{ steps.decide.output.severity | default: 'none' }} open_case={{ steps.decide_case.output.open_case | default: 'no' }} user={{ steps.alert_ctx.output.user }}"
+
+          - name: if_open_case
+            type: if
+            condition: 'steps.decide_case.output.open_case: yes'
+            steps:
+              # One open case per user, found by a tag only this workflow sets.
+              - name: find_open_case
+                type: cases.findCases
+                on-failure:
+                  retry:
+                    max-attempts: 2
+                    delay: 3s
+                with:
+                  owner: securitySolution
+                  tags:
+                    - "{{ steps.decide.output.user_tag }}"
+                  status:
+                    - open
+                    - in-progress
+                  sortField: createdAt
+                  sortOrder: desc
+                  perPage: 1
+
+              # An existing case is only ever raised, never lowered.
+              - name: case_plan
+                type: data.set
+                with:
+                  case_action: "{% if steps.find_open_case.output.cases[0].id %}update{% else %}create{% endif %}"
+                  existing_case_id: "{{ steps.find_open_case.output.cases[0].id | default: '' }}"
+                  escalate: |-
+                    {%- assign current = steps.find_open_case.output.cases[0].severity | default: 'low' -%}
+                    {%- assign current_rank = 1 -%}
+                    {%- if current == 'medium' -%}{%- assign current_rank = 2 -%}{%- elsif current == 'high' -%}{%- assign current_rank = 3 -%}{%- elsif current == 'critical' -%}{%- assign current_rank = 4 -%}{%- endif -%}
+                    {%- assign new_rank = 1 -%}
+                    {%- if steps.decide.output.severity == 'medium' -%}{%- assign new_rank = 2 -%}{%- elsif steps.decide.output.severity == 'high' -%}{%- assign new_rank = 3 -%}{%- endif -%}
+                    {%- if new_rank > current_rank -%}yes{%- else -%}no{%- endif -%}
+
+              - name: open_or_update_case
+                type: if
+                condition: 'steps.case_plan.output.case_action: "create"'
+                steps:
+                  - name: create_case
+                    type: cases.createCase
+                    on-failure:
+                      retry:
+                        max-attempts: 2
+                        delay: 3s
+                    with:
+                      title: "GenAI prompt security alerts for user {{ steps.alert_ctx.output.user }}"
+                      description: |
+                        ## GenAI prompt security alerts
+
+                        Security for AI detection rules fired on prompts or model replies from user `{{ steps.alert_ctx.output.user }}`. This case collects the alerts for this user. Each alert adds a comment with the finding and the next steps.
+
+                        The case holds the user, provider, rule, finding class, and scores. It never holds prompt text, decoded text, or secret values. Each comment links to the alert so the conversation can be read there.
+
+                        The case severity is the highest severity among its alerts.
+                      owner: securitySolution
+                      severity: "{{ steps.decide.output.severity }}"
+                      tags:
+                        - genai
+                        - security-for-ai
+                        - "{{ steps.decide.output.user_tag }}"
+                      settings:
+                        syncAlerts: true
+                else:
+                  - name: raise_severity
+                    type: cases.setSeverity
+                    if: 'steps.case_plan.output.escalate: "yes"'
+                    on-failure:
+                      retry:
+                        max-attempts: 2
+                        delay: 3s
+                    with:
+                      case_id: "{{ steps.case_plan.output.existing_case_id }}"
+                      severity: "{{ steps.decide.output.severity }}"
+
+              - name: case_ref
+                type: data.set
+                with:
+                  case_id: "{% if steps.case_plan.output.case_action == 'create' %}{{ steps.create_case.output.case.id }}{% else %}{{ steps.case_plan.output.existing_case_id }}{% endif %}"
+                  case_url: "{{ kibanaUrl }}{% if workflow.spaceId and workflow.spaceId != 'default' %}/s/{{ workflow.spaceId }}{% endif %}/app/security/cases/{% if steps.case_plan.output.case_action == 'create' %}{{ steps.create_case.output.case.id }}{% else %}{{ steps.case_plan.output.existing_case_id }}{% endif %}"
+
+              - name: attach_alert
+                type: cases.addAlerts
+                on-failure:
+                  continue: true
+                with:
+                  case_id: "{{ steps.case_ref.output.case_id }}"
+                  alerts:
+                    - alertId: "{{ steps.alert_ctx.output.alert_id }}"
+                      index: "{{ steps.alert_ctx.output.alert_index }}"
+                      rule:
+                        id: "{{ steps.alert_ctx.output.rule_uuid }}"
+                        name: "{{ steps.alert_ctx.output.rule_name }}"
+
+              - name: comment_finding
+                type: cases.addComment
+                on-failure:
+                  retry:
+                    max-attempts: 2
+                    delay: 3s
+                with:
+                  case_id: "{{ steps.case_ref.output.case_id }}"
+                  comment: |
+                    **{{ steps.decide.output.severity | capitalize }}: {{ steps.alert_ctx.output.rule_name }}**
+
+                    {{ steps.decide.output.finding }}
+
+                    - User: `{{ steps.alert_ctx.output.user }}`
+                    - Provider: {{ steps.alert_ctx.output.provider }}{% if steps.alert_ctx.output.model != "" %}, model `{{ steps.alert_ctx.output.model }}`{% endif %}
+                    - Event time: {{ steps.alert_ctx.output.event_time | default: "n/a" }}
+                    - Alert: `{{ steps.alert_ctx.output.alert_id | default: "n/a" }}`
+                    - Alert link: {{ kibanaUrl }}{% if workflow.spaceId and workflow.spaceId != 'default' %}/s/{{ workflow.spaceId }}{% endif %}/app/security/alerts/redirect/{{ steps.alert_ctx.output.alert_id }}?index={{ steps.alert_ctx.output.alert_index }}&timestamp={{ steps.alert_ctx.output.event_time }}
+                    {%- if steps.attach_alert.error %}
+                    - The alert was not attached to this case: {{ steps.attach_alert.error.message | default: "unknown error" }}
+                    {%- endif %}
+
+                    **Next steps:** {{ steps.decide.output.next_steps }}
+
+              - name: log_case
+                type: console
+                with:
+                  message: "case {{ steps.case_plan.output.case_action }}d {{ steps.case_ref.output.case_url }} for user={{ steps.alert_ctx.output.user }}"
+
+          - name: log_no_case
+            type: console
+            if: 'not steps.decide_case.output.open_case: yes'
+            with:
+              message: "No case: kind={{ steps.alert_ctx.output.kind }} severity={{ steps.decide.output.severity | default: 'none' }} is below consts.min_severity ({{ consts.min_severity }}) or needs no follow-up."
+
+      - name: log_unsupported
+        type: console
+        if: 'steps.alert_ctx.output.kind: "unsupported"'
+        with:
+          message: "Skipped an alert from rule '{{ steps.alert_ctx.output.rule_name | default: 'n/a' }}' (rule_id {{ steps.alert_ctx.output.rule_id | default: 'n/a' }}). This workflow handles the five Security for AI rules listed in consts."
+
+  - name: log_done
+    type: console
+    with:
+      message: "GenAI prompt security finished. execution.id={{ execution.id }}"
