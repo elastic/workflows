@@ -82,6 +82,9 @@ consts:
   # concatenated before decoding. Each response remains below stdout preview
   # limits; the complete supported file is reconstructed before reporting.
   cron_max_bytes: 65536
+  # Redaction labels can make the safe representation larger than the source.
+  # Only this already-redacted representation leaves the endpoint.
+  cron_redacted_max_bytes: 98304
   cron_chunk_bytes: 1536
   window_minutes: 30
 
@@ -318,8 +321,9 @@ steps:
                "children":{{ children | json }},"parent_user":{{ parent_user | default: "" | json }},
                "writer":{{ writer | default: "" | json }},"parent":{{ parent | default: "" | json }}}
 
-          # Collect a stable file in bounded base64 chunks. Each action result
-          # is checked for truncation, and every chunk must report the same
+          # Mask secrets on the endpoint, then collect only that safe
+          # representation in bounded base64 chunks. Each action result is
+          # checked for truncation, and every chunk must report the same raw
           # file identity. Never evaluate Cron commands.
           - name: inspect_schedule
             type: if
@@ -334,6 +338,7 @@ steps:
                   schedule_base64: ""
                   schedule_sha256: ""
                   schedule_bytes: 0
+                  schedule_redacted_bytes: 0
                   schedule_uid: 0
                   schedule_mode: ""
                   schedule_stamp: ""
@@ -341,7 +346,7 @@ steps:
               - name: read_complete_schedule
                 type: while
                 condition: "not variables.schedule_collection_failed: true and not variables.schedule_collection_complete: true"
-                max-iterations: { limit: 44, on-limit: continue }
+                max-iterations: { limit: 65, on-limit: continue }
                 steps:
                   - name: reset_chunk_action
                     type: data.set
@@ -378,18 +383,51 @@ steps:
                             set -- $before
                             [ "$1" = 1 ] || exit 43
                             bytes=$2 owner=$3 mode=$4 stamp=$5
-                            [ "$bytes" -le {{ consts.cron_max_bytes }} ] && [ "$offset" -le "$bytes" ] || exit 44
+                            [ "$bytes" -le {{ consts.cron_max_bytes }} ] || exit 44
                             [ "$(stat -c "$fmt" "$file")" = "$before" ] || exit 45
-                            if [ "$offset" -eq 0 ]; then
-                              controls=$(printf '\001-\010\013-\037\177')
-                              while IFS= read -r line || [ -n "$line" ]; do case "$line" in *[$controls]*) exit 46;; esac; done <&3
-                            fi
                             sum=$(sha256sum /proc/self/fd/3 2>/dev/null) || exit 47
                             sha=${sum%% *}
                             [ "${#sha}" -eq 64 ] || exit 47
-                            chunk=$(dd if=/proc/self/fd/3 bs="$block" skip=$((offset / block)) count=1 2>/dev/null | base64 | tr -d '\r\n') || exit 48
+                            umask 077
+                            tmp=$(mktemp "${TMPDIR:-/tmp}/elastic-cron-redacted.XXXXXX") || exit 48
+                            trap 'rm -f "$tmp"' 0 HUP INT TERM
+                            controls=$(printf '\001-\010\013-\037\177')
+                            cr=$(printf '\r')
+                            consumed=0 private=no hide=no
+                            while :; do
+                              line= terminated=no
+                              if IFS= read -r line; then
+                                terminated=yes
+                                consumed=$((consumed+1))
+                              elif [ -z "$line" ]; then
+                                break
+                              fi
+                              consumed=$((consumed+${#line}))
+                              [ "$consumed" -le "$bytes" ] || exit 46
+                              line=${line%"$cr"}
+                              case "$line" in *[$controls]*) exit 46;; esac
+                              lower=$(printf '%s' "$line" | tr '[:upper:]' '[:lower:]') || exit 48
+                              case "$lower" in *'-----begin '*'private key-----'*) private=yes;; esac
+                              if [ "$private" = yes ]; then
+                                safe='[redacted private key]'
+                                case "$lower" in *'-----end '*'private key-----'*) private=no;; esac
+                              else
+                                case "$lower" in *password*|*secret*|*token*|*api_key*|*api-key*|*://*:*@*) hide=yes;; esac
+                                if [ "$hide" = yes ]; then
+                                  safe='[redacted sensitive line]'
+                                  case "$line" in *\\) ;; *) hide=no;; esac
+                                else
+                                  safe=$line
+                                fi
+                              fi
+                              if [ "$terminated" = yes ]; then printf '%s\n' "$safe"; else printf '%s' "$safe"; fi
+                            done <&3 >"$tmp"
+                            [ "$consumed" -eq "$bytes" ] || exit 46
+                            redacted_bytes=$(stat -c %s "$tmp") || exit 48
+                            [ "$redacted_bytes" -le {{ consts.cron_redacted_max_bytes }} ] && [ "$offset" -le "$redacted_bytes" ] || exit 49
+                            chunk=$(dd if="$tmp" bs="$block" skip=$((offset / block)) count=1 2>/dev/null | base64 | tr -d '\r\n') || exit 48
                             [ "$(stat -L -c "$fmt" /proc/self/fd/3)" = "$before" ] && [ "$(stat -c "$fmt" "$file")" = "$before" ] || exit 45
-                            printf '%s|%s|%s|0%s|%s|%s\n' "$sha" "$bytes" "$owner" "$mode" "$stamp" "$chunk"
+                            printf '%s|%s|%s|%s|0%s|%s|%s\n' "$sha" "$bytes" "$redacted_bytes" "$owner" "$mode" "$stamp" "$chunk"
                   - name: remember_chunk_action
                     type: data.set
                     with:
@@ -433,7 +471,8 @@ steps:
                       {%- elsif shell_code == "45" -%}{%- assign status = "Cron file changed while it was being collected" -%}
                       {%- elsif shell_code == "46" -%}{%- assign status = "Cron file contains unsupported control characters" -%}
                       {%- elsif shell_code == "47" -%}{%- assign status = "SHA-256 collection is unavailable on the endpoint" -%}
-                      {%- elsif shell_code == "48" -%}{%- assign status = "Required chunk collection tools are unavailable on the endpoint" -%}
+                      {%- elsif shell_code == "48" -%}{%- assign status = "Required redaction or chunk collection tools are unavailable on the endpoint" -%}
+                      {%- elsif shell_code == "49" -%}{%- assign status = "Redacted Cron content exceeds the 96 KiB inspection limit" -%}
                       {%- elsif shell_code != "0" -%}{%- assign status = "Endpoint could not read a stable supported Cron file" -%}
                       {%- elsif c.stdout_truncated != false -%}{%- assign status = "Inspection chunk was truncated by Endpoint" -%}
                       {%- else -%}{%- assign reply = c.stdout | join: newline | strip -%}
@@ -447,47 +486,60 @@ steps:
                       {%- assign status = steps.chunk_result.output.status -%}
                       {%- assign sha = p[0] | default: "" -%}
                       {%- assign bytes = p[1] | default: -1 | plus: 0 -%}
-                      {%- assign uid = p[2] | default: 0 | plus: 0 -%}
-                      {%- assign mode = p[3] | default: "" -%}
-                      {%- assign stamp = p[4] | default: "" -%}
-                      {%- assign chunk = p[5] | default: "" -%}
+                      {%- assign redacted_bytes = p[2] | default: -1 | plus: 0 -%}
+                      {%- assign uid = p[3] | default: 0 | plus: 0 -%}
+                      {%- assign mode = p[4] | default: "" -%}
+                      {%- assign stamp = p[5] | default: "" -%}
+                      {%- assign chunk = p[6] | default: "" -%}
                       {%- assign offset = variables.schedule_chunk_offset | plus: 0 -%}
-                      {%- assign left = bytes | minus: offset -%}
+                      {%- assign left = redacted_bytes | minus: offset -%}
                       {%- assign wanted = consts.cron_chunk_bytes | at_most: left -%}
                       {%- assign encoded = wanted | plus: 2 | divided_by: 3 | floor | times: 4 -%}
+                      {%- assign prior_bytes = variables.schedule_bytes | plus: 0 -%}
+                      {%- assign prior_redacted_bytes = variables.schedule_redacted_bytes | plus: 0 -%}
+                      {%- assign prior_uid = variables.schedule_uid | plus: 0 -%}
                       {%- assign failed = false -%}
-                      {%- if status != "" or p.size != 6 or sha.size != 64 or bytes < 0 or bytes > consts.cron_max_bytes or left < 0 or chunk.size != encoded -%}
+                      {%- if status != "" or p.size != 7 or sha.size != 64 or bytes < 0 or bytes > consts.cron_max_bytes or redacted_bytes < 0 or redacted_bytes > consts.cron_redacted_max_bytes or left < 0 or chunk.size != encoded -%}
                         {%- assign failed = true -%}
-                      {%- elsif offset == 0 and bytes > 0 and wanted <= 0 -%}{%- assign failed = true -%}
+                      {%- elsif offset == 0 and redacted_bytes > 0 and wanted <= 0 -%}{%- assign failed = true -%}
                       {%- elsif offset > 0 and sha != variables.schedule_sha256 -%}{%- assign failed = true -%}
-                      {%- elsif offset > 0 and bytes != variables.schedule_bytes -%}{%- assign failed = true -%}
-                      {%- elsif offset > 0 and uid != variables.schedule_uid -%}{%- assign failed = true -%}
+                      {%- elsif offset > 0 and bytes != prior_bytes -%}{%- assign failed = true -%}
+                      {%- elsif offset > 0 and redacted_bytes != prior_redacted_bytes -%}{%- assign failed = true -%}
+                      {%- elsif offset > 0 and uid != prior_uid -%}{%- assign failed = true -%}
                       {%- elsif offset > 0 and mode != variables.schedule_mode -%}{%- assign failed = true -%}
                       {%- elsif offset > 0 and stamp != variables.schedule_stamp -%}{%- assign failed = true -%}
                       {%- endif -%}
                       {"failed":{{ failed }},"status":{{ status | default: "File identity or chunk validation failed" | json }},
-                       "sha":{{ sha | json }},"bytes":{{ bytes }},"uid":{{ uid }},"mode":{{ mode | json }},
-                       "stamp":{{ stamp | json }},"chunk":{{ chunk | json }}}
+                       "sha":{{ sha | json }},"bytes":{{ bytes }},"redacted_bytes":{{ redacted_bytes }},"uid":{{ uid }},"mode":{{ mode | json }},
+                       "stamp":{{ stamp | json }},"chunk":{{ chunk | json }},
+                       "next_offset":{{ offset | plus: consts.cron_chunk_bytes }}}
                   - name: accept_chunk
                     type: data.set
                     with:
-                      schedule_collection_failed: "{{ steps.validate_chunk.output.failed }}"
+                      schedule_collection_failed: ${{ steps.validate_chunk.output.failed }}
                       schedule_error: "{% if steps.validate_chunk.output.failed %}{{ steps.validate_chunk.output.status }}{% endif %}"
                       schedule_sha256: "{{ steps.validate_chunk.output.sha }}"
-                      schedule_bytes: "{{ steps.validate_chunk.output.bytes }}"
-                      schedule_uid: "{{ steps.validate_chunk.output.uid }}"
+                      schedule_bytes: ${{ steps.validate_chunk.output.bytes }}
+                      schedule_redacted_bytes: ${{ steps.validate_chunk.output.redacted_bytes }}
+                      schedule_uid: ${{ steps.validate_chunk.output.uid }}
                       schedule_mode: "{{ steps.validate_chunk.output.mode }}"
                       schedule_stamp: "{{ steps.validate_chunk.output.stamp }}"
                       schedule_base64: "{{ variables.schedule_base64 }}{{ steps.validate_chunk.output.chunk }}"
-                      schedule_chunk_offset: "{{ variables.schedule_chunk_offset | plus: consts.cron_chunk_bytes }}"
+                      schedule_chunk_offset: ${{ steps.validate_chunk.output.next_offset }}
+                  - name: completion_state
+                    type: data.parseJson
+                    source: |
+                      {%- assign failed = variables.schedule_collection_failed | append: "" -%}
+                      {%- assign offset = variables.schedule_chunk_offset | plus: 0 -%}
+                      {%- assign total = variables.schedule_redacted_bytes | plus: 0 -%}
+                      {"complete":{% if failed == "false" and offset >= total %}true{% else %}false{% endif %}}
                   - name: mark_schedule_complete
                     type: data.set
-                    if: "${{ variables.schedule_collection_failed == false }}"
                     with:
-                      schedule_collection_complete: "{% assign offset = variables.schedule_chunk_offset | plus: 0 %}{% assign total = variables.schedule_bytes | plus: 0 %}{% if offset >= total %}true{% else %}false{% endif %}"
+                      schedule_collection_complete: ${{ steps.completion_state.output.complete }}
 
-          # Mask common secrets and derive a conservative job inventory only
-          # after the complete supported file has been reconstructed.
+          # Re-mask defensively and derive a conservative job inventory after
+          # the complete safe representation has been reconstructed.
           - name: inspection
             type: data.parseJson
             source: |
@@ -503,11 +555,14 @@ steps:
                   {%- assign raw = variables.schedule_base64 | base64_decode -%}
                   {%- assign newline = "%0A" | url_decode -%}
                   {%- assign tab = "%09" | url_decode -%}
+                  {%- assign backslash = "%5C" | url_decode -%}
                   {%- assign lines = raw | split: newline -%}
                   {%- assign masked = "" | split: "" -%}
                   {%- assign private = false -%}
                   {%- assign hide = false -%}
-                  {%- assign interpreters = "sh,bash,dash,zsh,ksh,python,python2,python3,perl,ruby" | split: "," -%}
+                  {%- assign interpreters = "sh,bash,dash,zsh,ksh,perl,ruby" | split: "," -%}
+                  {%- assign path_chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./+-" | split: "" -%}
+                  {%- assign version_chars = "0123456789." | split: "" -%}
                   {%- for source_line in lines -%}
                     {%- assign lower = source_line | downcase -%}
                     {%- if lower contains "-----begin " and lower contains "private key-----" -%}{%- assign private = true -%}{%- endif -%}
@@ -521,7 +576,7 @@ steps:
                       {%- if hide -%}
                         {%- assign masked = masked | push: "[redacted sensitive line]" -%}
                         {%- assign last = source_line | slice: -1, 1 -%}
-                        {%- unless last == "\" -%}{%- assign hide = false -%}{%- endunless -%}
+                        {%- unless last == backslash -%}{%- assign hide = false -%}{%- endunless -%}
                       {%- else -%}{%- assign masked = masked | push: source_line -%}
                       {%- endif -%}
                     {%- endif -%}
@@ -552,17 +607,29 @@ steps:
                       {%- assign cursor = cursor | plus: 1 -%}
                       {%- assign program = "hidden" -%}
                       {%- assign candidate_prefix = candidate | slice: 0, 1 -%}
-                      {%- if candidate_prefix == "/" and candidate.size <= 200 -%}
+                      {%- assign candidate_residue = candidate -%}
+                      {%- for path_char in path_chars -%}{%- assign candidate_residue = candidate_residue | remove: path_char -%}{%- endfor -%}
+                      {%- if candidate_prefix == "/" and candidate.size <= 200 and candidate_residue == "" -%}
                         {%- unless candidate contains ".." or candidate contains "//" -%}{%- assign program = candidate -%}{%- endunless -%}
                       {%- endif -%}
                       {%- assign interpreter = false -%}
                       {%- assign base = program | split: "/" | last -%}
                       {%- if interpreters contains base -%}{%- assign interpreter = true -%}{%- endif -%}
+                      {%- assign python_prefix = base | slice: 0, 6 -%}
+                      {%- if python_prefix == "python" -%}
+                        {%- assign version = base | remove_first: "python" -%}
+                        {%- assign version_residue = version -%}
+                        {%- for version_char in version_chars -%}{%- assign version_residue = version_residue | remove: version_char -%}{%- endfor -%}
+                        {%- assign version_first = version | slice: 0, 1 -%}
+                        {%- if version == "" or version_residue == "" and "0123456789" contains version_first -%}{%- assign interpreter = true -%}{%- endif -%}
+                      {%- endif -%}
                       {%- assign script = nil -%}
                       {%- if interpreter -%}
                         {%- assign candidate_script = tokens[cursor] | default: "" -%}
                         {%- assign script_prefix = candidate_script | slice: 0, 1 -%}
-                        {%- if script_prefix == "/" and candidate_script.size <= 200 -%}
+                        {%- assign script_residue = candidate_script -%}
+                        {%- for path_char in path_chars -%}{%- assign script_residue = script_residue | remove: path_char -%}{%- endfor -%}
+                        {%- if script_prefix == "/" and candidate_script.size <= 200 and script_residue == "" -%}
                           {%- unless candidate_script contains ".." or candidate_script contains "//" -%}
                             {%- assign script = candidate_script -%}{%- assign cursor = cursor | plus: 1 -%}
                           {%- endunless -%}
