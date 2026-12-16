@@ -420,7 +420,11 @@ steps:
                                   safe=$line
                                 fi
                               fi
-                              if [ "$terminated" = yes ]; then printf '%s\n' "$safe"; else printf '%s' "$safe"; fi
+                              if [ "$terminated" = yes ]; then
+                                printf '%s\n' "$safe" || exit 48
+                              else
+                                printf '%s' "$safe" || exit 48
+                              fi
                             done <&3 >"$tmp"
                             [ "$consumed" -eq "$bytes" ] || exit 46
                             redacted_bytes=$(stat -c %s "$tmp") || exit 48
@@ -546,6 +550,7 @@ steps:
               {%- assign status = steps.evidence.output.skip -%}
               {%- assign contents = "" -%}
               {%- assign jobs = "" | split: "" -%}
+              {%- assign inventory_complete = true -%}
               {%- assign collection_failed = variables.schedule_collection_failed | append: "" -%}
               {%- assign collection_complete = variables.schedule_collection_complete | append: "" -%}
               {%- if status == "" -%}
@@ -565,8 +570,12 @@ steps:
                   {%- assign version_chars = "0123456789." | split: "" -%}
                   {%- for source_line in lines -%}
                     {%- assign lower = source_line | downcase -%}
+                    {%- if source_line == "[redacted sensitive line]" or source_line == "[redacted private key]" -%}
+                      {%- assign inventory_complete = false -%}
+                    {%- endif -%}
                     {%- if lower contains "-----begin " and lower contains "private key-----" -%}{%- assign private = true -%}{%- endif -%}
                     {%- if private -%}
+                      {%- assign inventory_complete = false -%}
                       {%- assign masked = masked | push: "[redacted private key]" -%}
                       {%- if lower contains "-----end " and lower contains "private key-----" -%}{%- assign private = false -%}{%- endif -%}
                     {%- else -%}
@@ -574,6 +583,7 @@ steps:
                       {%- elsif lower contains "://" and lower contains ":" and lower contains "@" -%}{%- assign hide = true -%}
                       {%- endif -%}
                       {%- if hide -%}
+                        {%- assign inventory_complete = false -%}
                         {%- assign masked = masked | push: "[redacted sensitive line]" -%}
                         {%- assign last = source_line | slice: -1, 1 -%}
                         {%- unless last == backslash -%}{%- assign hide = false -%}{%- endunless -%}
@@ -650,7 +660,8 @@ steps:
                "file":{"sha":{{ variables.schedule_sha256 | default: "" | json }},
                "key":{{ variables.schedule_sha256 | default: variables.schedule_stamp | default: "" | json }},
                "bytes":{{ variables.schedule_bytes | default: 0 }},"mode":{{ variables.schedule_mode | default: "" | json }},
-               "uid":{{ variables.schedule_uid | default: 0 }}},"jobs":[{{ jobs | join: "," }}]}
+               "uid":{{ variables.schedule_uid | default: 0 }}},"inventory_complete":{{ inventory_complete }},
+               "jobs":[{{ jobs | join: "," }}]}
 
           # Bound execution evidence to the affected revision's possible lifetime.
           - name: next_change
@@ -1152,7 +1163,7 @@ steps:
                 {%- unless conflict or sha == blank or steps.next_change.output.hits.hits[0] or s.status != "" -%}
                   {%- if role == "periodic script" and sha == s.file.sha -%}
                     {%- if e.sha == blank or e.sha == sha -%}{%- assign attributed = true -%}{%- endif -%}
-                  {%- elsif s.jobs.size == 1 and e.sha != blank and e.sha == s.file.sha -%}
+                  {%- elsif s.inventory_complete and s.jobs.size == 1 and e.sha != blank and e.sha == s.file.sha -%}
                     {%- if role == "program" or role == "script" -%}{%- assign attributed = true -%}{%- endif -%}
                   {%- endif -%}
                 {%- endunless -%}
@@ -1452,7 +1463,7 @@ steps:
                 {%- if direct_high > 0 -%}{%- assign why = "A distinct high-severity alert implicates the writer or a matched Cron execution." -%}
                 {%- elsif conflict > 0 -%}{%- assign why = "An observed execution hash differs from the current referenced file." -%}
                 {%- else -%}{%- assign why = "VirusTotal flagged related evidence, but attribution to this Cron change is incomplete." -%}{%- endif -%}
-              {%- elsif package_writer and steps.inspection.output.status == "" and steps.reputation_plan.output.reason == "" and vt.all_negative -%}
+              {%- elsif package_writer and steps.inspection.output.status == "" and steps.inspection.output.inventory_complete and steps.reputation_plan.output.reason == "" and vt.all_negative -%}
                 {%- assign verdict = "Likely benign" -%}{%- assign confidence = "Medium" -%}{%- assign severity = "low" -%}
                 {%- assign why = "A package-management tool wrote the Cron file; current hashes returned no configured VirusTotal detections and no distinct alert implicates the writer or execution." -%}
               {%- elsif steps.inspection.output.status != "" -%}
@@ -1615,10 +1626,13 @@ steps:
                 Read at inspection time. Common credential patterns are masked; the file may have changed since the alert.
                 {% endif %}
                 {% if s.status == "" and t.kind != "Periodic script" -%}
-                ### Current jobs in this file · {{ s.jobs.size }}
+                ### Current jobs in this file · {{ s.jobs.size }} parsed{% unless s.inventory_complete %} · incomplete{% endunless %}
 
                 {% if s.jobs.size == 0 %}No job lines found. This summary excludes comments, blank lines and environment settings.
                 {% endif -%}
+                {% unless s.inventory_complete %}One or more source lines were masked before collection. Job accounting and payload attribution are incomplete; no single-job attribution or benign verdict relies on this inventory.
+
+                {% endunless -%}
                 {% if inventory.count > 0 -%}
                 Includes unrelated entries. {% if t.kind == "User crontab" %}Run-as account inferred from the spool filename. {% endif %}`…` omits arguments in this summary. File checks use the agent’s permissions, not the job account’s.
 
