@@ -78,6 +78,11 @@ consts:
   virustotal_max_hashes: 25
   virustotal_min_detections: 1
   virustotal_strong_detections: 5
+  # Chunk size is divisible by three so separately encoded chunks can be
+  # concatenated before decoding. Each response remains below stdout preview
+  # limits; the complete supported file is reconstructed before reporting.
+  cron_max_bytes: 65536
+  cron_chunk_bytes: 1536
   window_minutes: 30
 
 steps:
@@ -313,163 +318,272 @@ steps:
                "children":{{ children | json }},"parent_user":{{ parent_user | default: "" | json }},
                "writer":{{ writer | default: "" | json }},"parent":{{ parent | default: "" | json }}}
 
-          # Check the opened file before reading it. Split fields with globbing
-          # disabled; never evaluate Cron commands.
+          # Collect a stable file in bounded base64 chunks. Each action result
+          # is checked for truncation, and every chunk must report the same
+          # file identity. Never evaluate Cron commands.
           - name: inspect_schedule
             type: if
             condition: "${{ steps.evidence.output.skip == '' }}"
             steps:
-              - name: submit_inspection
-                type: kibana.request
-                on-failure: { continue: true }
-                with:
-                  method: POST
-                  path: /api/endpoint/action/execute
-                  headers: { kbn-xsrf: "true" }
-                  body:
-                    agent_type: endpoint
-                    endpoint_ids: ["{{ steps.evidence.output.agent }}"]
-                    comment: "Read current scheduler file {{ steps.target.output.inspect_path }} for {{ steps.target.output.path }}"
-                    parameters:
-                      timeout: 30
-                      command: |
-                        export PATH=/usr/bin:/bin LC_ALL=C
-                        set -f
-                        unset IFS
-                        file='{{ steps.target.output.inspect_path }}'
-                        kind='{{ steps.target.output.kind }}'
-                        fail() { printf '{"error":"%s"}\nInventory complete\n' "$1"; exit 0; }
-                        parse_job() {
-                          case ${1-} in ''|\#*) return;; esac
-                          case "$1" in
-                            [a-zA-Z_]*=*) return;;
-                          esac
-                          schedule=unparsed user='?' program=hidden script=null interpreter=false more=false
-                          case ${1#-} in
-                            @*) schedule=${1#-}; shift;;
-                            *) [ "$#" -ge 5 ] || return
-                               schedule="${1#-} $2 $3 $4 $5"; shift 5;;
-                          esac
-                          case "$schedule" in *[!a-zA-Z0-9*?,~/@#\ -]*) schedule=unparsed;; esac
-                          [ "${#schedule}" -le 90 ] || schedule=unparsed
-                          account=${file##*/}
-                          if [ "$kind" = 'System crontab' ]; then account=${1-}; [ "$#" -gt 0 ] && shift; fi
-                          case "$account" in ''|*[!a-zA-Z0-9_.@+-]*) ;; *) [ "${#account}" -gt 64 ] || user=$account;; esac
-                          if [ "$schedule" != unparsed ] && [ "$#" -gt 0 ]; then
-                            case "$1" in /*) case "$1" in *[!a-zA-Z0-9_./+-]*|*..*|*//*) ;; *) [ "${#1}" -gt 200 ] || program=$1;; esac;; esac
-                            shift
-                            case ${program##*/} in
-                              sh|bash|dash|zsh|ksh|python|python[0-9]*|perl|ruby)
-                                interpreter=true
-                                case ${1-} in /*) case "$1" in *[!a-zA-Z0-9_./+-]*|*..*|*//*) ;; *) script="\"$1\""; shift;; esac;; esac;;
-                            esac
-                            [ "$#" -eq 0 ] || more=true
-                          fi
-                          printf '%s{"line":%s,"schedule":"%s","cadence":"","zone":"host","user":"%s","program":"%s","script":%s,"interpreter":%s,"more":%s}' "$sep" "$number" "$schedule" "$user" "$program" "$script" "$interpreter" "$more"
-                          sep=,
-                        }
-                        scan() {
-                          consumed=0 number=0 sep= private=no hide=no cr=$(printf '\r')
-                          controls=$(printf '\001-\010\013-\037\177')
-                          while :; do
-                            line=
-                            if IFS= read -r line; then consumed=$((consumed+1)); elif [ -z "$line" ]; then break; fi
-                            consumed=$((consumed+${#line})); [ "$consumed" -le "$bytes" ] || return 1
-                            number=$((number+1)); line=${line%"$cr"}
-                            case "$line" in *[$controls]*) return 1;; esac
-                            if [ "$1" = jobs ]; then parse_job $line; continue; fi
-                            case "$line" in *'-----BEGIN '*'PRIVATE KEY-----'*) private=yes;; esac
-                            if [ "$private" = yes ]; then
-                              printf '|[redacted private key]\n'
-                              case "$line" in *'-----END '*'PRIVATE KEY-----'*) private=no;; esac
-                              continue
-                            fi
-                            case "$line" in
-                              *[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]*|*[Ss][Ee][Cc][Rr][Ee][Tt]*|*[Tt][Oo][Kk][Ee][Nn]*|*[Aa][Pp][Ii][_-][Kk][Ee][Yy]*|*://*:*@*) hide=yes;;
-                            esac
-                            if [ "$hide" = yes ]; then printf '|[redacted sensitive line]\n'; case "$line" in *\\) ;; *) hide=no;; esac
-                            else printf '|%s\n' "$line"; fi
-                          done
-                          [ "$consumed" -eq "$bytes" ]
-                        }
-                        fmt='%h %s %u %a %d:%i:%s:%Y:%Z'
-                        [ -d /proc/self/fd ] || fail 'Inspection requires /proc'
-                        [ -f "$file" ] && [ "$(readlink -f "$file")" = "$file" ] || fail 'File missing, unreadable or linked'
-                        before=$(stat -c "$fmt" "$file") || fail 'File metadata unavailable'
-                        set -- $before; [ "$1" = 1 ] || fail 'Not a single-link regular file'
-                        bytes=$2 owner=$3 mode=$4 stamp=$5
-                        [ "$bytes" -le 1048576 ] || fail 'File exceeds the 1 MiB inspection limit'
-                        same() { [ -f /proc/self/fd/3 ] && [ "$(readlink /proc/self/fd/3)" = "$file" ] && [ "$(stat -L -c "$fmt" /proc/self/fd/3)" = "$before" ] && [ "$(stat -c "$fmt" "$file")" = "$before" ]; }
-                        body=$(scan source <"$file") || fail 'File unreadable, binary or changed during inspection'
-                        jobs=
-                        case "$kind" in *crontab) jobs=$(scan jobs <"$file") || fail 'Cron parsing failed';; esac
-                        sha=
-                        if command -v sha256sum >/dev/null; then sum=$(sha256sum "$file" 2>/dev/null) || sum=; sha=${sum%% *}; [ "${#sha}" -eq 64 ] || sha=; fi
-                        same 3<"$file" || fail 'File changed during inspection'
-                        printf '{"jobs":[%s],"sha":"%s","uid":%s,"mode":"0%s","bytes":%s,"stamp":"%s"}\n%s\nInventory complete\n' "$jobs" "$sha" "$owner" "$mode" "$bytes" "$stamp" "$body"
-              - name: action_status
+              - name: reset_inspection
                 type: data.set
                 with:
-                  inspection_id: "{{ steps.submit_inspection.output.data.id | default: '' }}"
-                  inspection_done: false
-              - name: poll_inspection
+                  schedule_collection_failed: false
+                  schedule_collection_complete: false
+                  schedule_chunk_offset: 0
+                  schedule_base64: ""
+                  schedule_sha256: ""
+                  schedule_bytes: 0
+                  schedule_uid: 0
+                  schedule_mode: ""
+                  schedule_stamp: ""
+                  schedule_error: ""
+              - name: read_complete_schedule
                 type: while
-                condition: 'variables.inspection_id: * and not variables.inspection_id: "" and not variables.inspection_done: true'
-                max-iterations: { limit: 12, on-limit: continue }
+                condition: "not variables.schedule_collection_failed: true and not variables.schedule_collection_complete: true"
+                max-iterations: { limit: 44, on-limit: continue }
                 steps:
-                  - name: wait_inspection
-                    type: wait
-                    with: { duration: 5s }
-                  - name: fetch_inspection
+                  - name: reset_chunk_action
+                    type: data.set
+                    with:
+                      schedule_action_id: ""
+                      schedule_action_done: false
+                  - name: submit_inspection
                     type: kibana.request
                     on-failure: { continue: true }
                     with:
-                      method: GET
-                      path: "/api/endpoint/action/{{ variables.inspection_id | url_encode }}"
-                  - name: remember_inspection
+                      method: POST
+                      path: /api/endpoint/action/execute
+                      headers: { kbn-xsrf: "true" }
+                      body:
+                        agent_type: endpoint
+                        endpoint_ids: ["{{ steps.evidence.output.agent }}"]
+                        comment: "Read current scheduler file {{ steps.target.output.inspect_path }} for {{ steps.target.output.path }}"
+                        parameters:
+                          timeout: 30
+                          command: |
+                            export PATH=/usr/bin:/bin LC_ALL=C
+                            set -f
+                            file='{{ steps.target.output.inspect_path }}'
+                            offset={{ variables.schedule_chunk_offset }}
+                            block={{ consts.cron_chunk_bytes }}
+                            case "$file" in /etc/crontab|/etc/cron.d/*|/etc/cron.hourly/*|/etc/cron.daily/*|/etc/cron.weekly/*|/etc/cron.monthly/*|/etc/cron.yearly/*|/var/spool/cron/*|/var/spool/cron/crontabs/*) ;; *) exit 42;; esac
+                            case "$file" in *..*|*//*|*/) exit 42;; esac
+                            [ "$offset" -ge 0 ] && [ $((offset % block)) -eq 0 ] || exit 42
+                            fmt='%h %s %u %a %d:%i:%s:%Y:%Z'
+                            [ -d /proc/self/fd ] && [ -f "$file" ] && [ ! -L "$file" ] || exit 43
+                            exec 3<"$file" || exit 43
+                            [ -f /proc/self/fd/3 ] && [ "$(readlink /proc/self/fd/3)" = "$file" ] || exit 43
+                            before=$(stat -L -c "$fmt" /proc/self/fd/3) || exit 43
+                            set -- $before
+                            [ "$1" = 1 ] || exit 43
+                            bytes=$2 owner=$3 mode=$4 stamp=$5
+                            [ "$bytes" -le {{ consts.cron_max_bytes }} ] && [ "$offset" -le "$bytes" ] || exit 44
+                            [ "$(stat -c "$fmt" "$file")" = "$before" ] || exit 45
+                            if [ "$offset" -eq 0 ]; then
+                              controls=$(printf '\001-\010\013-\037\177')
+                              while IFS= read -r line || [ -n "$line" ]; do case "$line" in *[$controls]*) exit 46;; esac; done <&3
+                            fi
+                            sum=$(sha256sum /proc/self/fd/3 2>/dev/null) || exit 47
+                            sha=${sum%% *}
+                            [ "${#sha}" -eq 64 ] || exit 47
+                            chunk=$(dd if=/proc/self/fd/3 bs="$block" skip=$((offset / block)) count=1 2>/dev/null | base64 | tr -d '\r\n') || exit 48
+                            [ "$(stat -L -c "$fmt" /proc/self/fd/3)" = "$before" ] && [ "$(stat -c "$fmt" "$file")" = "$before" ] || exit 45
+                            printf '%s|%s|%s|0%s|%s|%s\n' "$sha" "$bytes" "$owner" "$mode" "$stamp" "$chunk"
+                  - name: remember_chunk_action
                     type: data.set
                     with:
-                      inspection_done: "{% if steps.fetch_inspection.output.data.id == variables.inspection_id and steps.fetch_inspection.output.data.isCompleted %}true{% else %}false{% endif %}"
+                      schedule_action_id: "{{ steps.submit_inspection.output.data.id | default: '' }}"
+                  - name: poll_inspection
+                    type: while
+                    condition: 'variables.schedule_action_id: * and not variables.schedule_action_id: "" and not variables.schedule_action_done: true'
+                    max-iterations: { limit: 12, on-limit: continue }
+                    steps:
+                      - name: wait_inspection
+                        type: wait
+                        with: { duration: 5s }
+                      - name: fetch_inspection
+                        type: kibana.request
+                        on-failure: { continue: true }
+                        with:
+                          method: GET
+                          path: "/api/endpoint/action/{{ variables.schedule_action_id | url_encode }}"
+                      - name: remember_inspection
+                        type: data.set
+                        with:
+                          schedule_action_done: "{% if steps.fetch_inspection.output.data.id == variables.schedule_action_id and steps.fetch_inspection.output.data.isCompleted %}true{% else %}false{% endif %}"
+                  - name: chunk_result
+                    type: data.parseJson
+                    source: |
+                      {%- assign e = steps.evidence.output -%}
+                      {%- assign d = steps.fetch_inspection.output.data -%}
+                      {%- assign c = d.outputs[e.agent].content -%}
+                      {%- assign newline = "%0A" | url_decode -%}
+                      {%- assign reply = "" -%}
+                      {%- assign status = "" -%}
+                      {%- assign shell_code = c.shell_code | append: "" -%}
+                      {%- if steps.submit_inspection.error -%}
+                        {%- assign detail = steps.submit_inspection.error.message | default: "request rejected" | strip_newlines | truncate: 240 -%}
+                        {%- capture status -%}Inspection submission failed: {{ detail }}{%- endcapture -%}
+                      {%- elsif variables.schedule_action_id == blank -%}{%- assign status = "Inspection submission returned no action ID" -%}
+                      {%- elsif d.id != variables.schedule_action_id or d.isCompleted != true -%}{%- assign status = "Inspection timed out" -%}
+                      {%- elsif d.wasSuccessful != true -%}{%- assign status = "Endpoint inspection action failed" -%}
+                      {%- elsif shell_code == "43" -%}{%- assign status = "Cron file is missing, unreadable, linked or not a regular single-link file" -%}
+                      {%- elsif shell_code == "44" -%}{%- assign status = "Cron file exceeds the 64 KiB inspection limit" -%}
+                      {%- elsif shell_code == "45" -%}{%- assign status = "Cron file changed while it was being collected" -%}
+                      {%- elsif shell_code == "46" -%}{%- assign status = "Cron file contains unsupported control characters" -%}
+                      {%- elsif shell_code == "47" -%}{%- assign status = "SHA-256 collection is unavailable on the endpoint" -%}
+                      {%- elsif shell_code == "48" -%}{%- assign status = "Required chunk collection tools are unavailable on the endpoint" -%}
+                      {%- elsif shell_code != "0" -%}{%- assign status = "Endpoint could not read a stable supported Cron file" -%}
+                      {%- elsif c.stdout_truncated != false -%}{%- assign status = "Inspection chunk was truncated by Endpoint" -%}
+                      {%- else -%}{%- assign reply = c.stdout | join: newline | strip -%}
+                      {%- endif -%}
+                      {%- assign parts = reply | split: "|" -%}
+                      {"status":{{ status | json }},"parts":{{ parts | json }}}
+                  - name: validate_chunk
+                    type: data.parseJson
+                    source: |
+                      {%- assign p = steps.chunk_result.output.parts -%}
+                      {%- assign status = steps.chunk_result.output.status -%}
+                      {%- assign sha = p[0] | default: "" -%}
+                      {%- assign bytes = p[1] | default: -1 | plus: 0 -%}
+                      {%- assign uid = p[2] | default: 0 | plus: 0 -%}
+                      {%- assign mode = p[3] | default: "" -%}
+                      {%- assign stamp = p[4] | default: "" -%}
+                      {%- assign chunk = p[5] | default: "" -%}
+                      {%- assign offset = variables.schedule_chunk_offset | plus: 0 -%}
+                      {%- assign left = bytes | minus: offset -%}
+                      {%- assign wanted = consts.cron_chunk_bytes | at_most: left -%}
+                      {%- assign encoded = wanted | plus: 2 | divided_by: 3 | floor | times: 4 -%}
+                      {%- assign failed = false -%}
+                      {%- if status != "" or p.size != 6 or sha.size != 64 or bytes < 0 or bytes > consts.cron_max_bytes or left < 0 or chunk.size != encoded -%}
+                        {%- assign failed = true -%}
+                      {%- elsif offset == 0 and bytes > 0 and wanted <= 0 -%}{%- assign failed = true -%}
+                      {%- elsif offset > 0 and sha != variables.schedule_sha256 -%}{%- assign failed = true -%}
+                      {%- elsif offset > 0 and bytes != variables.schedule_bytes -%}{%- assign failed = true -%}
+                      {%- elsif offset > 0 and uid != variables.schedule_uid -%}{%- assign failed = true -%}
+                      {%- elsif offset > 0 and mode != variables.schedule_mode -%}{%- assign failed = true -%}
+                      {%- elsif offset > 0 and stamp != variables.schedule_stamp -%}{%- assign failed = true -%}
+                      {%- endif -%}
+                      {"failed":{{ failed }},"status":{{ status | default: "File identity or chunk validation failed" | json }},
+                       "sha":{{ sha | json }},"bytes":{{ bytes }},"uid":{{ uid }},"mode":{{ mode | json }},
+                       "stamp":{{ stamp | json }},"chunk":{{ chunk | json }}}
+                  - name: accept_chunk
+                    type: data.set
+                    with:
+                      schedule_collection_failed: "{{ steps.validate_chunk.output.failed }}"
+                      schedule_error: "{% if steps.validate_chunk.output.failed %}{{ steps.validate_chunk.output.status }}{% endif %}"
+                      schedule_sha256: "{{ steps.validate_chunk.output.sha }}"
+                      schedule_bytes: "{{ steps.validate_chunk.output.bytes }}"
+                      schedule_uid: "{{ steps.validate_chunk.output.uid }}"
+                      schedule_mode: "{{ steps.validate_chunk.output.mode }}"
+                      schedule_stamp: "{{ steps.validate_chunk.output.stamp }}"
+                      schedule_base64: "{{ variables.schedule_base64 }}{{ steps.validate_chunk.output.chunk }}"
+                      schedule_chunk_offset: "{{ variables.schedule_chunk_offset | plus: consts.cron_chunk_bytes }}"
+                  - name: mark_schedule_complete
+                    type: data.set
+                    if: "${{ variables.schedule_collection_failed == false }}"
+                    with:
+                      schedule_collection_complete: "{% assign offset = variables.schedule_chunk_offset | plus: 0 %}{% assign total = variables.schedule_bytes | plus: 0 %}{% if offset >= total %}true{% else %}false{% endif %}"
 
+          # Mask common secrets and derive a conservative job inventory only
+          # after the complete supported file has been reconstructed.
           - name: inspection
             type: data.parseJson
             source: |
-              {%- assign e = steps.evidence.output -%}
-              {%- assign status = e.skip -%}
+              {%- assign status = steps.evidence.output.skip -%}
               {%- assign contents = "" -%}
+              {%- assign jobs = "" | split: "" -%}
+              {%- assign collection_failed = variables.schedule_collection_failed | append: "" -%}
+              {%- assign collection_complete = variables.schedule_collection_complete | append: "" -%}
               {%- if status == "" -%}
-                {%- assign d = steps.fetch_inspection.output.data -%}
-                {%- assign c = d.outputs[e.agent].content -%}
-                {%- assign code = c.shell_code | append: "" -%}
-                {%- assign status = "Inspection failed or timed out; check Execute privileges and endpoint availability" -%}
-                {%- if steps.submit_inspection.error -%}
-                  {%- assign detail = steps.submit_inspection.error.message | default: "request rejected" | strip_newlines | truncate: 240 -%}
-                  {%- capture status -%}Inspection submission failed: {{ detail }}{%- endcapture -%}
-                {%- elsif variables.inspection_id == blank -%}
-                  {%- assign status = "Inspection submission returned no action ID" -%}
-                {%- endif -%}
-                {%- if variables.inspection_id != blank and d.id == variables.inspection_id and d.isCompleted and d.wasSuccessful and code == "0" -%}
+                {%- if collection_failed == "true" -%}{%- assign status = variables.schedule_error | default: "Cron file collection failed" -%}
+                {%- elsif collection_complete != "true" -%}{%- assign status = "Cron file collection did not complete" -%}
+                {%- else -%}
+                  {%- assign raw = variables.schedule_base64 | base64_decode -%}
                   {%- assign newline = "%0A" | url_decode -%}
-                  {%- assign lines = c.stdout | join: newline | strip | split: newline -%}
-                  {%- assign marker = lines | last | strip -%}
-                  {%- assign status = "Incomplete inspection output" -%}
-                  {%- if lines.size >= 2 and marker == "Inventory complete" -%}
-                    {%- assign file = lines[0] | json_parse -%}
-                    {%- assign status = file.error | default: "" -%}
-                    {%- assign n = lines.size | minus: 2 -%}
-                    {%- if status == "" and file.bytes > 0 -%}
-                      {%- assign prefix = newline | append: "|" -%}
-                      {%- assign contents = lines | slice: 1, n | join: newline | remove_first: "|" | replace: prefix, newline -%}
-                      {%- assign first = lines[1] | slice: 0 -%}
-                      {%- if first != "|" -%}{%- assign status = "File contents missing from inspection response" -%}{%- endif -%}
+                  {%- assign tab = "%09" | url_decode -%}
+                  {%- assign lines = raw | split: newline -%}
+                  {%- assign masked = "" | split: "" -%}
+                  {%- assign private = false -%}
+                  {%- assign hide = false -%}
+                  {%- assign interpreters = "sh,bash,dash,zsh,ksh,python,python2,python3,perl,ruby" | split: "," -%}
+                  {%- for source_line in lines -%}
+                    {%- assign lower = source_line | downcase -%}
+                    {%- if lower contains "-----begin " and lower contains "private key-----" -%}{%- assign private = true -%}{%- endif -%}
+                    {%- if private -%}
+                      {%- assign masked = masked | push: "[redacted private key]" -%}
+                      {%- if lower contains "-----end " and lower contains "private key-----" -%}{%- assign private = false -%}{%- endif -%}
+                    {%- else -%}
+                      {%- if lower contains "password" or lower contains "secret" or lower contains "token" or lower contains "api_key" or lower contains "api-key" -%}{%- assign hide = true -%}
+                      {%- elsif lower contains "://" and lower contains ":" and lower contains "@" -%}{%- assign hide = true -%}
+                      {%- endif -%}
+                      {%- if hide -%}
+                        {%- assign masked = masked | push: "[redacted sensitive line]" -%}
+                        {%- assign last = source_line | slice: -1, 1 -%}
+                        {%- unless last == "\" -%}{%- assign hide = false -%}{%- endunless -%}
+                      {%- else -%}{%- assign masked = masked | push: source_line -%}
+                      {%- endif -%}
                     {%- endif -%}
-                  {%- endif -%}
+                    {%- unless steps.target.output.kind == "Periodic script" -%}
+                      {%- assign line = source_line | strip -%}
+                      {%- assign first_char = line | slice: 0, 1 -%}
+                      {%- if line == "" or first_char == "#" -%}{%- continue -%}{%- endif -%}
+                      {%- assign raw_tokens = line | replace: tab, " " | split: " " -%}
+                      {%- assign tokens = "" | split: "" -%}
+                      {%- for token in raw_tokens -%}{%- if token != "" -%}{%- assign tokens = tokens | push: token -%}{%- endif -%}{%- endfor -%}
+                      {%- assign first = tokens | first | default: "" -%}
+                      {%- if first == "" or first contains "=" -%}{%- continue -%}{%- endif -%}
+                      {%- assign cursor = 0 -%}
+                      {%- assign schedule = "unparsed" -%}
+                      {%- if first_char == "@" -%}
+                        {%- assign schedule = first -%}{%- assign cursor = 1 -%}
+                      {%- elsif tokens.size >= 6 -%}
+                        {%- assign schedule = tokens | slice: 0, 5 | join: " " -%}{%- assign cursor = 5 -%}
+                      {%- else -%}{%- continue -%}
+                      {%- endif -%}
+                      {%- if schedule.size > 90 -%}{%- assign schedule = "unparsed" -%}{%- endif -%}
+                      {%- assign account = steps.target.output.path | split: "/" | last -%}
+                      {%- if steps.target.output.kind == "System crontab" -%}
+                        {%- assign account = tokens[cursor] | default: "?" -%}{%- assign cursor = cursor | plus: 1 -%}
+                      {%- endif -%}
+                      {%- if account == "" or account.size > 64 -%}{%- assign account = "?" -%}{%- endif -%}
+                      {%- assign candidate = tokens[cursor] | default: "" -%}
+                      {%- assign cursor = cursor | plus: 1 -%}
+                      {%- assign program = "hidden" -%}
+                      {%- assign candidate_prefix = candidate | slice: 0, 1 -%}
+                      {%- if candidate_prefix == "/" and candidate.size <= 200 -%}
+                        {%- unless candidate contains ".." or candidate contains "//" -%}{%- assign program = candidate -%}{%- endunless -%}
+                      {%- endif -%}
+                      {%- assign interpreter = false -%}
+                      {%- assign base = program | split: "/" | last -%}
+                      {%- if interpreters contains base -%}{%- assign interpreter = true -%}{%- endif -%}
+                      {%- assign script = nil -%}
+                      {%- if interpreter -%}
+                        {%- assign candidate_script = tokens[cursor] | default: "" -%}
+                        {%- assign script_prefix = candidate_script | slice: 0, 1 -%}
+                        {%- if script_prefix == "/" and candidate_script.size <= 200 -%}
+                          {%- unless candidate_script contains ".." or candidate_script contains "//" -%}
+                            {%- assign script = candidate_script -%}{%- assign cursor = cursor | plus: 1 -%}
+                          {%- endunless -%}
+                        {%- endif -%}
+                      {%- endif -%}
+                      {%- assign more = false -%}
+                      {%- if tokens.size > cursor -%}{%- assign more = true -%}{%- endif -%}
+                      {%- capture job -%}{"line":{{ forloop.index }},"schedule":{{ schedule | json }},"cadence":"","zone":"host",
+                       "user":{{ account | json }},"program":{{ program | json }},"script":{% if script %}{{ script | json }}{% else %}null{% endif %},
+                       "interpreter":{{ interpreter }},"more":{{ more }}}{%- endcapture -%}
+                      {%- assign jobs = jobs | push: job -%}
+                    {%- endunless -%}
+                  {%- endfor -%}
+                  {%- assign contents = masked | join: newline -%}
                 {%- endif -%}
               {%- endif -%}
-              {"status":{{ status | json }},"contents":{{ contents | json }},"file":{"sha":{{ file.sha | default: "" | json }},
-               "key":{{ file.sha | default: file.stamp | default: "" | json }},
-               "bytes":{{ file.bytes | default: 0 }},"mode":{{ file.mode | default: "" | json }},"uid":{{ file.uid | default: 0 }}},
-               "jobs":{% if file.jobs %}{{ file.jobs | json }}{% else %}[]{% endif %}}
+              {"status":{{ status | json }},"contents":{{ contents | json }},
+               "file":{"sha":{{ variables.schedule_sha256 | default: "" | json }},
+               "key":{{ variables.schedule_sha256 | default: variables.schedule_stamp | default: "" | json }},
+               "bytes":{{ variables.schedule_bytes | default: 0 }},"mode":{{ variables.schedule_mode | default: "" | json }},
+               "uid":{{ variables.schedule_uid | default: 0 }}},"jobs":[{{ jobs | join: "," }}]}
 
           # Bound execution evidence to the affected revision's possible lifetime.
           - name: next_change
@@ -525,7 +639,7 @@ steps:
                 {%- assign newline = "%0A" | url_decode -%}
                 {%- assign source_lines = s.contents | split: newline -%}
                 {%- for job in s.jobs limit: 128 -%}
-                  {%- assign prefix = job.program | slice: 0 -%}
+                  {%- assign prefix = job.program | slice: 0, 1 -%}
                   {%- if job.user == "?" or job.schedule == "unparsed" or job.check == "invalid schedule" or job.check == "unsupported macro" -%}{%- continue -%}{%- endif -%}
                   {%- assign command = "" -%}
                   {%- if job.script == blank -%}
@@ -543,6 +657,13 @@ steps:
                       {%- if command == blank or command contains "%" -%}{%- continue -%}{%- endif -%}
                     {%- endif -%}
                   {%- endif -%}
+                  {%- assign executable_paths = "" | split: "" | push: job.program -%}
+                  {%- assign p5 = job.program | slice: 0, 5 -%}
+                  {%- assign p6 = job.program | slice: 0, 6 -%}
+                  {%- if p5 == "/bin/" or p5 == "/lib/" or p6 == "/sbin/" -%}
+                    {%- assign merged_path = "/usr" | append: job.program -%}
+                    {%- assign executable_paths = executable_paths | push: merged_path -%}
+                  {%- endif -%}
                   {%- capture filter -%}
                     {"bool":{"_name":"line {{ job.line }}","filter":[
                     {"term":{"user.name":{{ job.user | json }}}},
@@ -553,7 +674,7 @@ steps:
                     {% elsif job.script %}
                       {"term":{"process.args":{{ job.script | json }}}},
                       {"term":{"process.name":{{ job.program | split: "/" | last | json }}}}
-                    {% else %}{"term":{"process.executable":{{ job.program | json }}}}{% endif %}]}}
+                    {% else %}{"terms":{"process.executable":{{ executable_paths | json }}}}{% endif %}]}}
                   {%- endcapture -%}
                   {%- assign clauses = clauses | push: filter -%}
                 {%- endfor -%}
@@ -771,7 +892,7 @@ steps:
               {%- if t.kind == "Periodic script" -%}{%- assign scripts = scripts | push: t.path -%}{%- endif -%}
               {%- for j in steps.inspection.output.jobs limit: 128 -%}
                 {%- if j.script != blank -%}{%- assign scripts = scripts | push: j.script -%}{%- endif -%}
-                {%- assign prefix = j.program | slice: 0 -%}
+                {%- assign prefix = j.program | slice: 0, 1 -%}
                 {%- if prefix == "/" and j.interpreter -%}
                   {%- assign interpreters = interpreters | push: j.program -%}
                 {%- elsif prefix == "/" -%}
@@ -1122,6 +1243,9 @@ steps:
               {%- assign results = variables.vt_results | sort: "count" | reverse -%}
               {%- assign unknown = results | where: "tier", "unknown" | size -%}
               {%- assign negative = results | where: "tier", "no detections" | size -%}
+              {%- assign all_negative = false -%}
+              {%- if results.size > 0 and results.size == plan.hashes.size -%}{%- assign all_negative = true -%}{%- endif -%}
+              {%- if unknown > 0 or negative != results.size -%}{%- assign all_negative = false -%}{%- endif -%}
               {%- capture lines -%}
               {% for result in results -%}
                 {%- if result.tier == "unknown" or result.tier == "no detections" -%}{%- continue -%}{%- endif -%}
@@ -1147,7 +1271,8 @@ steps:
               {% endif -%}
               {%- endcapture -%}
               {"strong":{{ strong | json }},"direct":{{ direct }},"flagged":{{ flagged }},
-               "text":{{ lines | strip | json }}}
+               "checked":{{ results.size }},"unknown":{{ unknown }},"negative":{{ negative }},
+               "all_negative":{{ all_negative }},"text":{{ lines | strip | json }}}
 
           - name: related_alerts
             type: elasticsearch.search
@@ -1246,17 +1371,21 @@ steps:
               {%- assign confidence = "Low" -%}
               {%- assign severity = "medium" -%}
               {%- assign why = "The Cron change is verified, but available evidence does not establish intent." -%}
-              {%- if vt.direct or writer_high > 0 and workload_high > 0 or direct_high >= 2 and rules.size >= 2 -%}
+              {%- assign both_branches = false -%}
+              {%- if writer_high > 0 and workload_high > 0 -%}{%- assign both_branches = true -%}{%- endif -%}
+              {%- assign two_rules = false -%}
+              {%- if direct_high >= 2 and rules.size >= 2 -%}{%- assign two_rules = true -%}{%- endif -%}
+              {%- if vt.direct or both_branches or two_rules -%}
                 {%- assign verdict = "Likely malicious" -%}{%- assign confidence = "High" -%}{%- assign severity = "high" -%}
                 {%- if vt.direct -%}{%- assign why = "Multiple VirusTotal engines flagged the changed file, writer or a hash from a matched Cron execution." -%}
-                {%- elsif writer_high > 0 and workload_high > 0 -%}{%- assign why = "Distinct high-severity alerts implicate both the writer and a matched Cron execution." -%}
+                {%- elsif both_branches -%}{%- assign why = "Distinct high-severity alerts implicate both the writer and a matched Cron execution." -%}
                 {%- else -%}{%- assign why = "Two independent high-severity detection rules implicate the writer or matched Cron execution." -%}{%- endif -%}
               {%- elsif direct_high > 0 or vt.flagged or conflict > 0 -%}
                 {%- assign verdict = "Suspicious" -%}{%- assign confidence = "Medium" -%}{%- assign severity = "medium" -%}
                 {%- if direct_high > 0 -%}{%- assign why = "A distinct high-severity alert implicates the writer or a matched Cron execution." -%}
                 {%- elsif conflict > 0 -%}{%- assign why = "An observed execution hash differs from the current referenced file." -%}
                 {%- else -%}{%- assign why = "VirusTotal flagged related evidence, but attribution to this Cron change is incomplete." -%}{%- endif -%}
-              {%- elsif package_writer and steps.inspection.output.status == "" and steps.reputation_plan.output.reason == "" and vt.flagged == false -%}
+              {%- elsif package_writer and steps.inspection.output.status == "" and steps.reputation_plan.output.reason == "" and vt.all_negative -%}
                 {%- assign verdict = "Likely benign" -%}{%- assign confidence = "Medium" -%}{%- assign severity = "low" -%}
                 {%- assign why = "A package-management tool wrote the Cron file; current hashes returned no configured VirusTotal detections and no distinct alert implicates the writer or execution." -%}
               {%- elsif steps.inspection.output.status != "" -%}
