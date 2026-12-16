@@ -84,6 +84,28 @@ consts:
 
 
 steps:
+# ── 0. Refuse a batched alert run ─────────────────────────────────────────
+# Detection rules default to one run for every new alert. This workflow
+# handles a single alert, so a batch must stop before any endpoint action.
+  - name: count_alerts
+    type: data.set
+    with:
+      alert_count: "{{ event.alerts | size | default: 0 }}"
+
+  - name: check_alert_batch
+    type: if
+    condition: "${{ execution.triggeredBy != 'alert' or steps.count_alerts.output.alert_count <= 1 }}"
+    steps:
+      - name: alert_batch_ok
+        type: console
+        with:
+          message: "Alert batch check passed, continuing."
+    else:
+      - name: abort_multiple_alerts
+        type: workflow.fail
+        with:
+          message: "This run carries {{ steps.count_alerts.output.alert_count }} alerts. Set the rule action to run per alert so each alert is handled on its own. Workflow aborted."
+
 # ── 1. Resolve the action ─────────────────────────────────────────────────
 # Detection → isolate. Otherwise: blank/isolate → isolate, unisolate → unisolate, else invalid.
   - name: resolve_action
