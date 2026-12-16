@@ -1,0 +1,457 @@
+template-metadata:
+  slug: quarantine-linux-file
+  version: "1.0.0"
+  availability: ">=9.5.0"
+  name: Quarantine Linux File
+  description: >-
+    Preserve and contain one hash-identified Linux file from a Security alert.
+    Audit by default. Enforcement first archives the file with Elastic Defend
+    get-file, then moves the unchanged regular file into a protected root-owned
+    directory and verifies containment. This is a controlled filesystem move,
+    not Elastic Defend malware quarantine. Requires File Operations, Execute
+    Operations and Response Actions History privileges.
+  solutions: [security]
+  categories: [response]
+  install:
+    form:
+      - name: enable-enforce
+        label: Enforce file quarantine
+        description: >-
+          When true, collect the file and move it into the protected quarantine
+          directory. Leave false to verify eligibility without changing the file.
+        inputType: boolean
+        required: true
+        default: false
+
+name: Quarantine Linux File
+description: >-
+  Run once per alert on a Linux file detection carrying agent.id, file.path and
+  file.hash.sha256. Audit mode verifies the live file without moving it.
+  Enforcement requires successful get-file evidence collection, then moves only
+  the same hash-identified regular single-link file. Critical OS paths,
+  containers, links, batches and hash mismatches are refused. The protected
+  filesystem move is not Elastic Defend malware quarantine. A process already
+  executing the file can continue running. Set `enable_enforce` in `consts` to
+  `true` only after validating audit outcomes for the selected rules.
+enabled: true
+tags: [security, linux, elastic-defend, response, quarantine]
+settings:
+  timeout: 15m
+  concurrency:
+    key: "{{ workflow.id }}-{{ event.alerts[0].agent.id | default: event.alerts[0].elastic.agent.id | default: 'missing' }}-{{ event.alerts[0].file.hash.sha256 | default: 'missing' }}"
+    strategy: drop
+    max: 1
+consts:
+  enable_enforce: __install__.enable-enforce
+  max_file_bytes: 104857600
+  quarantine_dir: /var/lib/elastic-workflow-quarantine
+triggers:
+  - type: alert
+
+steps:
+  # Accept one endpoint alert and one immutable hash identity. Path eligibility
+  # is deliberately narrower than arbitrary Linux filesystem access.
+  - name: context
+    type: data.parseJson
+    source: |
+      {%- assign alerts = event.alerts | default: empty -%}
+      {%- assign count = alerts.size | default: 0 -%}
+      {%- assign a = alerts | first -%}
+      {%- assign endpoint = a.agent.id | default: a.elastic.agent.id | default: "" | append: "" -%}
+      {%- assign path = a.file.path | default: "" | append: "" -%}
+      {%- assign sha = a.file.hash.sha256 | default: "" | downcase | append: "" -%}
+      {%- assign os = a.host.os.type | default: "" | downcase | append: "" -%}
+      {%- assign alert_id = a.kibana.alert.uuid | default: a._id | default: "" | append: "" -%}
+      {%- assign reason = "" -%}
+      {%- assign protected = false -%}
+      {%- assign dev_shm = path | slice: 0, 9 -%}
+      {%- assign roots = "/bin,/boot,/dev,/etc,/lib,/lib64,/proc,/run,/sbin,/sys,/usr" | split: "," -%}
+      {%- unless dev_shm == "/dev/shm/" -%}
+        {%- for root in roots -%}
+          {%- assign prefix = root | append: "/" -%}
+          {%- assign head = path | slice: 0, prefix.size -%}
+          {%- if path == root or head == prefix -%}{%- assign protected = true -%}{%- break -%}{%- endif -%}
+        {%- endfor -%}
+      {%- endunless -%}
+      {%- assign protected_paths = "/opt/Elastic/Endpoint,/var/lib/elastic-agent,/var/lib/elastic/Endpoint,/var/lib/elastic-workflow-quarantine" | split: "," -%}
+      {%- for root in protected_paths -%}
+        {%- assign prefix = root | append: "/" -%}
+        {%- assign head = path | slice: 0, prefix.size -%}
+        {%- if path == root or head == prefix -%}{%- assign protected = true -%}{%- break -%}{%- endif -%}
+      {%- endfor -%}
+      {%- assign residue = sha -%}
+      {%- assign hex = "0123456789abcdef" | split: "" -%}
+      {%- for digit in hex -%}{%- assign residue = residue | remove: digit -%}{%- endfor -%}
+      {%- assign first = path | slice: 0, 1 -%}
+      {%- assign last = path | slice: -1, 1 -%}
+      {%- assign ending = path | slice: -3, 3 -%}
+      {%- assign dot_ending = path | slice: -2, 2 -%}
+      {%- assign flat = path | strip_newlines -%}
+      {%- if count != 1 -%}{%- assign reason = "This workflow requires exactly one alert; configure per-alert rule actions" -%}
+      {%- elsif os != "linux" -%}{%- assign reason = "Only Linux endpoint alerts are supported" -%}
+      {%- elsif endpoint == "" or alert_id == "" -%}{%- assign reason = "Missing endpoint agent ID or alert ID" -%}
+      {%- elsif a.container.id or a.orchestrator.resource.id -%}{%- assign reason = "Container file paths are not host quarantine targets" -%}
+      {%- elsif path == "" or first != "/" or last == "/" or path.size > 4096 or flat != path or path contains "/../" or ending == "/.." or path contains "/./" or dot_ending == "/." or path contains "//" -%}
+        {%- assign reason = "file.path must be one canonical absolute file path" -%}
+      {%- elsif protected -%}{%- assign reason = "The file is under a protected OS or Elastic path" -%}
+      {%- elsif sha.size != 64 or residue != "" -%}{%- assign reason = "A valid file.hash.sha256 is required to lock file identity" -%}
+      {%- endif -%}
+      {"count":{{ count }},"agent":{{ endpoint | json }},"path":{{ path | json }},"sha":{{ sha | json }},
+       "os":{{ os | json }},"alert_id":{{ alert_id | json }},"host":{{ a.host.name | default: a.host.id | default: "" | json }},
+       "rule":{{ a.kibana.alert.rule.name | default: a.rule.name | default: "Unnamed file rule" | json }},
+       "reason":{{ reason | json }}}
+
+  - name: init_preflight
+    type: data.set
+    with:
+      preflight_action_id: ""
+      preflight_done: false
+
+  # Read-only lstat/hash inspection. The endpoint repeats all path protections;
+  # workflow-side validation alone is never trusted by a root response action.
+  - name: submit_preflight
+    type: kibana.request
+    if: 'steps.context.output.reason: ""'
+    on-failure: { continue: true }
+    with:
+      method: POST
+      path: /api/endpoint/action/execute
+      headers: { kbn-xsrf: "true" }
+      body:
+        agent_type: endpoint
+        endpoint_ids: ["{{ steps.context.output.agent }}"]
+        alert_ids: ["{{ steps.context.output.alert_id }}"]
+        comment: "Quarantine preflight for alert {{ steps.context.output.alert_id }}"
+        parameters:
+          timeout: 90
+          command: |
+            export PATH=/usr/bin:/bin LC_ALL=C
+            set -f
+            for tool in base64 stat sha256sum readlink; do command -v "$tool" >/dev/null 2>&1 || exit 49; done
+            p=$(printf %s '{{ steps.context.output.path | base64_encode }}' | base64 -d 2>/dev/null) || exit 42
+            case "$p" in /*) ;; *) exit 42;; esac
+            case "$p" in *'/../'*|*/..|*'/./'*|*/.|*'//'|*/) exit 42;; esac
+            case "$p" in
+              /dev/shm/*) ;;
+              /bin|/bin/*|/boot|/boot/*|/dev|/dev/*|/etc|/etc/*|/lib|/lib/*|/lib64|/lib64/*|/proc|/proc/*|/run|/run/*|/sbin|/sbin/*|/sys|/sys/*|/usr|/usr/*) exit 45;;
+            esac
+            case "$p" in /opt/Elastic/Endpoint|/opt/Elastic/Endpoint/*|/var/lib/elastic-agent|/var/lib/elastic-agent/*|/var/lib/elastic/Endpoint|/var/lib/elastic/Endpoint/*|/var/lib/elastic-workflow-quarantine|/var/lib/elastic-workflow-quarantine/*) exit 45;; esac
+            [ -d /proc/self/fd ] && [ -f "$p" ] && [ ! -L "$p" ] || exit 43
+            [ "$(readlink -f "$p")" = "$p" ] || exit 43
+            exec 3<"$p" || exit 43
+            [ -f /proc/self/fd/3 ] && [ "$(readlink /proc/self/fd/3)" = "$p" ] || exit 43
+            fmt='%h|%s|%u|%g|%a|%d|%i|%Y|%Z'
+            before=$(stat -Lc "$fmt" /proc/self/fd/3) || exit 43
+            current=$(stat -c "$fmt" "$p") || exit 43
+            [ "$before" = "$current" ] || exit 46
+            oldifs=$IFS; IFS='|'; set -- $before; IFS=$oldifs
+            [ "$1" = 1 ] || exit 44
+            [ "$2" -le {{ consts.max_file_bytes }} ] || exit 47
+            sum=$(sha256sum /proc/self/fd/3 2>/dev/null) || exit 49
+            sha=${sum%% *}
+            [ "${#sha}" = 64 ] || exit 49
+            [ "$(stat -Lc "$fmt" /proc/self/fd/3)" = "$before" ] && [ "$(stat -c "$fmt" "$p")" = "$before" ] || exit 46
+            printf '%s|%s\n' "$sha" "$before"
+
+  - name: remember_preflight
+    type: data.set
+    with:
+      preflight_action_id: "{{ steps.submit_preflight.output.data.id | default: steps.submit_preflight.output.id | default: '' }}"
+
+  - name: poll_preflight
+    type: while
+    condition: 'variables.preflight_action_id: * and not variables.preflight_action_id: "" and not variables.preflight_done: true'
+    max-iterations: { limit: 36, on-limit: continue }
+    steps:
+      - name: wait_preflight
+        type: wait
+        with: { duration: 5s }
+      - name: fetch_preflight
+        type: kibana.request
+        on-failure: { continue: true }
+        with:
+          method: GET
+          path: "/api/endpoint/action/{{ variables.preflight_action_id | url_encode }}"
+      - name: mark_preflight
+        type: data.set
+        with:
+          preflight_done: "{% if steps.fetch_preflight.output.data.id == variables.preflight_action_id and steps.fetch_preflight.output.data.isCompleted %}true{% else %}false{% endif %}"
+
+  - name: preflight
+    type: data.parseJson
+    source: |
+      {%- assign c = steps.context.output -%}
+      {%- assign d = steps.fetch_preflight.output.data -%}
+      {%- assign out = d.outputs[c.agent].content -%}
+      {%- assign code = out.shell_code | append: "" -%}
+      {%- assign newline = "%0A" | url_decode -%}
+      {%- assign reply = out.stdout | join: newline | strip -%}
+      {%- assign parts = reply | split: "|" -%}
+      {%- assign status = c.reason -%}
+      {%- assign eligible = false -%}
+      {%- assign state = "skipped" -%}
+      {%- if status != "" -%}
+      {%- elsif steps.submit_preflight.error -%}{%- assign state = "failed" -%}{%- assign status = steps.submit_preflight.error.message | default: "Preflight submission failed" | strip_newlines | truncate: 240 -%}
+      {%- elsif variables.preflight_action_id == blank -%}{%- assign state = "failed" -%}{%- assign status = "Preflight returned no action ID" -%}
+      {%- elsif d.id != variables.preflight_action_id or d.isCompleted != true -%}{%- assign state = "unknown" -%}{%- assign status = "Preflight did not complete; Response Actions History access or endpoint availability may be missing" -%}
+      {%- elsif out.stdout_truncated != false -%}{%- assign state = "failed" -%}{%- assign status = "Preflight output was truncated" -%}
+      {%- elsif code == "42" -%}{%- assign status = "Endpoint refused the path" -%}
+      {%- elsif code == "43" -%}{%- assign status = "Target is missing, linked or not a canonical regular file" -%}
+      {%- elsif code == "44" -%}{%- assign status = "Target has multiple hard links" -%}
+      {%- elsif code == "45" -%}{%- assign status = "Target is under a protected OS or Elastic path" -%}
+      {%- elsif code == "46" -%}{%- assign status = "Target changed during preflight" -%}
+      {%- elsif code == "47" -%}{%- assign status = "Target exceeds the 100 MB evidence limit" -%}
+      {%- elsif code == "49" -%}{%- assign state = "failed" -%}{%- assign status = "Required Linux inspection tools are unavailable" -%}
+      {%- elsif d.wasSuccessful != true -%}{%- assign state = "failed" -%}{%- assign status = "Preflight response action failed" -%}
+      {%- elsif code != "0" or parts.size != 10 -%}{%- assign state = "failed" -%}{%- assign status = "Malformed preflight response" -%}
+      {%- elsif parts[0] != c.sha -%}{%- assign status = "Live SHA-256 does not match the alert" -%}
+      {%- else -%}{%- assign eligible = true -%}{%- assign state = "eligible" -%}
+      {%- endif -%}
+      {"eligible":{{ eligible }},"state":{{ state | json }},"status":{{ status | json }},"sha":{{ parts[0] | default: "" | json }},
+       "links":{{ parts[1] | default: 0 | plus: 0 }},"size":{{ parts[2] | default: 0 | plus: 0 }},
+       "uid":{{ parts[3] | default: 0 | plus: 0 }},"gid":{{ parts[4] | default: 0 | plus: 0 }},
+       "mode":{{ parts[5] | default: "" | json }},"device":{{ parts[6] | default: "" | json }},
+       "inode":{{ parts[7] | default: "" | json }},"mtime":{{ parts[8] | default: 0 | plus: 0 }},
+       "ctime":{{ parts[9] | default: 0 | plus: 0 }},
+       "identity":{{ parts | slice: 1, 9 | join: "|" | json }}}
+
+  - name: init_get_file
+    type: data.set
+    with:
+      get_action_id: ""
+      get_done: false
+
+  # Preserve evidence before mutation. Submission and successful completion are
+  # both mandatory; an unknown result fails closed.
+  - name: submit_get_file
+    type: kibana.request
+    if: 'consts.enable_enforce: true AND steps.preflight.output.eligible: true'
+    on-failure: { continue: true }
+    with:
+      method: POST
+      path: /api/endpoint/action/get_file
+      headers: { kbn-xsrf: "true" }
+      body:
+        agent_type: endpoint
+        endpoint_ids: ["{{ steps.context.output.agent }}"]
+        alert_ids: ["{{ steps.context.output.alert_id }}"]
+        comment: "Evidence before quarantine for alert {{ steps.context.output.alert_id }}"
+        parameters:
+          path: "{{ steps.context.output.path }}"
+
+  - name: remember_get_file
+    type: data.set
+    with:
+      get_action_id: "{{ steps.submit_get_file.output.data.id | default: steps.submit_get_file.output.id | default: '' }}"
+
+  - name: poll_get_file
+    type: while
+    condition: 'variables.get_action_id: * and not variables.get_action_id: "" and not variables.get_done: true'
+    max-iterations: { limit: 36, on-limit: continue }
+    steps:
+      - name: wait_get_file
+        type: wait
+        with: { duration: 5s }
+      - name: fetch_get_file
+        type: kibana.request
+        on-failure: { continue: true }
+        with:
+          method: GET
+          path: "/api/endpoint/action/{{ variables.get_action_id | url_encode }}"
+      - name: mark_get_file
+        type: data.set
+        with:
+          get_done: "{% if steps.fetch_get_file.output.data.id == variables.get_action_id and steps.fetch_get_file.output.data.isCompleted %}true{% else %}false{% endif %}"
+
+  - name: get_file
+    type: data.parseJson
+    source: |
+      {%- assign d = steps.fetch_get_file.output.data -%}
+      {%- assign c = steps.context.output -%}
+      {%- assign captured = d.outputs[c.agent].content.contents | first -%}
+      {%- assign requested = false -%}
+      {%- if consts.enable_enforce and steps.preflight.output.eligible -%}{%- assign requested = true -%}{%- endif -%}
+      {%- assign ok = false -%}
+      {%- assign status = "" -%}
+      {%- if requested == false -%}{%- assign status = "Not required" -%}
+      {%- elsif steps.submit_get_file.error -%}{%- assign status = steps.submit_get_file.error.message | default: "get-file submission failed" | strip_newlines | truncate: 240 -%}
+      {%- elsif variables.get_action_id == blank -%}{%- assign status = "get-file returned no action ID" -%}
+      {%- elsif d.id != variables.get_action_id or d.isCompleted != true -%}{%- assign status = "get-file did not complete; evidence collection is unverified" -%}
+      {%- elsif d.wasSuccessful != true -%}{%- assign status = "get-file completed unsuccessfully" -%}
+      {%- elsif captured.path != c.path or captured.sha256 != c.sha -%}{%- assign status = "get-file evidence does not match the requested path and SHA-256" -%}
+      {%- else -%}{%- assign ok = true -%}
+      {%- endif -%}
+      {"requested":{{ requested }},"ok":{{ ok }},"status":{{ status | json }}}
+
+  - name: init_quarantine
+    type: data.set
+    with:
+      quarantine_action_id: ""
+      quarantine_done: false
+
+  # Revalidate the complete preflight identity and hash immediately before the
+  # move. A root-owned receipt preserves the original metadata for later review.
+  - name: submit_quarantine
+    type: kibana.request
+    if: 'steps.get_file.output.ok: true'
+    on-failure: { continue: true }
+    with:
+      method: POST
+      path: /api/endpoint/action/execute
+      headers: { kbn-xsrf: "true" }
+      body:
+        agent_type: endpoint
+        endpoint_ids: ["{{ steps.context.output.agent }}"]
+        alert_ids: ["{{ steps.context.output.alert_id }}"]
+        comment: "Quarantine hash {{ steps.context.output.sha }} for alert {{ steps.context.output.alert_id }}"
+        parameters:
+          timeout: 120
+          command: |
+            export PATH=/usr/bin:/bin LC_ALL=C
+            set -f
+            umask 077
+            for tool in base64 stat sha256sum readlink mkdir mv chmod chown; do command -v "$tool" >/dev/null 2>&1 || exit 49; done
+            p64='{{ steps.context.output.path | base64_encode }}'
+            p=$(printf %s "$p64" | base64 -d 2>/dev/null) || exit 42
+            q='{{ consts.quarantine_dir }}'
+            expected='{{ steps.context.output.sha }}'
+            identity=$(printf %s '{{ steps.preflight.output.identity | base64_encode }}' | base64 -d 2>/dev/null) || exit 42
+            run='{{ execution.id }}'
+            alert64='{{ steps.context.output.alert_id | base64_encode }}'
+            case "$run" in ''|*[!a-zA-Z0-9_-]*) exit 42;; esac
+            case "$p" in /*) ;; *) exit 42;; esac
+            case "$p" in *'/../'*|*/..|*'/./'*|*/.|*'//'|*/) exit 42;; esac
+            case "$p" in
+              /dev/shm/*) ;;
+              /bin|/bin/*|/boot|/boot/*|/dev|/dev/*|/etc|/etc/*|/lib|/lib/*|/lib64|/lib64/*|/proc|/proc/*|/run|/run/*|/sbin|/sbin/*|/sys|/sys/*|/usr|/usr/*) exit 45;;
+            esac
+            case "$p" in /opt/Elastic/Endpoint|/opt/Elastic/Endpoint/*|/var/lib/elastic-agent|/var/lib/elastic-agent/*|/var/lib/elastic/Endpoint|/var/lib/elastic/Endpoint/*|/var/lib/elastic-workflow-quarantine|/var/lib/elastic-workflow-quarantine/*) exit 45;; esac
+            [ -d /var/lib ] && [ ! -L /var/lib ] && [ "$(readlink -f /var/lib)" = /var/lib ] || exit 50
+            if [ ! -e "$q" ] && [ ! -L "$q" ]; then mkdir -m 700 -- "$q" || exit 50; fi
+            [ -d "$q" ] && [ ! -L "$q" ] && [ "$(readlink -f "$q")" = "$q" ] || exit 50
+            qmeta=$(stat -c '%u|%g|%a' "$q") || exit 50
+            [ "$qmeta" = '0|0|700' ] || exit 50
+            dest="$q/$expected.$run.quarantined"
+            receipt="$dest.receipt"
+            [ ! -e "$dest" ] && [ ! -L "$dest" ] && [ ! -e "$receipt" ] && [ ! -L "$receipt" ] || exit 51
+            [ -f "$p" ] && [ ! -L "$p" ] && [ "$(readlink -f "$p")" = "$p" ] || exit 43
+            exec 3<"$p" || exit 43
+            [ -f /proc/self/fd/3 ] && [ "$(readlink /proc/self/fd/3)" = "$p" ] || exit 43
+            fmt='%h|%s|%u|%g|%a|%d|%i|%Y|%Z'
+            before=$(stat -Lc "$fmt" /proc/self/fd/3) || exit 43
+            [ "$before" = "$identity" ] && [ "$(stat -c "$fmt" "$p")" = "$identity" ] || exit 46
+            sum=$(sha256sum /proc/self/fd/3 2>/dev/null) || exit 49
+            [ "${sum%% *}" = "$expected" ] || exit 48
+            [ "$(stat -Lc "$fmt" /proc/self/fd/3)" = "$identity" ] && [ "$(stat -c "$fmt" "$p")" = "$identity" ] || exit 46
+            mv -- "$p" "$dest" || exit 52
+            [ ! -e "$p" ] && [ ! -L "$p" ] && [ -f "$dest" ] && [ ! -L "$dest" ] || exit 53
+            chown 0:0 -- "$dest" && chmod 000 -- "$dest" || exit 54
+            moved=$(sha256sum "$dest" 2>/dev/null) || exit 54
+            [ "${moved%% *}" = "$expected" ] || exit 54
+            tmp="$receipt.tmp"
+            printf 'version=1\noriginal_path_b64=%s\nsha256=%s\nidentity=%s\nalert_id_b64=%s\nquarantined_path=%s\n' "$p64" "$expected" "$identity" "$alert64" "$dest" >"$tmp" || exit 55
+            chown 0:0 -- "$tmp" && chmod 600 -- "$tmp" && mv -- "$tmp" "$receipt" || exit 55
+            printf 'QUARANTINED|%s|%s\n' "$dest" "$expected"
+
+  - name: remember_quarantine
+    type: data.set
+    with:
+      quarantine_action_id: "{{ steps.submit_quarantine.output.data.id | default: steps.submit_quarantine.output.id | default: '' }}"
+
+  - name: poll_quarantine
+    type: while
+    condition: 'variables.quarantine_action_id: * and not variables.quarantine_action_id: "" and not variables.quarantine_done: true'
+    max-iterations: { limit: 36, on-limit: continue }
+    steps:
+      - name: wait_quarantine
+        type: wait
+        with: { duration: 5s }
+      - name: fetch_quarantine
+        type: kibana.request
+        on-failure: { continue: true }
+        with:
+          method: GET
+          path: "/api/endpoint/action/{{ variables.quarantine_action_id | url_encode }}"
+      - name: mark_quarantine
+        type: data.set
+        with:
+          quarantine_done: "{% if steps.fetch_quarantine.output.data.id == variables.quarantine_action_id and steps.fetch_quarantine.output.data.isCompleted %}true{% else %}false{% endif %}"
+
+  - name: quarantine
+    type: data.parseJson
+    source: |
+      {%- assign c = steps.context.output -%}
+      {%- assign d = steps.fetch_quarantine.output.data -%}
+      {%- assign out = d.outputs[c.agent].content -%}
+      {%- assign code = out.shell_code | append: "" -%}
+      {%- assign newline = "%0A" | url_decode -%}
+      {%- assign reply = out.stdout | join: newline | strip -%}
+      {%- assign fields = reply | split: "|" -%}
+      {%- assign expected_dest = consts.quarantine_dir | append: "/" | append: c.sha | append: "." | append: execution.id | append: ".quarantined" -%}
+      {%- assign requested = steps.get_file.output.ok -%}
+      {%- assign verified = false -%}
+      {%- assign status = "" -%}
+      {%- if requested != true -%}{%- assign status = "Not submitted" -%}
+      {%- elsif steps.submit_quarantine.error -%}{%- assign status = steps.submit_quarantine.error.message | default: "Quarantine submission failed" | strip_newlines | truncate: 240 -%}
+      {%- elsif variables.quarantine_action_id == blank -%}{%- assign status = "Quarantine returned no action ID" -%}
+      {%- elsif d.id != variables.quarantine_action_id or d.isCompleted != true -%}{%- assign status = "Quarantine completion is unknown" -%}
+      {%- elsif out.stdout_truncated != false -%}{%- assign status = "Quarantine output was truncated" -%}
+      {%- elsif code == "42" -%}{%- assign status = "Endpoint refused an input" -%}
+      {%- elsif code == "43" -%}{%- assign status = "Target is missing, linked or not a canonical regular file" -%}
+      {%- elsif code == "45" -%}{%- assign status = "Target is under a protected OS or Elastic path" -%}
+      {%- elsif code == "46" -%}{%- assign status = "Target identity changed after evidence collection" -%}
+      {%- elsif code == "48" -%}{%- assign status = "Target SHA-256 changed after evidence collection" -%}
+      {%- elsif code == "49" -%}{%- assign status = "Required Linux quarantine tools are unavailable" -%}
+      {%- elsif code == "50" -%}{%- assign status = "Protected quarantine directory could not be established" -%}
+      {%- elsif code == "51" -%}{%- assign status = "Quarantine destination already exists" -%}
+      {%- elsif code == "52" -%}{%- assign status = "File move failed" -%}
+      {%- elsif code == "53" -%}{%- assign status = "Source removal or destination creation could not be verified" -%}
+      {%- elsif code == "54" -%}{%- assign status = "Destination hardening or hash verification failed" -%}
+      {%- elsif code == "55" -%}{%- assign status = "File was contained but its receipt could not be written" -%}
+      {%- elsif d.wasSuccessful != true -%}{%- assign status = "Quarantine response action failed" -%}
+      {%- elsif code != "0" -%}{%- assign status = "Unexpected quarantine shell result" -%}
+      {%- elsif fields.size != 3 or fields[0] != "QUARANTINED" or fields[1] != expected_dest or fields[2] != c.sha -%}
+        {%- assign status = "Quarantine receipt did not match the requested file" -%}
+      {%- else -%}{%- assign verified = true -%}{%- assign status = "Verified" -%}
+      {%- endif -%}
+      {"requested":{{ requested | default: false }},"verified":{{ verified }},"status":{{ status | json }},
+       "destination":{{ fields[1] | default: "" | json }}}
+
+  - name: result
+    type: data.parseJson
+    source: |
+      {%- assign outcome = "skipped" -%}
+      {%- assign reason = steps.context.output.reason -%}
+      {%- if reason == "" and steps.preflight.output.eligible == false -%}
+        {%- assign outcome = steps.preflight.output.state | default: "failed" -%}{%- assign reason = steps.preflight.output.status -%}
+      {%- elsif steps.preflight.output.eligible and consts.enable_enforce != true -%}
+        {%- assign outcome = "audited" -%}{%- assign reason = "Eligible; enforcement is disabled" -%}
+      {%- elsif steps.preflight.output.eligible and steps.get_file.output.ok == false -%}
+        {%- assign outcome = "failed" -%}{%- assign reason = steps.get_file.output.status -%}
+      {%- elsif steps.quarantine.output.verified -%}
+        {%- assign outcome = "verified" -%}{%- assign reason = "Evidence collected and source path contained" -%}
+      {%- elsif steps.quarantine.output.requested and steps.quarantine.output.status contains "unknown" -%}
+        {%- assign outcome = "unknown" -%}{%- assign reason = steps.quarantine.output.status -%}
+      {%- elsif steps.quarantine.output.requested -%}
+        {%- assign outcome = "failed" -%}{%- assign reason = steps.quarantine.output.status -%}
+      {%- endif -%}
+      {"outcome":{{ outcome | json }},"reason":{{ reason | json }}}
+
+  - name: receipt
+    type: console
+    with:
+      message: >-
+        outcome={{ steps.result.output.outcome }}
+        reason={{ steps.result.output.reason }}
+        host={{ steps.context.output.host }}
+        rule={{ steps.context.output.rule }}
+        path={{ steps.context.output.path }}
+        sha256={{ steps.context.output.sha }}
+        size={{ steps.preflight.output.size }}
+        original_uid={{ steps.preflight.output.uid }}
+        original_gid={{ steps.preflight.output.gid }}
+        original_mode={{ steps.preflight.output.mode }}
+        destination={{ steps.quarantine.output.destination }}
+        preflight_action={{ variables.preflight_action_id }}
+        get_file_action={{ variables.get_action_id }}
+        quarantine_action={{ variables.quarantine_action_id }}
