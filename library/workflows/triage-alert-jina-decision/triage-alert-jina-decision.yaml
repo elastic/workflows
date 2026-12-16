@@ -7,7 +7,7 @@ template-metadata:
     Score one security alert with the Jina Decision v1 Elasticsearch inference
     endpoint. Classifies triage priority from verdict and confidence:
     Confident malicious, Suspicious, Unknown, or Likely benign. When the
-    category is Confident malicious (true_positive above the install
+    category is Confident malicious (true_positive at or above the install
     confidence threshold) and Attack Discovery is enabled, optionally runs
     Attack Discovery generate for that alert as enrichment. Does not close,
     acknowledge, or remediate the alert. Alert or manual. Multi-alert batches
@@ -30,10 +30,10 @@ template-metadata:
       - name: confident-malicious-threshold
         label: "Confident malicious confidence threshold"
         description: >-
-          Minimum verdict confidence (0–1) for a true_positive to count as
-          Confident malicious and become eligible for Attack Discovery. The
-          default of 0.8 matches common triage gating; raise it to be
-          stricter, lower it to enrich more alerts.
+          Minimum verdict confidence (0–1), inclusive, for a true_positive to
+          count as Confident malicious and become eligible for Attack
+          Discovery. The default of 0.8 matches common triage gating; raise
+          it to be stricter, lower it to enrich more alerts.
         inputType: number
         required: true
         default: 0.8
@@ -51,9 +51,10 @@ template-metadata:
           Kibana connector id used for Attack Discovery generate — the same
           connector you select in Attack Discovery settings (for example an
           Elastic Inference Service, OpenAI, Bedrock, or Gemini connector).
-          Required when Attack Discovery is enabled.
+          Needed when Attack Discovery is enabled; leave empty when scoring
+          only.
         inputType: text
-        required: true
+        required: false
         default: ""
 
 name: Triage Alert with Jina Decision
@@ -254,14 +255,18 @@ steps:
         {%- assign threshold = consts.confident_malicious_threshold | plus: 0 -%}
         {%- assign cat = 'Likely benign' -%}
         {%- if v.choice == 'true_positive' -%}{%- assign cat = 'Suspicious' -%}{%- endif -%}
-        {%- if v.choice == 'true_positive' and v.confidence > threshold -%}{%- assign cat = 'Confident malicious' -%}{%- endif -%}
+        {%- if v.choice == 'true_positive' and v.confidence >= threshold -%}{%- assign cat = 'Confident malicious' -%}{%- endif -%}
         {%- if v.confidence <= 0.5 -%}{%- assign cat = 'Unknown' -%}{%- endif -%}
         {{- cat -}}
+
+  # Gate Attack Discovery on the final category only, so low-confidence
+  # Unknown overrides never enrich.
+  - name: set_ad_gate
+    type: data.set
+    with:
       should_run_ad: >-
-        {%- assign v = steps.score_alert.output.decision.answers.verdict -%}
-        {%- assign threshold = consts.confident_malicious_threshold | plus: 0 -%}
         {%- assign connector = consts.attack_discovery_connector_id | default: '' | strip -%}
-        {%- if steps.set_context.output.run_attack_discovery == 'true' and v.choice == 'true_positive' and v.confidence > threshold and connector != '' -%}true
+        {%- if steps.set_context.output.run_attack_discovery == 'true' and steps.classify.output.category == 'Confident malicious' and connector != '' -%}true
         {%- else -%}false{%- endif -%}
 
   - name: fail_ad_connector_missing
@@ -277,7 +282,7 @@ steps:
   - name: generate_attack_discovery
     type: security.attack-discovery.generate
     timeout: 10m
-    if: 'steps.classify.output.should_run_ad: "true"'
+    if: 'steps.set_ad_gate.output.should_run_ad: "true"'
     with:
       alerts:
         - "{{ steps.set_context.output.alert_id }}"
@@ -303,7 +308,7 @@ steps:
         category={{ steps.classify.output.category }}
         malicious_probability={{ steps.classify.output.malicious_probability }}
         review_score={{ steps.classify.output.review_score }}
-        should_run_ad={{ steps.classify.output.should_run_ad }}
+        should_run_ad={{ steps.set_ad_gate.output.should_run_ad }}
         ad_execution_uuid={{ steps.generate_attack_discovery.output.execution_uuid | default: '' }}
         ad_discovery_count={{ steps.generate_attack_discovery.output.attack_discoveries.size | default: 0 }}
         outcome=triaged
@@ -318,7 +323,7 @@ steps:
       category: "{{ steps.classify.output.category }}"
       malicious_probability: "{{ steps.classify.output.malicious_probability }}"
       review_score: "{{ steps.classify.output.review_score }}"
-      should_run_ad: "{{ steps.classify.output.should_run_ad }}"
+      should_run_ad: "{{ steps.set_ad_gate.output.should_run_ad }}"
       ad_execution_uuid: "{{ steps.generate_attack_discovery.output.execution_uuid | default: '' }}"
       ad_discovery_count: "{{ steps.generate_attack_discovery.output.attack_discoveries.size | default: 0 }}"
       outcome: triaged
