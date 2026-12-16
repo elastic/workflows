@@ -1,0 +1,324 @@
+template-metadata:
+  slug: triage-alert-jina-decision
+  version: "1.0.0"
+  availability: ">=9.6.0"
+  name: "Triage Alert with Jina Decision"
+  description: >-
+    Score one security alert with the Jina Decision v1 Elasticsearch inference
+    endpoint. Classifies triage priority from verdict and confidence:
+    Confident malicious, Suspicious, Unknown, or Likely benign. When the
+    category is Confident malicious (true_positive above the install
+    confidence threshold) and Attack Discovery is enabled, optionally runs
+    Attack Discovery generate for that alert as enrichment. Does not close,
+    acknowledge, or remediate the alert. Alert or manual. Multi-alert batches
+    are rejected; configure rule actions for per-alert mode. Requires a
+    decision inference endpoint. Attack Discovery needs an LLM connector id
+    (the same connector you use in Attack Discovery settings).
+  solutions: [security]
+  categories: [enrichment, detection]
+  install:
+    form:
+      - name: decision-inference-id
+        label: "Decision inference endpoint ID"
+        description: >-
+          Existing Elasticsearch inference endpoint with task type decision.
+          Defaults to the Elastic Inference Service Jina Decision v1 endpoint.
+          The alert JSON is sent to this endpoint for triage scoring.
+        inputType: text
+        required: true
+        default: .jina-decision-v1_decision
+      - name: confident-malicious-threshold
+        label: "Confident malicious confidence threshold"
+        description: >-
+          Minimum verdict confidence (0–1) for a true_positive to count as
+          Confident malicious and become eligible for Attack Discovery. The
+          default of 0.8 matches common triage gating; raise it to be
+          stricter, lower it to enrich more alerts.
+        inputType: number
+        required: true
+        default: 0.8
+      - name: enable-attack-discovery
+        label: "Run Attack Discovery on confident malicious"
+        description: >-
+          When true, Confident malicious alerts also trigger Attack Discovery
+          generate. Leave false to score only. Does not close or remediate.
+        inputType: boolean
+        required: true
+        default: true
+      - name: attack-discovery-connector-id
+        label: "Attack Discovery LLM connector ID"
+        description: >-
+          Kibana connector id used for Attack Discovery generate — the same
+          connector you select in Attack Discovery settings (for example an
+          Elastic Inference Service, OpenAI, Bedrock, or Gemini connector).
+          Required when Attack Discovery is enabled.
+        inputType: text
+        required: true
+        default: ""
+
+name: Triage Alert with Jina Decision
+description: >-
+  Score one security alert with Jina Decision v1. Classifies triage priority
+  from verdict and confidence. When Confident malicious and Attack Discovery
+  is enabled, runs Attack Discovery generate for enrichment. Does not close
+  or remediate. Alert or manual; multi-alert batches are rejected.
+enabled: true
+tags:
+  - security
+  - enrichment
+  - triage
+  - jina-decision
+  - attack-discovery
+settings:
+  timeout: 15m
+  concurrency:
+    key: "{{ workflow.id }}-{{ inputs.alert_id | default: event.alerts[0]._id | default: event.alerts[0]['kibana.alert.uuid'] | default: 'no-alert' }}"
+    strategy: drop
+    max: 1
+consts:
+  decision_inference_id: __install__.decision-inference-id
+  confident_malicious_threshold: __install__.confident-malicious-threshold
+  enable_attack_discovery: __install__.enable-attack-discovery
+  attack_discovery_connector_id: __install__.attack-discovery-connector-id
+triggers:
+  - type: alert
+  - type: manual
+    inputs:
+      - name: alert_id
+        type: string
+        required: false
+        default: ""
+        description: >-
+          Id of one security alert to triage. Required for a manual run; leave
+          empty when the workflow is started by a rule action.
+      - name: run_attack_discovery
+        type: boolean
+        required: false
+        default: true
+        description: >-
+          When true (and consts.enable_attack_discovery is true), Confident
+          malicious alerts also trigger Attack Discovery generate. Set false
+          to score only on this run.
+steps:
+  # Resolve one alert id from the rule action payload or the manual input.
+  - name: set_context
+    type: data.set
+    with:
+      alert_count: "{% if event.alerts %}{{ event.alerts.size }}{% else %}0{% endif %}"
+      run_mode: "{% if event.alerts and event.alerts.size > 0 %}alert{% else %}manual{% endif %}"
+      alert_id: >-
+        {%- if event.alerts and event.alerts.size > 0 -%}
+          {%- assign a = event.alerts[0] -%}
+          {{ a._id | default: a['kibana.alert.uuid'] | default: a.kibana.alert.uuid | default: '' }}
+        {%- else -%}
+          {{ inputs.alert_id | default: '' | strip }}
+        {%- endif -%}
+      run_attack_discovery: >-
+        {%- if consts.enable_attack_discovery == false or consts.enable_attack_discovery == 'false' -%}false
+        {%- elsif inputs.run_attack_discovery == false or inputs.run_attack_discovery == 'false' -%}false
+        {%- else -%}true{%- endif -%}
+
+  - name: reject_multi_alert
+    type: console
+    if: 'steps.set_context.output.run_mode: "alert" AND not steps.set_context.output.alert_count: "0" AND not steps.set_context.output.alert_count: "1"'
+    with:
+      message: >-
+        skipped - received {{ steps.set_context.output.alert_count }} alerts;
+        this workflow handles one alert per run. Configure the rule action for
+        per-alert mode. outcome=skipped
+
+  - name: fail_multi_alert
+    type: workflow.fail
+    if: 'steps.set_context.output.run_mode: "alert" AND not steps.set_context.output.alert_count: "0" AND not steps.set_context.output.alert_count: "1"'
+    with:
+      message: >-
+        Refusing multi-alert batch ({{ steps.set_context.output.alert_count }}
+        alerts). Configure the rule action for per-alert mode.
+
+  - name: fail_missing_alert_id
+    type: workflow.fail
+    if: 'steps.set_context.output.alert_id: ""'
+    with:
+      message: >-
+        No alert to triage. Attach this workflow as a per-alert rule action, or
+        run it manually with alert_id set to one security alert document id.
+
+  # Load the alert from the current space only. Large rule metadata is dropped
+  # so the decision request stays within the inference input limit.
+  - name: get_alert
+    type: elasticsearch.request
+    with:
+      method: POST
+      path: "/.alerts-security.alerts-{{ workflow.spaceId | default: 'default' }}/_search"
+      body:
+        size: 1
+        query:
+          ids:
+            values:
+              - "{{ steps.set_context.output.alert_id }}"
+        _source:
+          excludes:
+            - kibana.alert.workflow_*
+            - kibana.alert.case_ids
+            - kibana.alert.status
+            - signal.status
+            - kibana.alert.rule.note
+            - kibana.alert.rule.setup
+            - kibana.alert.rule.references
+            - kibana.alert.rule.actions
+            - kibana.alert.rule.exceptions_list
+            - kibana.alert.rule.meta
+            - kibana.alert.rule.required_fields
+            - kibana.alert.rule.related_integrations
+            - kibana.alert.rule.investigation_fields
+            - kibana.alert.rule.parameters.note
+            - kibana.alert.rule.parameters.setup
+            - kibana.alert.rule.parameters.references
+            - kibana.alert.rule.parameters.exceptions_list
+            - kibana.alert.rule.parameters.meta
+            - kibana.alert.rule.parameters.required_fields
+            - kibana.alert.rule.parameters.related_integrations
+            - kibana.alert.rule.parameters.investigation_fields
+
+  - name: fail_alert_not_found
+    type: workflow.fail
+    if: 'steps.get_alert.output.hits.hits.size: "0"'
+    with:
+      message: >-
+        No alert found for alert_id={{ steps.set_context.output.alert_id }} in
+        space {{ workflow.spaceId | default: 'default' }}.
+
+  # Score the alert with the decision inference endpoint. Questions ask for a
+  # triage verdict, a malicious predicate, and a human-review score.
+  - name: score_alert
+    type: elasticsearch.request
+    with:
+      method: POST
+      path: "/_inference/decision/{{ consts.decision_inference_id }}"
+      body:
+        input: "{{ steps.get_alert.output.hits.hits[0]._source | json | truncate: 18000, '' }}"
+        task_settings:
+          questions:
+            verdict:
+              type: choice
+              instructions: >-
+                This is one security alert from a detection rule, stored as JSON:
+                the rule (name, description, query) and the event that raised it.
+                Read the rule to understand what it is meant to catch, then judge
+                the activity in the event. Choose the outcome a security analyst
+                would record.
+              choices:
+                true_positive: >-
+                  Malicious or unauthorized activity: an attack, a compromised
+                  account or host, malware, credential theft, data theft, or a
+                  real security policy violation. Someone must respond.
+                benign_true_positive: >-
+                  The activity the rule is meant to catch really happened, but it
+                  is legitimate or expected: done by the owner, an administrator,
+                  automation, a build or deployment system, a security tool, or
+                  approved testing.
+                false_positive: >-
+                  The alert should not have fired by the rule's own intent: the
+                  event does not show the behavior the rule describes (a harmless
+                  artefact, a software crash or noise that matched by accident, a
+                  wrong or missing field, the wrong data source).
+            malicious:
+              type: predicate
+              instructions: >-
+                The activity in this security alert is malicious and was carried
+                out by an attacker.
+            needs_review:
+              type: score
+              instructions: How much does this security alert need a human analyst to look at it?
+              levels:
+                - "No review needed: clearly harmless."
+                - "Low: probably harmless, a glance is enough."
+                - "Medium: could be either, needs a short investigation."
+                - "High: probably malicious, investigate now."
+                - "Critical: clearly malicious, start incident response."
+    on-failure:
+      retry:
+        max-attempts: 2
+        delay: 2s
+
+  - name: classify
+    type: data.set
+    with:
+      verdict: "{{ steps.score_alert.output.decision.answers.verdict.choice }}"
+      confidence: "{{ steps.score_alert.output.decision.answers.verdict.confidence }}"
+      malicious_probability: "{{ steps.score_alert.output.decision.answers.malicious.probability }}"
+      review_score: "{{ steps.score_alert.output.decision.answers.needs_review.score }}"
+      rule_name: "{{ steps.get_alert.output.hits.hits[0]._source['kibana.alert.rule.name'] | default: '' }}"
+      category: >-
+        {%- assign v = steps.score_alert.output.decision.answers.verdict -%}
+        {%- assign threshold = consts.confident_malicious_threshold | plus: 0 -%}
+        {%- assign cat = 'Likely benign' -%}
+        {%- if v.choice == 'true_positive' -%}{%- assign cat = 'Suspicious' -%}{%- endif -%}
+        {%- if v.choice == 'true_positive' and v.confidence > threshold -%}{%- assign cat = 'Confident malicious' -%}{%- endif -%}
+        {%- if v.confidence <= 0.5 -%}{%- assign cat = 'Unknown' -%}{%- endif -%}
+        {{- cat -}}
+      should_run_ad: >-
+        {%- assign v = steps.score_alert.output.decision.answers.verdict -%}
+        {%- assign threshold = consts.confident_malicious_threshold | plus: 0 -%}
+        {%- assign connector = consts.attack_discovery_connector_id | default: '' | strip -%}
+        {%- if steps.set_context.output.run_attack_discovery == 'true' and v.choice == 'true_positive' and v.confidence > threshold and connector != '' -%}true
+        {%- else -%}false{%- endif -%}
+
+  - name: fail_ad_connector_missing
+    type: workflow.fail
+    if: 'steps.set_context.output.run_attack_discovery: "true" AND steps.classify.output.category: "Confident malicious" AND consts.attack_discovery_connector_id: ""'
+    with:
+      message: >-
+        Attack Discovery is enabled and this alert is Confident malicious, but
+        consts.attack_discovery_connector_id is empty. Set the Attack Discovery
+        LLM connector ID, or set consts.enable_attack_discovery to false.
+
+  # Enrich only; never treat the decision score as confirmed compromise.
+  - name: generate_attack_discovery
+    type: security.attack-discovery.generate
+    timeout: 10m
+    if: 'steps.classify.output.should_run_ad: "true"'
+    with:
+      alerts:
+        - "{{ steps.set_context.output.alert_id }}"
+      api_config:
+        connector_id: "{{ consts.attack_discovery_connector_id }}"
+      size: 10
+      additional_context: >-
+        Jina Decision triage: category={{ steps.classify.output.category }},
+        verdict={{ steps.classify.output.verdict }},
+        confidence={{ steps.classify.output.confidence }},
+        malicious_probability={{ steps.classify.output.malicious_probability }},
+        review_score={{ steps.classify.output.review_score }}.
+        Prioritize investigation; do not treat this as confirmed compromise.
+
+  - name: summarize
+    type: console
+    with:
+      message: >-
+        jina-decision triage alert_id={{ steps.set_context.output.alert_id }}
+        rule={{ steps.classify.output.rule_name }}
+        verdict={{ steps.classify.output.verdict }}
+        confidence={{ steps.classify.output.confidence }}
+        category={{ steps.classify.output.category }}
+        malicious_probability={{ steps.classify.output.malicious_probability }}
+        review_score={{ steps.classify.output.review_score }}
+        should_run_ad={{ steps.classify.output.should_run_ad }}
+        ad_execution_uuid={{ steps.generate_attack_discovery.output.execution_uuid | default: '' }}
+        ad_discovery_count={{ steps.generate_attack_discovery.output.attack_discoveries.size | default: 0 }}
+        outcome=triaged
+
+  - name: result
+    type: workflow.output
+    with:
+      alert_id: "{{ steps.set_context.output.alert_id }}"
+      rule: "{{ steps.classify.output.rule_name }}"
+      verdict: "{{ steps.classify.output.verdict }}"
+      confidence: "{{ steps.classify.output.confidence }}"
+      category: "{{ steps.classify.output.category }}"
+      malicious_probability: "{{ steps.classify.output.malicious_probability }}"
+      review_score: "{{ steps.classify.output.review_score }}"
+      should_run_ad: "{{ steps.classify.output.should_run_ad }}"
+      ad_execution_uuid: "{{ steps.generate_attack_discovery.output.execution_uuid | default: '' }}"
+      ad_discovery_count: "{{ steps.generate_attack_discovery.output.attack_discoveries.size | default: 0 }}"
+      outcome: triaged
