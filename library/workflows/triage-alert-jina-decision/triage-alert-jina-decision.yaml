@@ -9,11 +9,12 @@ template-metadata:
     Confident malicious, Suspicious, Unknown, or Likely benign. When the
     category is Confident malicious (true_positive at or above the install
     confidence threshold) and Attack Discovery is enabled, optionally runs
-    Attack Discovery generate for that alert as enrichment. Does not close,
-    acknowledge, or remediate the alert. Alert or manual. Multi-alert batches
-    are rejected; configure rule actions for per-alert mode. Requires a
-    decision inference endpoint. Attack Discovery needs an LLM connector id
-    (the same connector you use in Attack Discovery settings).
+    Attack Discovery for that alert as enrichment (retrieve, generate,
+    validate, persist). Does not close, acknowledge, or remediate the alert.
+    Alert or manual. Multi-alert batches are rejected; configure rule actions
+    for per-alert mode. Requires a decision inference endpoint. Attack
+    Discovery needs an LLM connector id (the same connector you use in Attack
+    Discovery settings).
   solutions: [security]
   categories: [enrichment, detection]
   install:
@@ -41,18 +42,18 @@ template-metadata:
         label: "Run Attack Discovery on confident malicious"
         description: >-
           When true, Confident malicious alerts also trigger Attack Discovery
-          generate. Leave false to score only. Does not close or remediate.
+          (retrieve, generate, validate, persist). Leave false to score only.
+          Does not close or remediate.
         inputType: boolean
         required: true
         default: true
       - name: attack-discovery-connector-id
         label: "Attack Discovery LLM connector ID"
         description: >-
-          Kibana connector id used for Attack Discovery generate — the same
-          connector you select in Attack Discovery settings (for example an
-          Elastic Inference Service, OpenAI, Bedrock, or Gemini connector).
-          Needed when Attack Discovery is enabled; leave empty when scoring
-          only.
+          Kibana connector id used for Attack Discovery — the same connector
+          you select in Attack Discovery settings (for example an Elastic
+          Inference Service, OpenAI, Bedrock, or Gemini connector). Needed
+          when Attack Discovery is enabled; leave empty when scoring only.
         inputType: text
         required: false
         default: ""
@@ -61,8 +62,8 @@ name: Triage Alert with Jina Decision
 description: >-
   Score one security alert with Jina Decision v1. Classifies triage priority
   from verdict and confidence. When Confident malicious and Attack Discovery
-  is enabled, runs Attack Discovery generate for enrichment. Does not close
-  or remediate. Alert or manual; multi-alert batches are rejected.
+  is enabled, runs Attack Discovery for enrichment. Does not close or
+  remediate. Alert or manual; multi-alert batches are rejected.
 enabled: true
 tags:
   - security
@@ -98,8 +99,8 @@ triggers:
         default: true
         description: >-
           When true (and consts.enable_attack_discovery is true), Confident
-          malicious alerts also trigger Attack Discovery generate. Set false
-          to score only on this run.
+          malicious alerts also trigger Attack Discovery. Set false to score
+          only on this run.
 steps:
   # Resolve one alert id from the rule action payload or the manual input.
   - name: set_context
@@ -168,8 +169,16 @@ steps:
             - kibana.alert.case_ids
             - kibana.alert.status
             - signal.status
-            # Rule metadata that duplicates kibana.alert.rule.* or is unused
-            - kibana.alert.rule.parameters
+            # Keep kibana.alert.rule.parameters.query/filters/etc. for Decision;
+            # drop bulky nested copies that repeat kibana.alert.rule.*
+            - kibana.alert.rule.parameters.note
+            - kibana.alert.rule.parameters.setup
+            - kibana.alert.rule.parameters.references
+            - kibana.alert.rule.parameters.exceptions_list
+            - kibana.alert.rule.parameters.meta
+            - kibana.alert.rule.parameters.required_fields
+            - kibana.alert.rule.parameters.related_integrations
+            - kibana.alert.rule.parameters.investigation_fields
             - kibana.alert.rule.threat
             - kibana.alert.rule.tags
             - kibana.alert.rule.note
@@ -184,7 +193,7 @@ steps:
 
   - name: fail_alert_not_found
     type: workflow.fail
-    if: 'steps.get_alert.output.hits.hits.size: "0"'
+    if: "steps.get_alert.output.hits.total.value: 0"
     with:
       message: >-
         No alert found for alert_id={{ steps.set_context.output.alert_id }} in
@@ -279,17 +288,19 @@ steps:
         consts.attack_discovery_connector_id is empty. Set the Attack Discovery
         LLM connector ID, or set consts.enable_attack_discovery to false.
 
-  # Enrich only; never treat the decision score as confirmed compromise.
-  - name: generate_attack_discovery
-    type: security.attack-discovery.generate
+  # Full Attack Discovery pipeline for this alert id (retrieve → generate →
+  # validate → persist). generate alone expects anonymized alert text, not ids.
+  - name: run_attack_discovery
+    type: security.attack-discovery.run
     timeout: 10m
     if: 'steps.set_ad_gate.output.should_run_ad: "true"'
     with:
-      alerts:
-        - "{{ steps.set_context.output.alert_id }}"
-      api_config:
-        connector_id: "{{ consts.attack_discovery_connector_id }}"
+      connector_id: "{{ consts.attack_discovery_connector_id }}"
       size: 10
+      filter:
+        ids:
+          values:
+            - "{{ steps.set_context.output.alert_id }}"
       additional_context: >-
         Jina Decision triage: category={{ steps.classify.output.category }},
         verdict={{ steps.classify.output.verdict }},
@@ -310,8 +321,8 @@ steps:
         malicious_probability={{ steps.classify.output.malicious_probability }}
         review_score={{ steps.classify.output.review_score }}
         should_run_ad={{ steps.set_ad_gate.output.should_run_ad }}
-        ad_execution_uuid={{ steps.generate_attack_discovery.output.execution_uuid | default: '' }}
-        ad_discovery_count={{ steps.generate_attack_discovery.output.attack_discoveries.size | default: 0 }}
+        ad_execution_uuid={{ steps.run_attack_discovery.output.execution_uuid | default: '' }}
+        ad_discovery_count={{ steps.run_attack_discovery.output.discovery_count | default: 0 }}
         outcome=triaged
 
   - name: result
@@ -325,6 +336,6 @@ steps:
       malicious_probability: "{{ steps.classify.output.malicious_probability }}"
       review_score: "{{ steps.classify.output.review_score }}"
       should_run_ad: "{{ steps.set_ad_gate.output.should_run_ad }}"
-      ad_execution_uuid: "{{ steps.generate_attack_discovery.output.execution_uuid | default: '' }}"
-      ad_discovery_count: "{{ steps.generate_attack_discovery.output.attack_discoveries.size | default: 0 }}"
+      ad_execution_uuid: "{{ steps.run_attack_discovery.output.execution_uuid | default: '' }}"
+      ad_discovery_count: "{{ steps.run_attack_discovery.output.discovery_count | default: 0 }}"
       outcome: triaged
