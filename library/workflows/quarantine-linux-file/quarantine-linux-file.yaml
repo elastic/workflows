@@ -52,7 +52,7 @@ tags: [security, linux, elastic-defend, response, quarantine]
 settings:
   timeout: 15m
   concurrency:
-    key: "{{ workflow.id }}-{{ event.alerts[0].agent.id | default: event.alerts[0].elastic.agent.id | default: 'missing' }}-{{ event.alerts[0].file.hash.sha256 | default: event.alerts[0].kibana.alert.uuid | default: event.alerts[0]._id | default: 'missing' }}"
+    key: "{{ workflow.id }}-{{ event.alerts[0].agent.id | default: event.alerts[0].elastic.agent.id | default: 'missing' }}-{{ event.alerts[0].file.path | default: event.alerts[0].kibana.alert.uuid | default: event.alerts[0]._id | default: 'missing' }}"
     strategy: drop
     max: 1
 consts:
@@ -90,7 +90,7 @@ steps:
           {%- endfor -%}
         {%- endunless -%}
       {%- endunless -%}
-      {%- assign protected_paths = "/opt/Elastic/Endpoint,/var/lib/elastic-agent,/var/lib/elastic/Endpoint,/var/lib/elastic-workflow-quarantine" | split: "," -%}
+      {%- assign protected_paths = "/opt/Elastic/Agent,/opt/Elastic/Endpoint,/usr/bin/elastic-agent,/usr/share/elastic-agent,/etc/elastic-agent,/var/lib/elastic-agent,/var/log/elastic-agent,/var/lib/elastic/Endpoint,/var/log/elastic/Endpoint,/var/lib/elastic-workflow-quarantine" | split: "," -%}
       {%- for root in protected_paths -%}
         {%- assign prefix = root | append: "/" -%}
         {%- assign head = path | slice: 0, prefix.size -%}
@@ -157,7 +157,7 @@ steps:
                 /bin|/bin/*|/boot|/boot/*|/dev|/dev/*|/etc|/etc/*|/lib|/lib/*|/lib64|/lib64/*|/proc|/proc/*|/run|/run/*|/sbin|/sbin/*|/sys|/sys/*|/usr|/usr/*) exit 45;;
               esac
             fi
-            case "$p" in /opt/Elastic/Endpoint|/opt/Elastic/Endpoint/*|/var/lib/elastic-agent|/var/lib/elastic-agent/*|/var/lib/elastic/Endpoint|/var/lib/elastic/Endpoint/*|/var/lib/elastic-workflow-quarantine|/var/lib/elastic-workflow-quarantine/*) exit 45;; esac
+            case "$p" in /opt/Elastic/Agent|/opt/Elastic/Agent/*|/opt/Elastic/Endpoint|/opt/Elastic/Endpoint/*|/usr/bin/elastic-agent|/usr/share/elastic-agent|/usr/share/elastic-agent/*|/etc/elastic-agent|/etc/elastic-agent/*|/var/lib/elastic-agent|/var/lib/elastic-agent/*|/var/log/elastic-agent|/var/log/elastic-agent/*|/var/lib/elastic/Endpoint|/var/lib/elastic/Endpoint/*|/var/log/elastic/Endpoint|/var/log/elastic/Endpoint/*|/var/lib/elastic-workflow-quarantine|/var/lib/elastic-workflow-quarantine/*) exit 45;; esac
             [ -d /proc/self/fd ] && [ -f "$p" ] && [ ! -L "$p" ] || exit 43
             [ "$(readlink -f "$p")" = "$p" ] || exit 43
             exec 3<"$p" || exit 43
@@ -363,7 +363,14 @@ steps:
                 /bin|/bin/*|/boot|/boot/*|/dev|/dev/*|/etc|/etc/*|/lib|/lib/*|/lib64|/lib64/*|/proc|/proc/*|/run|/run/*|/sbin|/sbin/*|/sys|/sys/*|/usr|/usr/*) exit 45;;
               esac
             fi
-            case "$p" in /opt/Elastic/Endpoint|/opt/Elastic/Endpoint/*|/var/lib/elastic-agent|/var/lib/elastic-agent/*|/var/lib/elastic/Endpoint|/var/lib/elastic/Endpoint/*|/var/lib/elastic-workflow-quarantine|/var/lib/elastic-workflow-quarantine/*) exit 45;; esac
+            case "$p" in /opt/Elastic/Agent|/opt/Elastic/Agent/*|/opt/Elastic/Endpoint|/opt/Elastic/Endpoint/*|/usr/bin/elastic-agent|/usr/share/elastic-agent|/usr/share/elastic-agent/*|/etc/elastic-agent|/etc/elastic-agent/*|/var/lib/elastic-agent|/var/lib/elastic-agent/*|/var/log/elastic-agent|/var/log/elastic-agent/*|/var/lib/elastic/Endpoint|/var/lib/elastic/Endpoint/*|/var/log/elastic/Endpoint|/var/log/elastic/Endpoint/*|/var/lib/elastic-workflow-quarantine|/var/lib/elastic-workflow-quarantine/*) exit 45;; esac
+            parent=${p%/*}
+            base=${p##*/}
+            [ -n "$parent" ] || parent=/
+            [ -n "$base" ] || exit 42
+            CDPATH= cd -P "$parent" || exit 43
+            [ "$(pwd -P)" = "$parent" ] || exit 43
+            src="./$base"
             [ -d /var/lib ] && [ ! -L /var/lib ] && [ "$(readlink -f /var/lib)" = /var/lib ] || exit 50
             if [ ! -e "$q" ] && [ ! -L "$q" ]; then mkdir -m 700 -- "$q" || exit 50; fi
             [ -d "$q" ] && [ ! -L "$q" ] && [ "$(readlink -f "$q")" = "$q" ] || exit 50
@@ -372,17 +379,17 @@ steps:
             dest="$q/$expected.$run.quarantined"
             receipt="$dest.receipt"
             [ ! -e "$dest" ] && [ ! -L "$dest" ] && [ ! -e "$receipt" ] && [ ! -L "$receipt" ] || exit 51
-            [ -f "$p" ] && [ ! -L "$p" ] && [ "$(readlink -f "$p")" = "$p" ] || exit 43
-            exec 3<"$p" || exit 43
+            [ -f "$src" ] && [ ! -L "$src" ] && [ "$(readlink -f "$src")" = "$p" ] || exit 43
+            exec 3<"$src" || exit 43
             [ -f /proc/self/fd/3 ] && [ "$(readlink /proc/self/fd/3)" = "$p" ] || exit 43
             fmt='%h|%s|%u|%g|%a|%d|%i|%Y|%Z'
             before=$(stat -Lc "$fmt" /proc/self/fd/3) || exit 43
-            [ "$before" = "$identity" ] && [ "$(stat -c "$fmt" "$p")" = "$identity" ] || exit 46
+            [ "$before" = "$identity" ] && [ "$(stat -c "$fmt" "$src")" = "$identity" ] || exit 46
             sum=$(sha256sum /proc/self/fd/3 2>/dev/null) || exit 49
             [ "${sum%% *}" = "$expected" ] || exit 48
-            [ "$(stat -Lc "$fmt" /proc/self/fd/3)" = "$identity" ] && [ "$(stat -c "$fmt" "$p")" = "$identity" ] || exit 46
-            mv -- "$p" "$dest" || exit 52
-            [ ! -e "$p" ] && [ ! -L "$p" ] && [ -f "$dest" ] && [ ! -L "$dest" ] || exit 53
+            [ "$(stat -Lc "$fmt" /proc/self/fd/3)" = "$identity" ] && [ "$(stat -c "$fmt" "$src")" = "$identity" ] || exit 46
+            mv -- "$src" "$dest" || exit 52
+            [ ! -e "$src" ] && [ ! -L "$src" ] && [ -f "$dest" ] && [ ! -L "$dest" ] || exit 53
             chown 0:0 -- "$dest" && chmod 000 -- "$dest" || exit 54
             moved=$(sha256sum "$dest" 2>/dev/null) || exit 54
             [ "${moved%% *}" = "$expected" ] || exit 54
@@ -500,3 +507,9 @@ steps:
         preflight_action={{ variables.preflight_action_id }}
         get_file_action={{ variables.get_action_id }}
         quarantine_action={{ variables.quarantine_action_id }}
+
+  - name: fail_unverified
+    type: workflow.fail
+    if: 'steps.result.output.outcome: "failed" OR steps.result.output.outcome: "unknown"'
+    with:
+      message: "Linux file quarantine {{ steps.result.output.outcome }}: {{ steps.result.output.reason }}"
