@@ -144,8 +144,8 @@ steps:
         No alert to triage. Attach this workflow as a per-alert rule action, or
         run it manually with alert_id set to one security alert document id.
 
-  # Load the alert from the current space only. Large rule metadata is dropped
-  # so the decision request stays within the inference input limit.
+  # Load the alert from the current space only. Drop raw/duplicate fields so
+  # the decision request stays within the Jina Decision 8191-token input limit.
   - name: get_alert
     type: elasticsearch.request
     with:
@@ -159,10 +159,19 @@ steps:
               - "{{ steps.set_context.output.alert_id }}"
         _source:
           excludes:
+            # Raw / nested copies of fields already on the alert
+            - event.original
+            - kibana.alert.original_event
+            - kibana.alert.ancestors
+            # Workflow / status noise
             - kibana.alert.workflow_*
             - kibana.alert.case_ids
             - kibana.alert.status
             - signal.status
+            # Rule metadata that duplicates kibana.alert.rule.* or is unused
+            - kibana.alert.rule.parameters
+            - kibana.alert.rule.threat
+            - kibana.alert.rule.tags
             - kibana.alert.rule.note
             - kibana.alert.rule.setup
             - kibana.alert.rule.references
@@ -172,14 +181,6 @@ steps:
             - kibana.alert.rule.required_fields
             - kibana.alert.rule.related_integrations
             - kibana.alert.rule.investigation_fields
-            - kibana.alert.rule.parameters.note
-            - kibana.alert.rule.parameters.setup
-            - kibana.alert.rule.parameters.references
-            - kibana.alert.rule.parameters.exceptions_list
-            - kibana.alert.rule.parameters.meta
-            - kibana.alert.rule.parameters.required_fields
-            - kibana.alert.rule.parameters.related_integrations
-            - kibana.alert.rule.parameters.investigation_fields
 
   - name: fail_alert_not_found
     type: workflow.fail
