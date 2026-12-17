@@ -1,0 +1,947 @@
+template-metadata:
+  slug: block-linux-firewall
+  version: "1.0.0"
+  availability: ">=9.5.0"
+  name: Block IP on Linux Firewall
+  description: >-
+    Audit, block, unblock, or inspect one public IP address on Linux endpoints
+    through Elastic Defend Execute. Supports active firewalld, active UFW
+    (IPv4), standalone nftables, and iptables/ip6tables fallback. Manual runs
+    can target up to 25 agent IDs or every recently seen Linux endpoint after
+    approval. Enforcement is refused when selected hosts detect different
+    backends; inspect and run each backend group separately. Refuses ambiguous
+    or unsupported hosts and protected addresses. UFW rules persist; other
+    backend rules are runtime-only. Fleet-wide runs also require read access
+    to Endpoint metadata.
+  solutions: [security]
+  categories: [response]
+  install:
+    form:
+      - name: enable-enforce
+        label: Enforce Linux firewall changes
+        description: >-
+          DANGEROUS: when true, add or remove host firewall rules. A wrong block
+          can disconnect Elastic Agent or critical services. Leave false to
+          validate the target and detect the backend without changing it.
+        inputType: boolean
+        required: true
+        default: false
+      - name: protected-ips
+        label: Addresses that must never be blocked
+        description: >-
+          Comma-separated Fleet Server, Elasticsearch, Kibana, DNS, proxy, VPN
+          and other critical IPv4 or IPv6 addresses. Private, shared, loopback,
+          link-local, multicast and endpoint-local addresses are always refused.
+        inputType: text
+        required: false
+        default: ""
+
+name: Block IP on Linux Firewall
+description: >-
+  Run from one alert or manually to audit, block, unblock, or inspect one
+  public IPv4 or IPv6 address on Linux Elastic Defend endpoints. Supported
+  backends are an
+  active firewalld, an active UFW for IPv4, standalone nftables, and
+  iptables/ip6tables fallback, in that order. The workflow refuses hosts with
+  both firewalld and UFW active, UFW for IPv6, an unusable active manager, or no
+  supported backend. It never flushes customer rules or changes default
+  policies. It manages only tagged INPUT and OUTPUT rules; FORWARD traffic,
+  routed containers and VMs are not covered. UFW changes persist through
+  reboot. firewalld direct, nftables and iptables changes are runtime-only and
+  may disappear after reload or reboot. New and existing connections may be
+  interrupted. Domains and CIDR ranges are not supported. Manual runs accept
+  up to 25 comma-separated agent IDs, or `all` to target recently seen Linux
+  endpoints after mandatory approval. `status` is read-only and lists
+  workflow-owned firewall state. Leave `enable_enforce` false until audit
+  results and `protected_ips` have been checked for the selected environment.
+  A multi-endpoint enforcement run requires every selected endpoint to detect
+  the same backend; use status results and separate runs for a mixed fleet.
+enabled: true
+tags: [security, linux, elastic-defend, response, firewall]
+
+triggers:
+  - type: alert
+  - type: manual
+    inputs:
+      - name: action
+        type: string
+        required: true
+        default: block
+        description: >-
+          block, unblock, or status. status is read-only and lists
+          workflow-owned rules. Alert-triggered runs always block.
+      - name: ip_address
+        type: string
+        required: false
+        default: ""
+        description: >-
+          One IPv4 or IPv6 address. Leave empty on an alert run to use the
+          first non-local source.ip or destination.ip.
+      - name: agent_ids
+        type: string
+        required: false
+        default: ""
+        description: >-
+          One or up to 25 comma-separated Linux Elastic Agent IDs, or all for
+          every recently seen Linux endpoint after mandatory approval. Leave
+          empty on an alert run to use agent.id or elastic.agent.id.
+
+settings:
+  timeout: 30m
+  concurrency:
+    key: "{{ workflow.id }}"
+    strategy: queue
+    max: 1
+
+consts:
+  enable_enforce: __install__.enable-enforce
+  protected_ips: "__install__.protected-ips"
+  execute_timeout_seconds: 120
+  max_agents: 25
+  # Execute response actions accept at most 250 endpoint IDs.
+  max_fleet_agents: 250
+  fleet_seen_within_days: 30
+  endpoint_metadata_index: metrics-endpoint.metadata_current_*
+  # The probe embeds both forms. Their combined bound keeps the probe and
+  # backend-specific mutation commands safely below 8192 characters.
+  max_protected_command_chars: 3500
+
+steps:
+  # Manual values override alert fields. An alert run always blocks and must
+  # carry exactly one alert.
+  - name: context
+    type: data.parseJson
+    source: |
+      {%- assign alerts = event.alerts | default: empty -%}
+      {%- assign count = alerts.size | default: 0 -%}
+      {%- assign a = alerts | first -%}
+      {%- assign manual_ip = inputs.ip_address | default: "" | strip | downcase -%}
+      {%- assign manual_agents = inputs.agent_ids | default: "" | strip | downcase | replace: " ", "" -%}
+      {%- assign action = inputs.action | default: "block" | strip | downcase -%}
+      {%- if count > 0 -%}{%- assign action = "block" -%}{%- endif -%}
+      {%- assign target = manual_ip -%}
+      {%- if target == "" -%}
+        {%- assign host_list = a.host.ip | join: "," | downcase | replace: " ", "" -%}
+        {%- assign host_hay = "," | append: host_list | append: "," -%}
+        {%- assign sources = a.source.ip | join: "," | downcase | replace: " ", "" | split: "," -%}
+        {%- assign destinations = a.destination.ip | join: "," | downcase | replace: " ", "" | split: "," -%}
+        {%- assign candidates = sources | concat: destinations -%}
+        {%- for candidate in candidates -%}
+          {%- assign candidate = candidate | strip -%}
+          {%- assign needle = "," | append: candidate | append: "," -%}
+          {%- if target == "" and candidate != "" -%}
+            {%- unless host_hay contains needle -%}{%- assign target = candidate -%}{%- endunless -%}
+          {%- endif -%}
+        {%- endfor -%}
+      {%- endif -%}
+      {%- assign alert_agent = a.agent.id | default: a.elastic.agent.id | default: "" | append: "" | strip | downcase -%}
+      {%- assign agents = manual_agents | default: alert_agent -%}
+      {%- assign scope = "listed" -%}
+      {%- if agents == "all" -%}{%- assign scope = "all" -%}{%- endif -%}
+      {%- assign alert_id = a.kibana.alert.uuid | default: a._id | default: "" | append: "" -%}
+      {%- assign os = a.host.os.type | default: "" | downcase | append: "" -%}
+      {"alert_count":{{ count }},"action":{{ action | json }},"target":{{ target | json }},
+       "agents":{{ agents | json }},"scope":{{ scope | json }},"alert_id":{{ alert_id | json }},"os":{{ os | json }},
+       "host":{{ a.host.name | default: a.host.id | default: "" | json }}}
+
+  - name: normalize
+    type: data.set
+    with:
+      action: "{{ steps.context.output.action | strip | downcase }}"
+      target: "{{ steps.context.output.target | strip | downcase }}"
+      agents: "{{ steps.context.output.agents | strip | downcase | replace: ' ', '' }}"
+      ip_non_digits: "{% assign v = steps.context.output.target | default: '' | strip | downcase %}{{ v | remove: '0' | remove: '1' | remove: '2' | remove: '3' | remove: '4' | remove: '5' | remove: '6' | remove: '7' | remove: '8' | remove: '9' | remove: '.' }}"
+      ip_invalid_chars: "{% assign v = steps.context.output.target | default: '' | strip | downcase %}{{ v | remove: '0' | remove: '1' | remove: '2' | remove: '3' | remove: '4' | remove: '5' | remove: '6' | remove: '7' | remove: '8' | remove: '9' | remove: 'a' | remove: 'b' | remove: 'c' | remove: 'd' | remove: 'e' | remove: 'f' | remove: '.' | remove: ':' }}"
+      agent_invalid_chars: "{% assign v = steps.context.output.agents | default: '' | strip | downcase %}{% if v != 'all' %}{{ v | remove: '0' | remove: '1' | remove: '2' | remove: '3' | remove: '4' | remove: '5' | remove: '6' | remove: '7' | remove: '8' | remove: '9' | remove: 'a' | remove: 'b' | remove: 'c' | remove: 'd' | remove: 'e' | remove: 'f' | remove: '-' | remove: ',' }}{% endif %}"
+
+  # Expand IPv6 to one spelling so protected addresses compare reliably.
+  - name: canonicalize
+    type: data.parseJson
+    source: |
+      {%- assign ip = steps.normalize.output.target -%}
+      {%- assign protected_list = consts.protected_ips | default: "" | downcase | replace: " ", "" | strip | split: "," -%}
+      {%- assign items = ip | split: "," | concat: protected_list -%}
+      {%- assign canon_ip = "" -%}
+      {%- assign canon_protected = "," -%}
+      {%- for v in items -%}
+        {%- assign c = v -%}
+        {%- if v contains ":" -%}
+          {%- assign parts = v | split: ":" -%}
+          {%- assign n = 0 -%}
+          {%- for g in parts -%}{%- if g != "" -%}{%- assign n = n | plus: 1 -%}{%- endif -%}{%- endfor -%}
+          {%- assign missing = 8 | minus: n -%}
+          {%- assign zeros = "" -%}
+          {%- if missing >= 1 -%}{%- assign zeros = zeros | append: ":0000" -%}{%- endif -%}
+          {%- if missing >= 2 -%}{%- assign zeros = zeros | append: ":0000" -%}{%- endif -%}
+          {%- if missing >= 3 -%}{%- assign zeros = zeros | append: ":0000" -%}{%- endif -%}
+          {%- if missing >= 4 -%}{%- assign zeros = zeros | append: ":0000" -%}{%- endif -%}
+          {%- if missing >= 5 -%}{%- assign zeros = zeros | append: ":0000" -%}{%- endif -%}
+          {%- if missing >= 6 -%}{%- assign zeros = zeros | append: ":0000" -%}{%- endif -%}
+          {%- if missing >= 7 -%}{%- assign zeros = zeros | append: ":0000" -%}{%- endif -%}
+          {%- assign c = "" -%}
+          {%- assign filled = false -%}
+          {%- for g in parts -%}
+            {%- if g == "" -%}
+              {%- unless filled -%}{%- assign c = c | append: zeros -%}{%- assign filled = true -%}{%- endunless -%}
+            {%- else -%}
+              {%- assign g4 = "000" | append: g | slice: -4, 4 -%}
+              {%- assign c = c | append: ":" | append: g4 -%}
+            {%- endif -%}
+          {%- endfor -%}
+          {%- unless filled -%}{%- assign c = c | append: zeros -%}{%- endunless -%}
+          {%- assign c = c | remove_first: ":" -%}
+        {%- endif -%}
+        {%- if forloop.first and ip != "" -%}{%- assign canon_ip = c -%}
+        {%- elsif c != "" -%}{%- assign canon_protected = canon_protected | append: c | append: "," -%}{%- endif -%}
+      {%- endfor -%}
+      {"ip":{{ canon_ip | json }},"protected":{{ canon_protected | json }}}
+
+  # Validate one public unicast address and one endpoint. Unblock is allowed
+  # for a protected address because removing an owned block is restorative.
+  - name: decision
+    type: data.parseJson
+    source: |
+      {%- assign raw = steps.normalize.output.target -%}
+      {%- assign action = steps.normalize.output.action -%}
+      {%- assign agents = steps.normalize.output.agents -%}
+      {%- assign scope = steps.context.output.scope -%}
+      {%- assign agent_parts = agents | split: "," -%}
+      {%- assign agent_count = agent_parts.size -%}
+      {%- assign agents_edge = agents | slice: 0, 1 -%}
+      {%- assign agents_tail = agents | slice: -1, 1 -%}
+      {%- assign count = steps.context.output.alert_count | plus: 0 -%}
+      {%- assign octets = raw | split: "." -%}
+      {%- assign o0 = octets[0] | plus: 0 -%}
+      {%- assign o1 = octets[1] | plus: 0 -%}
+      {%- assign o2 = octets[2] | plus: 0 -%}
+      {%- assign o3 = octets[3] | plus: 0 -%}
+      {%- assign lead_zero = false -%}
+      {%- for o in octets -%}{%- assign o_head = o | slice: 0, 1 -%}{%- if o.size > 1 and o_head == "0" -%}{%- assign lead_zero = true -%}{%- endif -%}{%- endfor -%}
+      {%- assign ipv4 = false -%}
+      {%- if raw != "" and steps.normalize.output.ip_non_digits == "" and lead_zero == false and octets.size == 4 and octets[0] != blank and octets[1] != blank and octets[2] != blank and octets[3] != blank and o0 >= 0 and o0 <= 255 and o1 >= 0 and o1 <= 255 and o2 >= 0 and o2 <= 255 and o3 >= 0 and o3 <= 255 -%}{%- assign ipv4 = true -%}{%- endif -%}
+      {%- assign ipv6 = false -%}
+      {%- assign raw_has_dot = false -%}{%- if raw contains "." -%}{%- assign raw_has_dot = true -%}{%- endif -%}
+      {%- if raw != "" and raw contains ":" and raw_has_dot == false and steps.normalize.output.ip_invalid_chars == "" and raw.size <= 39 -%}
+        {%- assign no_double = raw | remove: "::" -%}
+        {%- assign doubles = raw.size | minus: no_double.size -%}
+        {%- assign parts = raw | split: ":" -%}
+        {%- assign groups = 0 -%}
+        {%- assign long = false -%}
+        {%- for g in parts -%}{%- if g != "" -%}{%- assign groups = groups | plus: 1 -%}{%- if g.size > 4 -%}{%- assign long = true -%}{%- endif -%}{%- endif -%}{%- endfor -%}
+        {%- assign edge_ok = true -%}
+        {%- assign raw_head = raw | slice: 0, 1 -%}{%- assign raw_head2 = raw | slice: 0, 2 -%}
+        {%- assign raw_tail = raw | slice: -1, 1 -%}{%- assign raw_tail2 = raw | slice: -2, 2 -%}
+        {%- if raw_head == ":" and raw_head2 != "::" -%}{%- assign edge_ok = false -%}{%- endif -%}
+        {%- if raw_tail == ":" and raw_tail2 != "::" -%}{%- assign edge_ok = false -%}{%- endif -%}
+        {%- assign has_triple = false -%}{%- if raw contains ":::" -%}{%- assign has_triple = true -%}{%- endif -%}
+        {%- if edge_ok and long == false and has_triple == false -%}
+          {%- if doubles == 0 and groups == 8 -%}{%- assign ipv6 = true -%}{%- endif -%}
+          {%- if doubles == 2 and groups <= 7 -%}{%- assign ipv6 = true -%}{%- endif -%}
+        {%- endif -%}
+      {%- endif -%}
+      {%- assign canonical = steps.canonicalize.output.ip -%}
+      {%- assign reserved = false -%}
+      {%- if ipv4 -%}
+        {%- if o0 == 0 or o0 == 10 or o0 == 127 or o0 >= 224 -%}{%- assign reserved = true -%}{%- endif -%}
+        {%- if o0 == 169 and o1 == 254 -%}{%- assign reserved = true -%}{%- endif -%}
+        {%- if o0 == 192 and o1 == 168 -%}{%- assign reserved = true -%}{%- endif -%}
+        {%- if o0 == 172 and o1 >= 16 and o1 <= 31 -%}{%- assign reserved = true -%}{%- endif -%}
+        {%- if o0 == 100 and o1 >= 64 and o1 <= 127 -%}{%- assign reserved = true -%}{%- endif -%}
+      {%- elsif ipv6 -%}
+        {%- assign p2 = canonical | slice: 0, 2 -%}
+        {%- assign p3 = canonical | slice: 0, 3 -%}
+        {%- assign head = canonical | slice: 0, 30 -%}
+        {%- assign local3 = "fe8,fe9,fea,feb,fec,fed,fee,fef" | split: "," -%}
+        {%- if head == "0000:0000:0000:0000:0000:0000:" or head == "0000:0000:0000:0000:0000:ffff:" -%}{%- assign reserved = true -%}{%- endif -%}
+        {%- if local3 contains p3 or p2 == "fc" or p2 == "fd" or p2 == "ff" -%}{%- assign reserved = true -%}{%- endif -%}
+      {%- endif -%}
+      {%- assign listed = false -%}
+      {%- assign needle = "," | append: canonical | append: "," -%}
+      {%- if canonical != "" and steps.canonicalize.output.protected contains needle -%}{%- assign listed = true -%}{%- endif -%}
+      {%- assign protected = consts.protected_ips | default: "" | downcase | replace: " ", "" | strip -%}
+      {%- assign protected_bad = protected | remove: "0" | remove: "1" | remove: "2" | remove: "3" | remove: "4" | remove: "5" | remove: "6" | remove: "7" | remove: "8" | remove: "9" | remove: "a" | remove: "b" | remove: "c" | remove: "d" | remove: "e" | remove: "f" | remove: "." | remove: ":" | remove: "," -%}
+      {%- assign protected_head = protected | slice: 0, 1 -%}{%- assign protected_tail = protected | slice: -1, 1 -%}
+      {%- if protected contains ",," or protected_head == "," or protected_tail == "," -%}{%- assign protected_bad = "x" -%}{%- endif -%}
+      {%- assign protected_command_size = protected.size | plus: steps.canonicalize.output.protected.size -%}
+      {%- if protected_command_size > consts.max_protected_command_chars -%}{%- assign protected_bad = "too_long" -%}{%- endif -%}
+      {%- assign ready = true -%}
+      {%- assign reason = "" -%}
+      {%- if count > 1 -%}{%- assign ready = false -%}{%- assign reason = "This workflow requires one alert per run; configure per-alert rule actions." -%}
+      {%- elsif count == 1 and steps.context.output.os != "linux" -%}{%- assign ready = false -%}{%- assign reason = "Only Linux endpoint alerts are supported." -%}
+      {%- elsif action != "block" and action != "unblock" and action != "status" -%}{%- assign ready = false -%}{%- assign reason = "action must be block, unblock, or status." -%}
+      {%- elsif action != "status" and raw == "" -%}{%- assign ready = false -%}{%- assign reason = "Provide one IP address or use an alert carrying source.ip or destination.ip." -%}
+      {%- elsif action != "status" and ipv4 == false and ipv6 == false -%}{%- assign ready = false -%}{%- assign reason = "The target must be one IPv4 or IPv6 address, not a domain, URL, port, CIDR or range." -%}
+      {%- elsif agents == "" or steps.normalize.output.agent_invalid_chars != "" or agents contains ",," or agents_edge == "," or agents_tail == "," -%}{%- assign ready = false -%}{%- assign reason = "Provide valid comma-separated Elastic Agent IDs, or all." -%}
+      {%- elsif scope != "all" and agent_count > consts.max_agents -%}{%- assign ready = false -%}{%- assign reason = "Too many agent IDs; the maximum is " | append: consts.max_agents | append: "." -%}
+      {%- elsif protected_bad == "too_long" -%}{%- assign ready = false -%}{%- assign reason = "consts.protected_ips is too long for the Execute response action command." -%}
+      {%- elsif protected_bad != "" -%}{%- assign ready = false -%}{%- assign reason = "consts.protected_ips must contain comma-separated IPv4 or IPv6 addresses." -%}
+      {%- elsif action == "block" and reserved -%}{%- assign ready = false -%}{%- assign reason = "Refusing to block a private, shared, loopback, link-local or multicast address." -%}
+      {%- elsif action == "block" and listed -%}{%- assign ready = false -%}{%- assign reason = "Refusing to block an address in consts.protected_ips." -%}
+      {%- endif -%}
+      {"ready":{{ ready }},"reason":{{ reason | json }},"action":{{ action | json }},
+       "ip":{{ canonical | json }},"family":{% if ipv6 %}6{% else %}4{% endif %},
+       "agents":{{ agents | json }},"scope":{{ scope | json }},"agent_count":{{ agent_count }}}
+
+  # `all` discovers recently seen Linux endpoints. Explicit IDs avoid the
+  # metadata dependency and are validated by the endpoint-side Linux probe.
+  - name: find_fleet_endpoints
+    type: elasticsearch.esql.query
+    if: 'steps.decision.output.ready: true AND steps.decision.output.scope: "all"'
+    on-failure: { continue: true }
+    with:
+      query: |
+        FROM {{ consts.endpoint_metadata_index }}
+        | WHERE (TO_LOWER(host.os.family) == "linux" OR TO_LOWER(host.os.name) LIKE "linux*")
+          AND @timestamp >= NOW() - {{ consts.fleet_seen_within_days }} days
+        | STATS host_name = MAX(host.name), last_seen = MAX(@timestamp) BY agent.id
+        | SORT last_seen DESC
+        | KEEP agent.id, host_name, last_seen
+        | LIMIT {{ consts.max_fleet_agents | plus: 1 }}
+
+  - name: plan_targets
+    type: data.parseJson
+    source: |
+      {%- assign scope = steps.decision.output.scope -%}
+      {%- assign ids = "" -%}
+      {%- assign targets = "" -%}
+      {%- assign names = "" -%}
+      {%- assign count = 0 -%}
+      {%- assign reason = steps.decision.output.reason -%}
+      {%- if steps.decision.output.ready -%}
+        {%- if scope == "all" -%}
+          {%- assign col_id = -1 -%}{%- assign col_name = -1 -%}
+          {%- for c in steps.find_fleet_endpoints.output.columns -%}
+            {%- if c.name == "agent.id" -%}{%- assign col_id = forloop.index0 -%}{%- endif -%}
+            {%- if c.name == "host_name" -%}{%- assign col_name = forloop.index0 -%}{%- endif -%}
+          {%- endfor -%}
+          {%- for row in steps.find_fleet_endpoints.output.values -%}
+            {%- assign id = row[col_id] | default: "" | append: "" | downcase | strip -%}
+            {%- assign name = row[col_name] | default: id | append: "" | strip -%}
+            {%- if id != "" and count < consts.max_fleet_agents -%}
+              {%- if count > 0 -%}{%- assign ids = ids | append: "," -%}{%- assign targets = targets | append: "," -%}{%- assign names = names | append: ", " -%}{%- endif -%}
+              {%- capture q -%}{{ id | json }}{%- endcapture -%}
+              {%- assign ids = ids | append: q -%}
+              {%- capture target -%}{"agent_id":{{ id | json }},"host_name":{{ name | json }}}{%- endcapture -%}
+              {%- assign targets = targets | append: target -%}
+              {%- assign names = names | append: name -%}
+              {%- assign count = count | plus: 1 -%}
+            {%- endif -%}
+          {%- endfor -%}
+          {%- if steps.find_fleet_endpoints.error -%}{%- assign reason = "Could not read Linux Endpoint metadata: " | append: steps.find_fleet_endpoints.error.message -%}
+          {%- elsif steps.find_fleet_endpoints.output.values.size > consts.max_fleet_agents -%}{%- assign reason = "More than " | append: consts.max_fleet_agents | append: " recently seen Linux endpoints matched." -%}
+          {%- elsif count == 0 -%}{%- assign reason = "No recently seen Linux Elastic Defend endpoints matched." -%}
+          {%- else -%}{%- assign reason = "" -%}{%- endif -%}
+        {%- else -%}
+          {%- assign requested = steps.decision.output.agents | split: "," -%}
+          {%- for id in requested -%}
+            {%- assign id = id | strip -%}
+            {%- if id != "" -%}
+              {%- if count > 0 -%}{%- assign ids = ids | append: "," -%}{%- assign targets = targets | append: "," -%}{%- assign names = names | append: ", " -%}{%- endif -%}
+              {%- capture q -%}{{ id | json }}{%- endcapture -%}
+              {%- assign ids = ids | append: q -%}
+              {%- capture target -%}{"agent_id":{{ id | json }},"host_name":{{ id | json }}}{%- endcapture -%}
+              {%- assign targets = targets | append: target -%}
+              {%- assign names = names | append: id -%}
+              {%- assign count = count | plus: 1 -%}
+            {%- endif -%}
+          {%- endfor -%}
+          {%- if count > 0 -%}{%- assign reason = "" -%}{%- endif -%}
+        {%- endif -%}
+      {%- endif -%}
+      {"ready":{% if reason == "" and count > 0 %}true{% else %}false{% endif %},
+       "reason":{{ reason | json }},"count":{{ count }},"agent_ids":[{{ ids }}],
+       "targets":[{{ targets }}],"host_names":{{ names | json }},
+       "needs_approval":{% if scope == "all" %}true{% else %}false{% endif %}}
+
+  - name: targets
+    type: console
+    with:
+      message: >-
+        Linux firewall action={{ steps.decision.output.action }}
+        target={{ steps.decision.output.ip | default: "all workflow-owned rules" }}
+        endpoints={{ steps.plan_targets.output.count }}{% if steps.plan_targets.output.count <= 50 %}:
+        {{ steps.plan_targets.output.host_names }}{% endif %}.
+        {% if steps.plan_targets.output.ready != true %}Not submitted:
+        {{ steps.plan_targets.output.reason }}{% endif %}
+
+  - name: approve_fleet_action
+    type: waitForApproval
+    if: 'steps.plan_targets.output.ready: true AND steps.plan_targets.output.needs_approval: true'
+    timeout: 15m
+    on-failure: { continue: true }
+    with:
+      message: |
+        Run Linux firewall action `{{ steps.decision.output.action }}`{% if steps.decision.output.action != "status" %} for `{{ steps.decision.output.ip }}`{% endif %} on {{ steps.plan_targets.output.count }} recently seen Linux endpoint(s)?
+        Each endpoint detects its own backend. Supported backends are active firewalld, active UFW for IPv4, standalone nftables, and iptables/ip6tables fallback.
+        UFW rules persist; all other managed rules are runtime-only. INPUT and OUTPUT are covered; FORWARD traffic is not.
+      approveLabel: "Run on every Linux endpoint"
+      rejectLabel: "Do not run"
+
+  - name: decide_submit
+    type: data.set
+    with:
+      submit: >-
+        {%- if steps.plan_targets.output.ready != true -%}false
+        {%- elsif steps.plan_targets.output.needs_approval != true -%}true
+        {%- elsif steps.approve_fleet_action.error -%}false
+        {%- elsif steps.approve_fleet_action.output.response.approved == true -%}true
+        {%- else -%}false{%- endif -%}
+
+  - name: init_detect
+    type: data.set
+    with:
+      detect_action_id: ""
+      detect_done: false
+
+  # Probe the endpoint without changing firewall state. Active managers take
+  # precedence; an unusable active manager is never bypassed.
+  - name: submit_detect
+    type: kibana.request
+    if: 'steps.decide_submit.output.submit: "true"'
+    on-failure: { continue: true }
+    with:
+      method: POST
+      path: /api/endpoint/action/execute
+      use_server_info: true
+      headers: { kbn-xsrf: "true" }
+      body:
+        agent_type: endpoint
+        endpoint_ids: "${{ steps.plan_targets.output.agent_ids }}"
+        comment: "Audit Linux firewall backend for {{ steps.decision.output.action }} {{ steps.decision.output.ip }} on {{ steps.plan_targets.output.count }} endpoint(s)"
+        parameters:
+          timeout: 90
+          command: |
+            export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
+            IP='{{ steps.decision.output.ip }}'
+            ACTION='{{ steps.decision.output.action }}'
+            FAMILY='{{ steps.decision.output.family }}'
+            PROTECTED='{{ steps.canonicalize.output.protected }}'
+            PROTECTED_RAW='{{ consts.protected_ips | downcase | replace: " ", "" | strip }}'
+            [ "$(id -u)" = 0 ] || exit 40
+            [ "$(uname -s)" = Linux ] || exit 41
+            command -v ip >/dev/null 2>&1 || exit 42
+            cn() { printf '%s\n' "$1" | awk '{s=tolower($0)} s!~/:/{exit} s~/[^0-9a-f:]/{exit} {d=index(s,"::");l=s;r="";if(d){if(index(substr(s,d+1),"::"))exit;l=substr(s,1,d-1);r=substr(s,d+2)}nl=l==""?0:split(l,a,":");nr=r==""?0:split(r,b,":");if(d?nl+nr>7:nl!=8)exit;o="";for(i=1;i<=8;i++){g=i<=nl?a[i]:i>8-nr?b[i-8+nr]:"0";if(g==""||length(g)>4)exit;o=o (i>1?":":"") substr("000" g,length(g))}print o}'; }
+            valid_ip() { case "$1" in *:*) [ -n "$(cn "$1")" ];; *) printf '%s\n' "$1" | awk -F. 'NF!=4{exit 1}{for(i=1;i<=4;i++)if($i!~/^[0-9]+$/||$i+0>255||(length($i)>1&&substr($i,1,1)=="0"))exit 1}';; esac; }
+            if [ -n "$PROTECTED_RAW" ]; then
+              oldifs=$IFS
+              IFS=,
+              set -f
+              set -- $PROTECTED_RAW
+              IFS=$oldifs
+              for protected_ip in "$@"; do valid_ip "$protected_ip" || exit 50; done
+            fi
+            if [ "$ACTION" = block ]; then
+              case "$IP" in 0.*|10.*|127.*|169.254.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*|100.6[4-9].*|100.[7-9][0-9].*|100.1[01][0-9].*|100.12[0-7].*|22[4-9].*|2[3-5][0-9].*|0000:0000:0000:0000:0000:0000:*|0000:0000:0000:0000:0000:ffff:*|fe[89a-f]*|f[cdf]*) exit 43;; esac
+              case "$PROTECTED" in *,"$IP",*) exit 44;; esac
+              [ -z "$(ip -o address show to "$IP" 2>/dev/null)" ] || exit 45
+            fi
+            fw=0
+            uf=0
+            if command -v firewall-cmd >/dev/null 2>&1 && [ "$(firewall-cmd --state 2>/dev/null)" = running ]; then fw=1; fi
+            if command -v ufw >/dev/null 2>&1; then
+              us=$(ufw status 2>/dev/null) || exit 46
+              printf '%s\n' "$us" | grep -Eq '^Status:[[:space:]]+active$' && uf=1
+            fi
+            [ "$fw" = 1 ] && [ "$uf" = 1 ] && exit 47
+            BACKEND=
+            PERSISTENCE=runtime
+            if [ "$fw" = 1 ]; then
+              firewall-cmd --direct --get-all-rules >/dev/null 2>&1 || exit 48
+              BACKEND=firewalld
+            elif [ "$uf" = 1 ]; then
+              [ "$ACTION" = status ] || [ "$FAMILY" = 4 ] || exit 48
+              BACKEND=ufw
+              PERSISTENCE=persistent
+            elif command -v nft >/dev/null 2>&1 && nft list ruleset >/dev/null 2>&1; then
+              BACKEND=nftables
+            elif [ "$ACTION" = status ] && { { command -v iptables >/dev/null 2>&1 && iptables -w 5 -S >/dev/null 2>&1; } || { command -v ip6tables >/dev/null 2>&1 && ip6tables -w 5 -S >/dev/null 2>&1; }; }; then
+              BACKEND=iptables
+            elif { [ "$ACTION" = status ] || [ "$FAMILY" = 4 ]; } && command -v iptables >/dev/null 2>&1 && iptables -w 5 -S >/dev/null 2>&1; then
+              BACKEND=iptables
+            elif [ "$FAMILY" = 6 ] && command -v ip6tables >/dev/null 2>&1 && ip6tables -w 5 -S >/dev/null 2>&1; then
+              BACKEND=iptables
+            else
+              exit 49
+            fi
+            echo "BACKEND|$BACKEND|$FAMILY|$PERSISTENCE"
+            if [ "$ACTION" = status ]; then
+              case "$BACKEND" in
+                firewalld) x=$(firewall-cmd --direct --get-all-rules 2>/dev/null) || exit 48; printf '%s\n' "$x" | grep 'elastic-wf-ipblock-v1-' | sed -n '1,100p' || true ;;
+                ufw) x=$(ufw status numbered 2>/dev/null) || exit 46; printf '%s\n' "$x" | grep 'elastic-wf-ipblock-v1-' | sed -n '1,100p' || true ;;
+                nftables) x=$(nft list table inet elastic_wf_ipblock 2>/dev/null) || { nft list ruleset >/dev/null 2>&1 || exit 48; x=; }; printf '%s\n' "$x" | sed -n '1,100p' ;;
+                iptables)
+                  x=; ok=0
+                  if command -v iptables >/dev/null 2>&1; then y=$(iptables -w 5 -S 2>/dev/null) || exit 48; x=$y; ok=1; fi
+                  if command -v ip6tables >/dev/null 2>&1; then y=$(ip6tables -w 5 -S 2>/dev/null) || exit 48; x="$x $y"; ok=1; fi
+                  [ "$ok" = 1 ] || exit 48
+                  printf '%s\n' "$x" | grep 'elastic-wf-ipblock-v1-' | sed -n '1,100p' || true
+                  ;;
+              esac
+            fi
+
+  - name: remember_detect
+    type: data.set
+    with:
+      detect_action_id: "{{ steps.submit_detect.output.data.id | default: steps.submit_detect.output.id | default: '' }}"
+      detect_submitted: "{% assign id = steps.submit_detect.output.data.id | default: steps.submit_detect.output.id | default: '' %}{% if id != blank %}true{% else %}false{% endif %}"
+
+  - name: poll_detect
+    type: while
+    condition: 'steps.remember_detect.output.detect_submitted: "true" AND not variables.detect_done: true'
+    max-iterations: { limit: 24, on-limit: continue }
+    steps:
+      - name: wait_detect
+        type: wait
+        if: 'steps.remember_detect.output.detect_submitted: "true"'
+        with: { duration: 5s }
+      - name: fetch_detect
+        type: kibana.request
+        if: 'steps.remember_detect.output.detect_submitted: "true"'
+        on-failure: { continue: true }
+        with:
+          method: GET
+          path: "/api/endpoint/action/{{ variables.detect_action_id | url_encode }}"
+          use_server_info: true
+      - name: mark_detect
+        type: data.set
+        if: 'steps.remember_detect.output.detect_submitted: "true"'
+        with:
+          detect_done: "{% if steps.fetch_detect.output.data.id == variables.detect_action_id and steps.fetch_detect.output.data.isCompleted %}true{% else %}false{% endif %}"
+
+  - name: detect
+    type: data.parseJson
+    source: |
+      {%- assign d = steps.fetch_detect.output.data -%}
+      {%- assign supported = 0 -%}{%- assign failed = 0 -%}{%- assign pending = 0 -%}
+      {%- assign results = "" -%}{%- assign backends = "" -%}{%- assign supported_ids = "" -%}
+      {%- for t in steps.plan_targets.output.targets -%}
+        {%- assign eid = t.agent_id -%}
+        {%- assign st = d.agentState[eid] -%}
+        {%- assign out = d.outputs[eid].content -%}
+        {%- assign code = out.shell_code | default: "" | append: "" | strip -%}
+        {%- assign lines = out.stdout | default: "" | append: "" | newline_to_br | split: "<br />" -%}
+        {%- assign header = lines | first | default: "" | append: "" | strip -%}
+        {%- assign parts = header | split: "|" -%}
+        {%- assign backend = parts[1] | default: "" -%}
+        {%- assign persistence = parts[3] | default: "" -%}
+        {%- assign state = "failed" -%}{%- assign status = "Malformed or unsuccessful backend probe" -%}
+        {%- if steps.submit_detect.error -%}{%- assign status = steps.submit_detect.error.message | default: "Backend probe submission failed" | strip_newlines | truncate: 240 -%}
+        {%- elsif variables.detect_action_id == blank -%}{%- assign status = "Backend probe returned no action ID" -%}
+        {%- elsif st.isCompleted != true -%}{%- assign state = "pending" -%}{%- assign status = "Endpoint is offline or the backend probe is still pending" -%}
+        {%- elsif out.stdout_truncated != false -%}{%- assign status = "Backend probe output was truncated" -%}
+        {%- elsif code == "40" -%}{%- assign status = "Elastic Defend Execute is not running as root" -%}
+        {%- elsif code == "41" -%}{%- assign status = "The endpoint is not Linux" -%}
+        {%- elsif code == "42" -%}{%- assign status = "The required ip utility is unavailable" -%}
+        {%- elsif code == "43" or code == "44" or code == "45" -%}{%- assign status = "Endpoint refused a reserved, protected or local address" -%}
+        {%- elsif code == "46" -%}{%- assign status = "UFW is installed but its status could not be inspected" -%}
+        {%- elsif code == "47" -%}{%- assign status = "Both firewalld and UFW are active; configuration is ambiguous" -%}
+        {%- elsif code == "48" -%}{%- assign status = "The active firewall manager cannot safely apply this address family" -%}
+        {%- elsif code == "49" -%}{%- assign status = "No supported firewall backend is available" -%}
+        {%- elsif code == "50" -%}{%- assign status = "consts.protected_ips contains an invalid address" -%}
+        {%- elsif st.wasSuccessful and code == "0" and parts.size == 4 and parts[0] == "BACKEND" -%}
+          {%- assign state = "supported" -%}{%- assign status = "Verified" -%}
+        {%- endif -%}
+        {%- assign details = lines | join: " " | remove_first: header | strip | truncate: 2000 -%}
+        {%- if steps.decision.output.action == "status" and state == "supported" -%}
+          {%- if details == "" -%}{%- assign details = "No workflow-owned rules found" -%}{%- endif -%}
+          {%- assign status = details -%}
+        {%- endif -%}
+        {%- if state == "supported" -%}{%- assign supported = supported | plus: 1 -%}
+          {%- capture q -%}{{ eid | json }}{%- endcapture -%}
+          {%- if supported_ids != "" -%}{%- assign supported_ids = supported_ids | append: "," -%}{%- endif -%}
+          {%- assign supported_ids = supported_ids | append: q -%}
+          {%- unless backends contains backend -%}{%- if backends != "" -%}{%- assign backends = backends | append: "," -%}{%- endif -%}{%- assign backends = backends | append: backend -%}{%- endunless -%}
+        {%- elsif state == "pending" -%}{%- assign pending = pending | plus: 1 -%}
+        {%- else -%}{%- assign failed = failed | plus: 1 -%}{%- endif -%}
+        {%- capture item -%}{"agent_id":{{ eid | json }},"host_name":{{ t.host_name | json }},"state":{{ state | json }},"status":{{ status | json }},"backend":{{ backend | json }},"persistence":{{ persistence | json }}}{%- endcapture -%}
+        {%- if results != "" -%}{%- assign results = results | append: "," -%}{%- endif -%}
+        {%- assign results = results | append: item -%}
+      {%- endfor -%}
+      {"supported":{{ supported }},"failed":{{ failed }},"pending":{{ pending }},
+       "backends":{{ backends | json }},"agent_ids":[{{ supported_ids }}],
+       "results":[{{ results }}]}
+
+  - name: warning
+    type: console
+    if: 'steps.detect.output.supported > 0'
+    with:
+      message: >-
+        WARNING Linux firewall backends={{ steps.detect.output.backends }}.
+        Supported backends: active firewalld, active UFW for IPv4, standalone
+        nftables, and iptables/ip6tables fallback. UFW rules persist; all other
+        rules are runtime-only. Only host INPUT and OUTPUT are covered. New and
+        existing connections may be interrupted. FORWARD traffic, routed
+        containers and VMs are not covered.
+
+  # Render only the selected adapter, keeping the Execute command bounded.
+  - name: build_command
+    type: data.set
+    with:
+      command: |
+        export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
+        IP='{{ steps.decision.output.ip }}'
+        ACTION='{{ steps.decision.output.action }}'
+        FAMILY='{{ steps.decision.output.family }}'
+        EXPECTED='{{ steps.detect.output.backends }}'
+        PROTECTED='{{ steps.canonicalize.output.protected }}'
+        C=elastic-wf-ipblock-v1
+        CIN=$C-in
+        COUT=$C-out
+        [ "$(id -u)" = 0 ] || exit 40
+        [ "$(uname -s)" = Linux ] || exit 41
+        command -v ip >/dev/null 2>&1 || exit 64
+        if [ "$ACTION" = block ]; then
+          case "$IP" in 0.*|10.*|127.*|169.254.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*|100.6[4-9].*|100.[7-9][0-9].*|100.1[01][0-9].*|100.12[0-7].*|22[4-9].*|2[3-5][0-9].*|0000:0000:0000:0000:0000:0000:*|0000:0000:0000:0000:0000:ffff:*|fe[89a-f]*|f[cdf]*) exit 64;; esac
+          case "$PROTECTED" in *,"$IP",*) exit 64;; esac
+          [ -z "$(ip -o address show to "$IP" 2>/dev/null)" ] || exit 64
+        fi
+        changed=no
+        fw=0
+        uf=0
+        if command -v firewall-cmd >/dev/null 2>&1 && [ "$(firewall-cmd --state 2>/dev/null)" = running ]; then fw=1; fi
+        if command -v ufw >/dev/null 2>&1; then
+          us=$(ufw status 2>/dev/null) || exit 60
+          printf '%s\n' "$us" | grep -Eq '^Status:[[:space:]]+active$' && uf=1
+        fi
+        [ "$fw" = 1 ] && [ "$uf" = 1 ] && exit 60
+        if [ "$fw" = 1 ]; then BACKEND=firewalld
+        elif [ "$uf" = 1 ]; then [ "$FAMILY" = 4 ] || exit 60; BACKEND=ufw
+        elif command -v nft >/dev/null 2>&1 && nft list ruleset >/dev/null 2>&1; then BACKEND=nftables
+        elif [ "$FAMILY" = 6 ] && command -v ip6tables >/dev/null 2>&1 && ip6tables -w 5 -S >/dev/null 2>&1; then BACKEND=iptables
+        elif [ "$FAMILY" = 4 ] && command -v iptables >/dev/null 2>&1 && iptables -w 5 -S >/dev/null 2>&1; then BACKEND=iptables
+        else exit 60
+        fi
+        [ "$BACKEND" = "$EXPECTED" ] || exit 60
+        {%- assign expected = steps.detect.output.backends %}
+        {%- if expected == "firewalld" %}
+        firewall-cmd --direct --get-all-rules >/dev/null 2>&1 || exit 60
+        [ "$FAMILY" = 6 ] && FAM=ipv6 || FAM=ipv4
+        P=-30000
+        fr() { op=$1; c=$2; a=$3; m=$4; firewall-cmd --direct --"$op"-rule "$FAM" filter "$c" "$P" "$a" "$IP" -m comment --comment "$m" -j DROP; }
+        fq() { fr query "$@"; }
+        hi=0; ho=0
+        fq INPUT -s "$CIN" >/dev/null 2>&1; r=$?; [ "$r" -le 1 ] || exit 60; [ "$r" = 0 ] && hi=1
+        fq OUTPUT -d "$COUT" >/dev/null 2>&1; r=$?; [ "$r" -le 1 ] || exit 60; [ "$r" = 0 ] && ho=1
+        rmi=0; rmo=0
+        restore_fw() { ok=1; [ "$rmi" = 0 ] || fr add INPUT -s "$CIN" >/dev/null || ok=0; [ "$rmo" = 0 ] || fr add OUTPUT -d "$COUT" >/dev/null || ok=0; [ "$ok" = 1 ]; }
+        if [ "$ACTION" = block ]; then
+          input_direct=$(firewall-cmd --direct --get-rules "$FAM" filter INPUT 2>/dev/null) || exit 60
+          output_direct=$(firewall-cmd --direct --get-rules "$FAM" filter OUTPUT 2>/dev/null) || exit 60
+          printf '%s\n' "$input_direct" | awk -v p="$P" -v t="$CIN" 'NF&&$1+0<=p&&!(NF==9&&$1==p&&$2=="-s"&&$4=="-m"&&$5=="comment"&&$6=="--comment"&&$7==t&&$8=="-j"&&$9=="DROP"){exit 1}' || exit 63
+          printf '%s\n' "$output_direct" | awk -v p="$P" -v t="$COUT" 'NF&&$1+0<=p&&!(NF==9&&$1==p&&$2=="-d"&&$4=="-m"&&$5=="comment"&&$6=="--comment"&&$7==t&&$8=="-j"&&$9=="DROP"){exit 1}' || exit 63
+          ai=0; ao=0
+          if [ "$hi" = 0 ]; then fr add INPUT -s "$CIN" >/dev/null || exit 61; ai=1; changed=yes; fi
+          if [ "$ho" = 0 ]; then fr add OUTPUT -d "$COUT" >/dev/null || { [ "$ai" = 0 ] || fr remove INPUT -s "$CIN" >/dev/null || exit 65; exit 61; }; ao=1; changed=yes; fi
+          fq INPUT -s "$CIN" >/dev/null 2>&1; qi=$?; fq OUTPUT -d "$COUT" >/dev/null 2>&1; qo=$?
+          if [ "$qi" -gt 1 ] || [ "$qo" -gt 1 ]; then ok=1; [ "$ai" = 0 ] || fr remove INPUT -s "$CIN" >/dev/null || ok=0; [ "$ao" = 0 ] || fr remove OUTPUT -d "$COUT" >/dev/null || ok=0; [ "$ok" = 1 ] || exit 65; exit 60; fi
+          if [ "$qi" != 0 ] || [ "$qo" != 0 ]; then ok=1; [ "$ai" = 0 ] || fr remove INPUT -s "$CIN" >/dev/null || ok=0; [ "$ao" = 0 ] || fr remove OUTPUT -d "$COUT" >/dev/null || ok=0; [ "$ok" = 1 ] || exit 65; exit 62; fi
+          verified=present
+        else
+          if [ "$hi" = 1 ]; then fr remove INPUT -s "$CIN" >/dev/null || exit 61; rmi=1; changed=yes; fi
+          if [ "$ho" = 1 ]; then fr remove OUTPUT -d "$COUT" >/dev/null || { restore_fw || exit 65; exit 61; }; rmo=1; changed=yes; fi
+          fq INPUT -s "$CIN" >/dev/null 2>&1; qi=$?; fq OUTPUT -d "$COUT" >/dev/null 2>&1; qo=$?
+          if [ "$qi" -gt 1 ] || [ "$qo" -gt 1 ]; then restore_fw || exit 65; exit 60; fi
+          if [ "$qi" = 0 ] || [ "$qo" = 0 ]; then restore_fw || exit 65; exit 62; fi
+          verified=absent
+        fi
+        {%- elsif expected == "ufw" %}
+        owned() { u=$(LC_ALL=C ufw status numbered 2>/dev/null) || return 2; printf '%s\n' "$u" | grep -E -- "# $1$" | awk -v ip="$IP" '{for(i=1;i<=NF;i++)if($i==ip){print;next}}' || true; }
+        present() { x=$(owned "$1") || return 2; [ -n "$x" ]; }
+        check_owned() {
+          x=$(owned "$1") || return 2
+          n=$(printf '%s\n' "$x" | awk 'NF{n++} END{print n+0}')
+          [ "$n" -le 1 ] || return 1
+          [ "$n" = 0 ] && return 0
+          printf '%s\n' "$x" | awk -v ip="$IP" '{for(i=1;i<=NF;i++)if($i==ip)f=1} END{exit !f}' || return 1
+          if [ "$2" = out ]; then
+            printf '%s\n' "$x" | grep -E ' DENY OUT ' >/dev/null 2>&1
+          else
+            printf '%s\n' "$x" | grep -E ' DENY( IN)? ' >/dev/null 2>&1 && ! printf '%s\n' "$x" | grep -F ' DENY OUT ' >/dev/null 2>&1
+          fi
+        }
+        check_owned "$CIN" in; r=$?; [ "$r" != 2 ] || exit 60; [ "$r" = 0 ] || exit 63
+        check_owned "$COUT" out; r=$?; [ "$r" != 2 ] || exit 60; [ "$r" = 0 ] || exit 63
+        del_ufw() { x=$(owned "$1") || return 2; n=$(printf '%s\n' "$x" | awk '{sub(/^.*\[[[:space:]]*/,"");sub(/\].*$/,"");if($0~/^[0-9]+$/)print}'); [ -z "$n" ] || ufw --force delete "$n" >/dev/null; }
+        add_in() { ufw prepend deny in from "$IP" to any comment "$CIN" >/dev/null; }
+        add_out() { ufw prepend deny out from any to "$IP" comment "$COUT" >/dev/null; }
+        undo_in() { ufw --force delete deny in from "$IP" to any comment "$CIN" >/dev/null; }
+        undo_out() { ufw --force delete deny out from any to "$IP" comment "$COUT" >/dev/null; }
+        hi=0; ho=0
+        present "$CIN"; r=$?; [ "$r" != 2 ] || exit 60; [ "$r" = 0 ] && hi=1
+        present "$COUT"; r=$?; [ "$r" != 2 ] || exit 60; [ "$r" = 0 ] && ho=1
+        rmi=0; rmo=0
+        restore_ufw() { ok=1; [ "$rmi" = 0 ] || add_in || ok=0; [ "$rmo" = 0 ] || add_out || ok=0; [ "$ok" = 1 ]; }
+        if [ "$ACTION" = block ]; then
+          ai=0; ao=0
+          if [ "$hi" = 0 ]; then add_in || exit 61; ai=1; changed=yes; fi
+          if [ "$ho" = 0 ]; then add_out || { [ "$ai" = 0 ] || undo_in || exit 65; exit 61; }; ao=1; changed=yes; fi
+          check_owned "$CIN" in; ci=$?; present "$CIN"; pi=$?; check_owned "$COUT" out; co=$?; present "$COUT"; po=$?
+          if [ "$ci" = 2 ] || [ "$pi" = 2 ] || [ "$co" = 2 ] || [ "$po" = 2 ]; then ok=1; [ "$ao" = 0 ] || undo_out || ok=0; [ "$ai" = 0 ] || undo_in || ok=0; [ "$ok" = 1 ] || exit 65; exit 60; fi
+          if [ "$ci" != 0 ] || [ "$pi" != 0 ] || [ "$co" != 0 ] || [ "$po" != 0 ]; then ok=1; [ "$ao" = 0 ] || undo_out || ok=0; [ "$ai" = 0 ] || undo_in || ok=0; [ "$ok" = 1 ] || exit 65; exit 62; fi
+          verified=present
+        else
+          if [ "$ho" = 1 ]; then del_ufw "$COUT"; r=$?; [ "$r" != 2 ] || exit 60; [ "$r" = 0 ] || exit 61; rmo=1; changed=yes; fi
+          if [ "$hi" = 1 ]; then del_ufw "$CIN"; r=$?; [ "$r" != 2 ] || { restore_ufw || exit 65; exit 60; }; [ "$r" = 0 ] || { restore_ufw || exit 65; exit 61; }; rmi=1; changed=yes; fi
+          present "$CIN"; qi=$?; present "$COUT"; qo=$?
+          if [ "$qi" = 2 ] || [ "$qo" = 2 ]; then restore_ufw || exit 65; exit 60; fi
+          if [ "$qi" = 0 ] || [ "$qo" = 0 ]; then restore_ufw || exit 65; exit 62; fi
+          verified=absent
+        fi
+        {%- elsif expected == "nftables" %}
+        T=elastic_wf_ipblock
+        S=blocked_v4
+        [ "$FAMILY" = 6 ] && S=blocked_v6
+        if ! nft list table inet "$T" >/dev/null 2>&1; then
+          nft list ruleset >/dev/null 2>&1 || exit 60
+          if [ "$ACTION" = unblock ]; then
+            echo "OK|$ACTION|nftables|$FAMILY|no|absent"
+            exit 0
+          fi
+          nft -f - <<NFT || exit 61
+        add table inet $T { comment "$C"; }
+        add set inet $T blocked_v4 { type ipv4_addr; comment "$C"; }
+        add set inet $T blocked_v6 { type ipv6_addr; comment "$C"; }
+        add chain inet $T block_input { type filter hook input priority -10; policy accept; comment "$C"; }
+        add chain inet $T block_output { type filter hook output priority -10; policy accept; comment "$C"; }
+        add rule inet $T block_input ip saddr @blocked_v4 counter drop comment "$CIN"
+        add rule inet $T block_input ip6 saddr @blocked_v6 counter drop comment "$CIN"
+        add rule inet $T block_output ip daddr @blocked_v4 counter drop comment "$COUT"
+        add rule inet $T block_output ip6 daddr @blocked_v6 counter drop comment "$COUT"
+        NFT
+          changed=yes
+        fi
+        ck() { printf '%s\n' "$1" | grep "$2" "$3" >/dev/null || exit 63; }
+        r=$(nft list table inet "$T" 2>/dev/null) || exit 63
+        ck "$r" -F "comment \"$C\""
+        i=$(nft list chain inet "$T" block_input 2>/dev/null) || exit 63
+        o=$(nft list chain inet "$T" block_output 2>/dev/null) || exit 63
+        ck "$i" -E 'type filter hook input priority (filter )?- ?10; policy accept;'
+        ck "$o" -E 'type filter hook output priority (filter )?- ?10; policy accept;'
+        s=$(nft list set inet "$T" "$S" 2>/dev/null) || exit 63
+        if [ "$FAMILY" = 4 ]; then
+          ck "$s" -F 'type ipv4_addr'
+          ck "$i" -E "ip saddr @blocked_v4 .* drop comment \"$CIN\""
+          ck "$o" -E "ip daddr @blocked_v4 .* drop comment \"$COUT\""
+        else
+          ck "$s" -F 'type ipv6_addr'
+          ck "$i" -E "ip6 saddr @blocked_v6 .* drop comment \"$CIN\""
+          ck "$o" -E "ip6 daddr @blocked_v6 .* drop comment \"$COUT\""
+        fi
+        ne() { nft "$1 element inet $T $S { $IP }"; }
+        ng() { e=$(ne get 2>&1); r=$?; [ "$r" = 0 ] && return 0; printf '%s\n' "$e" | grep -F 'No such file or directory' >/dev/null && return 1; return 2; }
+        ng >/dev/null 2>&1; r=$?; [ "$r" -le 1 ] || exit 60; hi=0; [ "$r" = 0 ] && hi=1
+        if [ "$ACTION" = block ]; then
+          added=0
+          if [ "$hi" = 0 ]; then ne add || exit 61; added=1; changed=yes; fi
+          ng >/dev/null 2>&1; r=$?
+          if [ "$r" = 2 ]; then [ "$added" = 0 ] || ne delete || exit 65; exit 60; fi
+          if [ "$r" != 0 ]; then [ "$added" = 0 ] || ne delete || exit 65; exit 62; fi
+          verified=present
+        else
+          if [ "$hi" = 1 ]; then ne delete || exit 61; changed=yes; fi
+          ng >/dev/null 2>&1; r=$?
+          if [ "$r" = 2 ]; then [ "$hi" = 0 ] || ne add || exit 65; exit 60; fi
+          if [ "$r" = 0 ]; then [ "$hi" = 0 ] || ne add || exit 65; exit 62; fi
+          verified=absent
+        fi
+        {%- elsif expected == "iptables" %}
+        [ "$FAMILY" = 6 ] && XT=ip6tables || XT=iptables
+        xc() { "$XT" -w 5 -C "$1" "$2" "$IP" -m comment --comment "$3" -j DROP; }
+        xq() { xc "$@"; }
+        xm() { op=$1; c=$2; a=$3; m=$4; [ "$op" = I ] && pos=1 || pos=; "$XT" -w 5 -"$op" "$c" $pos "$a" "$IP" -m comment --comment "$m" -j DROP; }
+        hi=0; ho=0
+        xq INPUT -s "$CIN" >/dev/null 2>&1; r=$?; [ "$r" -le 1 ] || exit 60; [ "$r" = 0 ] && hi=1
+        xq OUTPUT -d "$COUT" >/dev/null 2>&1; r=$?; [ "$r" -le 1 ] || exit 60; [ "$r" = 0 ] && ho=1
+        rmi=0; rmo=0
+        restore_xt() { ok=1; [ "$rmi" = 0 ] || xm I INPUT -s "$CIN" || ok=0; [ "$rmo" = 0 ] || xm I OUTPUT -d "$COUT" || ok=0; [ "$ok" = 1 ]; }
+        if [ "$ACTION" = block ]; then
+          ai=0; ao=0
+          if [ "$hi" = 0 ]; then xm I INPUT -s "$CIN" || exit 61; ai=1; changed=yes; fi
+          if [ "$ho" = 0 ]; then xm I OUTPUT -d "$COUT" || { [ "$ai" = 0 ] || xm D INPUT -s "$CIN" || exit 65; exit 61; }; ao=1; changed=yes; fi
+          xq INPUT -s "$CIN" >/dev/null 2>&1; qi=$?; xq OUTPUT -d "$COUT" >/dev/null 2>&1; qo=$?
+          if [ "$qi" -gt 1 ] || [ "$qo" -gt 1 ]; then ok=1; [ "$ai" = 0 ] || xm D INPUT -s "$CIN" || ok=0; [ "$ao" = 0 ] || xm D OUTPUT -d "$COUT" || ok=0; [ "$ok" = 1 ] || exit 65; exit 60; fi
+          if [ "$qi" != 0 ] || [ "$qo" != 0 ]; then ok=1; [ "$ai" = 0 ] || xm D INPUT -s "$CIN" || ok=0; [ "$ao" = 0 ] || xm D OUTPUT -d "$COUT" || ok=0; [ "$ok" = 1 ] || exit 65; exit 62; fi
+          verified=present
+        else
+          if [ "$hi" = 1 ]; then xm D INPUT -s "$CIN" || exit 61; rmi=1; changed=yes; fi
+          if [ "$ho" = 1 ]; then xm D OUTPUT -d "$COUT" || { restore_xt || exit 65; exit 61; }; rmo=1; changed=yes; fi
+          xq INPUT -s "$CIN" >/dev/null 2>&1; qi=$?; xq OUTPUT -d "$COUT" >/dev/null 2>&1; qo=$?
+          if [ "$qi" -gt 1 ] || [ "$qo" -gt 1 ]; then restore_xt || exit 65; exit 60; fi
+          if [ "$qi" = 0 ] || [ "$qo" = 0 ]; then restore_xt || exit 65; exit 62; fi
+          verified=absent
+        fi
+        {%- else %}
+        exit 60
+        {%- endif %}
+        echo "OK|$ACTION|$BACKEND|$FAMILY|$changed|$verified"
+
+  - name: command_ready
+    type: data.set
+    with:
+      size: "{{ steps.build_command.output.command | size }}"
+      size_ok: "{% assign n = steps.build_command.output.command | size %}{% if n <= 8192 %}true{% else %}false{% endif %}"
+      backend_stable: "{% assign b = steps.detect.output.backends | default: '' %}{% if b != '' and b contains ',' %}false{% elsif b != '' %}true{% else %}false{% endif %}"
+      ready: "{% assign n = steps.build_command.output.command | size %}{% assign b = steps.detect.output.backends | default: '' %}{% if n <= 8192 and b != '' %}{% unless b contains ',' %}true{% else %}false{% endunless %}{% else %}false{% endif %}"
+
+  - name: init_mutation
+    type: data.set
+    with:
+      mutation_action_id: ""
+      mutation_done: false
+
+  - name: submit_mutation
+    type: kibana.request
+    if: 'consts.enable_enforce: true AND not steps.decision.output.action: "status" AND steps.detect.output.supported > 0 AND steps.detect.output.failed: 0 AND steps.detect.output.pending: 0 AND steps.command_ready.output.ready: "true"'
+    on-failure: { continue: true }
+    with:
+      method: POST
+      path: /api/endpoint/action/execute
+      use_server_info: true
+      headers: { kbn-xsrf: "true" }
+      body:
+        agent_type: endpoint
+        endpoint_ids: "${{ steps.detect.output.agent_ids }}"
+        comment: "Linux firewall {{ steps.decision.output.action }} {{ steps.decision.output.ip }} on {{ steps.detect.output.supported }} supported endpoint(s)"
+        parameters:
+          timeout: "${{ consts.execute_timeout_seconds }}"
+          command: "{{ steps.build_command.output.command }}"
+
+  - name: remember_mutation
+    type: data.set
+    with:
+      mutation_action_id: "{{ steps.submit_mutation.output.data.id | default: steps.submit_mutation.output.id | default: '' }}"
+      mutation_submitted: "{% assign id = steps.submit_mutation.output.data.id | default: steps.submit_mutation.output.id | default: '' %}{% if id != blank %}true{% else %}false{% endif %}"
+
+  - name: poll_mutation
+    type: while
+    condition: 'steps.remember_mutation.output.mutation_submitted: "true" AND not variables.mutation_done: true'
+    max-iterations: { limit: 30, on-limit: continue }
+    steps:
+      - name: wait_mutation
+        type: wait
+        if: 'steps.remember_mutation.output.mutation_submitted: "true"'
+        with: { duration: 5s }
+      - name: fetch_mutation
+        type: kibana.request
+        if: 'steps.remember_mutation.output.mutation_submitted: "true"'
+        on-failure: { continue: true }
+        with:
+          method: GET
+          path: "/api/endpoint/action/{{ variables.mutation_action_id | url_encode }}"
+          use_server_info: true
+      - name: mark_mutation
+        type: data.set
+        if: 'steps.remember_mutation.output.mutation_submitted: "true"'
+        with:
+          mutation_done: "{% if steps.fetch_mutation.output.data.id == variables.mutation_action_id and steps.fetch_mutation.output.data.isCompleted %}true{% else %}false{% endif %}"
+
+  - name: mutation
+    type: data.parseJson
+    source: |
+      {%- assign d = steps.fetch_mutation.output.data -%}
+      {%- assign requested = false -%}
+      {%- if consts.enable_enforce and steps.decision.output.action != "status" and steps.detect.output.supported > 0 and steps.detect.output.failed == 0 and steps.detect.output.pending == 0 and steps.command_ready.output.ready == "true" -%}{%- assign requested = true -%}{%- endif -%}
+      {%- assign family = steps.decision.output.family | append: "" -%}
+      {%- assign verified = 0 -%}{%- assign unchanged = 0 -%}{%- assign failed = 0 -%}{%- assign pending = 0 -%}{%- assign results = "" -%}
+      {%- for probe in steps.detect.output.results -%}
+        {%- if probe.state == "supported" -%}
+          {%- assign eid = probe.agent_id -%}{%- assign st = d.agentState[eid] -%}{%- assign out = d.outputs[eid].content -%}
+          {%- assign code = out.shell_code | default: "" | append: "" | strip -%}
+          {%- assign lines = out.stdout | default: "" | append: "" | newline_to_br | split: "<br />" -%}
+          {%- assign reply = lines | first | default: "" | append: "" | strip -%}
+          {%- assign parts = reply | split: "|" -%}
+          {%- assign state = "failed" -%}{%- assign status = "Firewall Execute action failed" -%}{%- assign changed = "" -%}
+          {%- if requested == false -%}{%- assign state = "not_requested" -%}{%- assign status = "Not required" -%}
+          {%- elsif steps.submit_mutation.error -%}{%- assign status = steps.submit_mutation.error.message | default: "Firewall action submission failed" | strip_newlines | truncate: 240 -%}
+          {%- elsif variables.mutation_action_id == blank -%}{%- assign status = "Firewall action returned no action ID" -%}
+          {%- elsif st.isCompleted != true -%}{%- assign state = "pending" -%}{%- assign status = "Endpoint is offline or the firewall action is still pending" -%}
+          {%- elsif out.stdout_truncated != false -%}{%- assign status = "Firewall action output was truncated" -%}
+          {%- elsif code == "60" -%}{%- assign status = "Firewall backend changed or became unavailable after audit" -%}
+          {%- elsif code == "61" -%}{%- assign status = "Firewall backend rejected the requested change" -%}
+          {%- elsif code == "62" -%}{%- assign status = "Firewall rule verification failed" -%}
+          {%- elsif code == "63" -%}{%- assign status = "Owned firewall state is ambiguous or malformed" -%}
+          {%- elsif code == "64" -%}{%- assign status = "Target became reserved, protected or endpoint-local before mutation" -%}
+          {%- elsif code == "65" -%}{%- assign status = "Firewall change failed and the previous state could not be fully restored" -%}
+          {%- elsif st.wasSuccessful != true or code != "0" -%}{%- assign status = "Firewall Execute action failed" -%}
+          {%- elsif parts.size != 6 or parts[0] != "OK" or parts[1] != steps.decision.output.action or parts[2] != probe.backend or parts[3] != family -%}{%- assign status = "Malformed firewall verification receipt" -%}
+          {%- elsif steps.decision.output.action == "block" and parts[5] != "present" -%}{%- assign status = "Firewall block was not verified present" -%}
+          {%- elsif steps.decision.output.action == "unblock" and parts[5] != "absent" -%}{%- assign status = "Firewall unblock was not verified absent" -%}
+          {%- else -%}{%- assign state = "verified" -%}{%- assign status = "Verified" -%}{%- assign changed = parts[4] -%}
+          {%- endif -%}
+          {%- if state == "verified" -%}{%- assign verified = verified | plus: 1 -%}{%- if changed == "no" -%}{%- assign unchanged = unchanged | plus: 1 -%}{%- endif -%}
+          {%- elsif state == "pending" -%}{%- assign pending = pending | plus: 1 -%}
+          {%- elsif state == "failed" -%}{%- assign failed = failed | plus: 1 -%}{%- endif -%}
+          {%- capture item -%}{"agent_id":{{ eid | json }},"host_name":{{ probe.host_name | json }},"state":{{ state | json }},"status":{{ status | json }},"backend":{{ probe.backend | json }},"changed":{{ changed | json }}}{%- endcapture -%}
+          {%- if results != "" -%}{%- assign results = results | append: "," -%}{%- endif -%}{%- assign results = results | append: item -%}
+        {%- endif -%}
+      {%- endfor -%}
+      {"requested":{{ requested }},"verified":{{ verified }},"unchanged":{{ unchanged }},
+       "failed":{{ failed }},"pending":{{ pending }},"results":[{{ results }}]}
+
+  - name: result
+    type: data.parseJson
+    source: |
+      {%- assign outcome = "skipped" -%}
+      {%- assign reason = steps.plan_targets.output.reason | default: steps.decision.output.reason -%}
+      {%- if steps.plan_targets.output.ready != true -%}
+      {%- elsif steps.decide_submit.output.submit != "true" -%}{%- assign reason = "Fleet-wide action was not approved" -%}
+      {%- elsif steps.detect.output.pending > 0 -%}{%- assign outcome = "unknown" -%}{%- assign reason = steps.detect.output.pending | append: " endpoint probe(s) are pending" -%}
+      {%- elsif steps.detect.output.failed > 0 -%}{%- assign outcome = "failed" -%}{%- assign reason = steps.detect.output.failed | append: " endpoint probe(s) failed" -%}
+      {%- elsif steps.decision.output.action == "status" -%}{%- assign outcome = "inspected" -%}{%- assign reason = "Workflow-owned firewall state inspected" -%}
+      {%- elsif consts.enable_enforce != true -%}{%- assign outcome = "audited" -%}{%- assign reason = "Supported backends detected; enforcement is disabled" -%}
+      {%- elsif steps.command_ready.output.backend_stable != "true" -%}{%- assign outcome = "failed" -%}{%- assign reason = "Enforcement requires one detected backend per run; use status results to run each backend group separately" -%}
+      {%- elsif steps.command_ready.output.size_ok != "true" -%}{%- assign outcome = "failed" -%}{%- assign reason = "The endpoint command exceeds the Execute response action limit; shorten protected_ips" -%}
+      {%- elsif steps.mutation.output.pending > 0 -%}{%- assign outcome = "unknown" -%}{%- assign reason = steps.mutation.output.pending | append: " firewall action(s) are pending" -%}
+      {%- elsif steps.mutation.output.failed > 0 -%}{%- assign outcome = "failed" -%}{%- assign reason = steps.mutation.output.failed | append: " firewall action(s) failed" -%}
+      {%- elsif steps.mutation.output.verified == steps.detect.output.supported -%}
+        {%- assign outcome = "verified" -%}{%- assign reason = "Firewall state verified on every supported endpoint" -%}
+      {%- else -%}{%- assign outcome = "failed" -%}{%- assign reason = "Not every supported endpoint returned a verified result" -%}
+      {%- endif -%}
+      {"outcome":{{ outcome | json }},"reason":{{ reason | json }}}
+
+  - name: receipt
+    type: console
+    with:
+      message: >-
+        outcome={{ steps.result.output.outcome }}
+        reason={{ steps.result.output.reason }}
+        action={{ steps.decision.output.action }}
+        ip={{ steps.decision.output.ip }}
+        targets={{ steps.plan_targets.output.count }}
+        supported={{ steps.detect.output.supported }}
+        probe_failed={{ steps.detect.output.failed }}
+        probe_pending={{ steps.detect.output.pending }}
+        backends={{ steps.detect.output.backends }}
+        verified={{ steps.mutation.output.verified }}
+        unchanged={{ steps.mutation.output.unchanged }}
+        action_failed={{ steps.mutation.output.failed }}
+        action_pending={{ steps.mutation.output.pending }}
+        detect_action={{ variables.detect_action_id }}
+        mutation_action={{ variables.mutation_action_id }}
+
+  - name: fail_unverified
+    type: workflow.fail
+    if: 'steps.result.output.outcome: "failed" OR steps.result.output.outcome: "unknown"'
+    with:
+      message: "Linux firewall workflow {{ steps.result.output.outcome }}: {{ steps.result.output.reason }}"
+
+  - name: output
+    type: workflow.output
+    with:
+      outcome: "{{ steps.result.output.outcome }}"
+      reason: "{{ steps.result.output.reason }}"
+      action: "{{ steps.decision.output.action }}"
+      ip: "{{ steps.decision.output.ip }}"
+      target_count: "${{ steps.plan_targets.output.count }}"
+      supported: "${{ steps.detect.output.supported }}"
+      probe_failed: "${{ steps.detect.output.failed }}"
+      probe_pending: "${{ steps.detect.output.pending }}"
+      backends: "{{ steps.detect.output.backends }}"
+      verified: "${{ steps.mutation.output.verified }}"
+      unchanged: "${{ steps.mutation.output.unchanged }}"
+      action_failed: "${{ steps.mutation.output.failed }}"
+      action_pending: "${{ steps.mutation.output.pending }}"
+      probe_results: "${{ steps.detect.output.results }}"
+      action_results: "${{ steps.mutation.output.results }}"
+      detect_action_id: "{{ variables.detect_action_id }}"
+      mutation_action_id: "{{ variables.mutation_action_id }}"
