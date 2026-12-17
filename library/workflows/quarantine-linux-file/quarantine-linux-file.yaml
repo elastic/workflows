@@ -4,12 +4,13 @@ template-metadata:
   availability: ">=9.5.0"
   name: Quarantine Linux File
   description: >-
-    Preserve and contain one hash-identified Linux file from a Security alert.
-    Audit by default. Enforcement first archives the file with Elastic Defend
-    get-file, then moves the unchanged regular file into a protected root-owned
-    directory and verifies containment. This is a controlled filesystem move,
-    not Elastic Defend malware quarantine. Requires File Operations, Execute
-    Operations and Response Actions History privileges.
+    Preserve and contain one Linux file from a Security alert. Audit by default.
+    A live preflight establishes the SHA-256 and file identity; an alert SHA-256,
+    when present, must match. Enforcement first archives the file with Elastic
+    Defend get-file, then moves the unchanged regular file into a protected
+    root-owned directory and verifies containment. This is a controlled
+    filesystem move, not Elastic Defend malware quarantine. Requires File
+    Operations, Execute Operations and Response Actions History privileges.
   solutions: [security]
   categories: [response]
   install:
@@ -22,35 +23,49 @@ template-metadata:
         inputType: boolean
         required: true
         default: false
+      - name: allow-protected-os-paths
+        label: Allow quarantine from protected OS paths
+        description: >-
+          DANGEROUS: allow files under /bin, /boot, /dev, /etc, /lib, /lib64,
+          /proc, /run, /sbin, /sys and /usr. Quarantining the wrong file can
+          make the host unbootable, inaccessible or unstable. Enable only for
+          carefully selected and audit-tested rules. Elastic paths remain blocked.
+        inputType: boolean
+        required: true
+        default: false
 
 name: Quarantine Linux File
 description: >-
-  Run once per alert on a Linux file detection carrying agent.id, file.path and
-  file.hash.sha256. Audit mode verifies the live file without moving it.
-  Enforcement requires successful get-file evidence collection, then moves only
-  the same hash-identified regular single-link file. Critical OS paths,
-  containers, links, batches and hash mismatches are refused. The protected
-  filesystem move is not Elastic Defend malware quarantine. A process already
-  executing the file can continue running. Set `enable_enforce` in `consts` to
-  `true` only after validating audit outcomes for the selected rules.
+  Run once per alert on a Linux file detection carrying agent.id and file.path.
+  Audit mode establishes the live SHA-256 and file identity without moving it.
+  When file.hash.sha256 is present it must match the live file. Enforcement
+  requires successful get-file evidence collection, then moves only the same
+  hash-identified regular single-link file. Critical OS paths, containers,
+  links, batches and hash mismatches are refused. The protected filesystem move
+  is not Elastic Defend malware quarantine. A process already executing the file
+  can continue running. Set `enable_enforce` in `consts` to `true` only after
+  validating audit outcomes for the selected rules. Protected OS paths remain
+  blocked unless `allow_protected_os_paths` is explicitly enabled; doing so can
+  make a host unbootable, inaccessible or unstable.
 enabled: true
 tags: [security, linux, elastic-defend, response, quarantine]
 settings:
   timeout: 15m
   concurrency:
-    key: "{{ workflow.id }}-{{ event.alerts[0].agent.id | default: event.alerts[0].elastic.agent.id | default: 'missing' }}-{{ event.alerts[0].file.hash.sha256 | default: 'missing' }}"
+    key: "{{ workflow.id }}-{{ event.alerts[0].agent.id | default: event.alerts[0].elastic.agent.id | default: 'missing' }}-{{ event.alerts[0].file.hash.sha256 | default: event.alerts[0].kibana.alert.uuid | default: event.alerts[0]._id | default: 'missing' }}"
     strategy: drop
     max: 1
 consts:
   enable_enforce: __install__.enable-enforce
+  allow_protected_os_paths: __install__.allow-protected-os-paths
   max_file_bytes: 104857600
   quarantine_dir: /var/lib/elastic-workflow-quarantine
 triggers:
   - type: alert
 
 steps:
-  # Accept one endpoint alert and one immutable hash identity. Path eligibility
-  # is deliberately narrower than arbitrary Linux filesystem access.
+  # Accept one endpoint alert. A supplied alert hash is validated here; when it
+  # is absent, the read-only preflight establishes the transaction hash.
   - name: context
     type: data.parseJson
     source: |
@@ -66,12 +81,14 @@ steps:
       {%- assign protected = false -%}
       {%- assign dev_shm = path | slice: 0, 9 -%}
       {%- assign roots = "/bin,/boot,/dev,/etc,/lib,/lib64,/proc,/run,/sbin,/sys,/usr" | split: "," -%}
-      {%- unless dev_shm == "/dev/shm/" -%}
-        {%- for root in roots -%}
-          {%- assign prefix = root | append: "/" -%}
-          {%- assign head = path | slice: 0, prefix.size -%}
-          {%- if path == root or head == prefix -%}{%- assign protected = true -%}{%- break -%}{%- endif -%}
-        {%- endfor -%}
+      {%- unless consts.allow_protected_os_paths -%}
+        {%- unless dev_shm == "/dev/shm/" -%}
+          {%- for root in roots -%}
+            {%- assign prefix = root | append: "/" -%}
+            {%- assign head = path | slice: 0, prefix.size -%}
+            {%- if path == root or head == prefix -%}{%- assign protected = true -%}{%- break -%}{%- endif -%}
+          {%- endfor -%}
+        {%- endunless -%}
       {%- endunless -%}
       {%- assign protected_paths = "/opt/Elastic/Endpoint,/var/lib/elastic-agent,/var/lib/elastic/Endpoint,/var/lib/elastic-workflow-quarantine" | split: "," -%}
       {%- for root in protected_paths -%}
@@ -94,7 +111,8 @@ steps:
       {%- elsif path == "" or first != "/" or last == "/" or path.size > 4096 or flat != path or path contains "/../" or ending == "/.." or path contains "/./" or dot_ending == "/." or path contains "//" -%}
         {%- assign reason = "file.path must be one canonical absolute file path" -%}
       {%- elsif protected -%}{%- assign reason = "The file is under a protected OS or Elastic path" -%}
-      {%- elsif sha.size != 64 or residue != "" -%}{%- assign reason = "A valid file.hash.sha256 is required to lock file identity" -%}
+      {%- elsif sha != "" and sha.size != 64 -%}{%- assign reason = "file.hash.sha256 must be a valid SHA-256 when present" -%}
+      {%- elsif sha != "" and residue != "" -%}{%- assign reason = "file.hash.sha256 must be a valid SHA-256 when present" -%}
       {%- endif -%}
       {"count":{{ count }},"agent":{{ endpoint | json }},"path":{{ path | json }},"sha":{{ sha | json }},
        "os":{{ os | json }},"alert_id":{{ alert_id | json }},"host":{{ a.host.name | default: a.host.id | default: "" | json }},
@@ -116,6 +134,7 @@ steps:
     with:
       method: POST
       path: /api/endpoint/action/execute
+      use_server_info: true
       headers: { kbn-xsrf: "true" }
       body:
         agent_type: endpoint
@@ -129,12 +148,15 @@ steps:
             set -f
             for tool in base64 stat sha256sum readlink; do command -v "$tool" >/dev/null 2>&1 || exit 49; done
             p=$(printf %s '{{ steps.context.output.path | base64_encode }}' | base64 -d 2>/dev/null) || exit 42
+            allow_os='{{ consts.allow_protected_os_paths }}'
             case "$p" in /*) ;; *) exit 42;; esac
             case "$p" in *'/../'*|*/..|*'/./'*|*/.|*'//'|*/) exit 42;; esac
-            case "$p" in
-              /dev/shm/*) ;;
-              /bin|/bin/*|/boot|/boot/*|/dev|/dev/*|/etc|/etc/*|/lib|/lib/*|/lib64|/lib64/*|/proc|/proc/*|/run|/run/*|/sbin|/sbin/*|/sys|/sys/*|/usr|/usr/*) exit 45;;
-            esac
+            if [ "$allow_os" != true ]; then
+              case "$p" in
+                /dev/shm/*) ;;
+                /bin|/bin/*|/boot|/boot/*|/dev|/dev/*|/etc|/etc/*|/lib|/lib/*|/lib64|/lib64/*|/proc|/proc/*|/run|/run/*|/sbin|/sbin/*|/sys|/sys/*|/usr|/usr/*) exit 45;;
+              esac
+            fi
             case "$p" in /opt/Elastic/Endpoint|/opt/Elastic/Endpoint/*|/var/lib/elastic-agent|/var/lib/elastic-agent/*|/var/lib/elastic/Endpoint|/var/lib/elastic/Endpoint/*|/var/lib/elastic-workflow-quarantine|/var/lib/elastic-workflow-quarantine/*) exit 45;; esac
             [ -d /proc/self/fd ] && [ -f "$p" ] && [ ! -L "$p" ] || exit 43
             [ "$(readlink -f "$p")" = "$p" ] || exit 43
@@ -157,23 +179,28 @@ steps:
     type: data.set
     with:
       preflight_action_id: "{{ steps.submit_preflight.output.data.id | default: steps.submit_preflight.output.id | default: '' }}"
+      preflight_submitted: "{% assign id = steps.submit_preflight.output.data.id | default: steps.submit_preflight.output.id | default: '' %}{% if id != blank %}true{% else %}false{% endif %}"
 
   - name: poll_preflight
     type: while
-    condition: 'variables.preflight_action_id: * and not variables.preflight_action_id: "" and not variables.preflight_done: true'
+    condition: 'steps.remember_preflight.output.preflight_submitted: "true" and not variables.preflight_done: true'
     max-iterations: { limit: 36, on-limit: continue }
     steps:
       - name: wait_preflight
         type: wait
+        if: 'steps.remember_preflight.output.preflight_submitted: "true"'
         with: { duration: 5s }
       - name: fetch_preflight
         type: kibana.request
+        if: 'steps.remember_preflight.output.preflight_submitted: "true"'
         on-failure: { continue: true }
         with:
           method: GET
           path: "/api/endpoint/action/{{ variables.preflight_action_id | url_encode }}"
+          use_server_info: true
       - name: mark_preflight
         type: data.set
+        if: 'steps.remember_preflight.output.preflight_submitted: "true"'
         with:
           preflight_done: "{% if steps.fetch_preflight.output.data.id == variables.preflight_action_id and steps.fetch_preflight.output.data.isCompleted %}true{% else %}false{% endif %}"
 
@@ -204,7 +231,7 @@ steps:
       {%- elsif code == "49" -%}{%- assign state = "failed" -%}{%- assign status = "Required Linux inspection tools are unavailable" -%}
       {%- elsif d.wasSuccessful != true -%}{%- assign state = "failed" -%}{%- assign status = "Preflight response action failed" -%}
       {%- elsif code != "0" or parts.size != 10 -%}{%- assign state = "failed" -%}{%- assign status = "Malformed preflight response" -%}
-      {%- elsif parts[0] != c.sha -%}{%- assign status = "Live SHA-256 does not match the alert" -%}
+      {%- elsif c.sha != "" and parts[0] != c.sha -%}{%- assign status = "Live SHA-256 does not match the alert" -%}
       {%- else -%}{%- assign eligible = true -%}{%- assign state = "eligible" -%}
       {%- endif -%}
       {"eligible":{{ eligible }},"state":{{ state | json }},"status":{{ status | json }},"sha":{{ parts[0] | default: "" | json }},
@@ -230,6 +257,7 @@ steps:
     with:
       method: POST
       path: /api/endpoint/action/get_file
+      use_server_info: true
       headers: { kbn-xsrf: "true" }
       body:
         agent_type: endpoint
@@ -243,23 +271,28 @@ steps:
     type: data.set
     with:
       get_action_id: "{{ steps.submit_get_file.output.data.id | default: steps.submit_get_file.output.id | default: '' }}"
+      get_submitted: "{% assign id = steps.submit_get_file.output.data.id | default: steps.submit_get_file.output.id | default: '' %}{% if id != blank %}true{% else %}false{% endif %}"
 
   - name: poll_get_file
     type: while
-    condition: 'variables.get_action_id: * and not variables.get_action_id: "" and not variables.get_done: true'
+    condition: 'steps.remember_get_file.output.get_submitted: "true" and not variables.get_done: true'
     max-iterations: { limit: 36, on-limit: continue }
     steps:
       - name: wait_get_file
         type: wait
+        if: 'steps.remember_get_file.output.get_submitted: "true"'
         with: { duration: 5s }
       - name: fetch_get_file
         type: kibana.request
+        if: 'steps.remember_get_file.output.get_submitted: "true"'
         on-failure: { continue: true }
         with:
           method: GET
           path: "/api/endpoint/action/{{ variables.get_action_id | url_encode }}"
+          use_server_info: true
       - name: mark_get_file
         type: data.set
+        if: 'steps.remember_get_file.output.get_submitted: "true"'
         with:
           get_done: "{% if steps.fetch_get_file.output.data.id == variables.get_action_id and steps.fetch_get_file.output.data.isCompleted %}true{% else %}false{% endif %}"
 
@@ -269,6 +302,7 @@ steps:
       {%- assign d = steps.fetch_get_file.output.data -%}
       {%- assign c = steps.context.output -%}
       {%- assign captured = d.outputs[c.agent].content.contents | first -%}
+      {%- assign captured_sha = captured.sha256 | default: "" | downcase | append: "" -%}
       {%- assign requested = false -%}
       {%- if consts.enable_enforce and steps.preflight.output.eligible -%}{%- assign requested = true -%}{%- endif -%}
       {%- assign ok = false -%}
@@ -278,7 +312,7 @@ steps:
       {%- elsif variables.get_action_id == blank -%}{%- assign status = "get-file returned no action ID" -%}
       {%- elsif d.id != variables.get_action_id or d.isCompleted != true -%}{%- assign status = "get-file did not complete; evidence collection is unverified" -%}
       {%- elsif d.wasSuccessful != true -%}{%- assign status = "get-file completed unsuccessfully" -%}
-      {%- elsif captured.path != c.path or captured.sha256 != c.sha -%}{%- assign status = "get-file evidence does not match the requested path and SHA-256" -%}
+      {%- elsif captured.path != c.path or captured_sha != steps.preflight.output.sha -%}{%- assign status = "get-file evidence does not match the preflight path and SHA-256" -%}
       {%- else -%}{%- assign ok = true -%}
       {%- endif -%}
       {"requested":{{ requested }},"ok":{{ ok }},"status":{{ status | json }}}
@@ -298,12 +332,13 @@ steps:
     with:
       method: POST
       path: /api/endpoint/action/execute
+      use_server_info: true
       headers: { kbn-xsrf: "true" }
       body:
         agent_type: endpoint
         endpoint_ids: ["{{ steps.context.output.agent }}"]
         alert_ids: ["{{ steps.context.output.alert_id }}"]
-        comment: "Quarantine hash {{ steps.context.output.sha }} for alert {{ steps.context.output.alert_id }}"
+        comment: "Quarantine hash {{ steps.preflight.output.sha }} for alert {{ steps.context.output.alert_id }}"
         parameters:
           timeout: 120
           command: |
@@ -314,17 +349,20 @@ steps:
             p64='{{ steps.context.output.path | base64_encode }}'
             p=$(printf %s "$p64" | base64 -d 2>/dev/null) || exit 42
             q='{{ consts.quarantine_dir }}'
-            expected='{{ steps.context.output.sha }}'
+            expected='{{ steps.preflight.output.sha }}'
+            allow_os='{{ consts.allow_protected_os_paths }}'
             identity=$(printf %s '{{ steps.preflight.output.identity | base64_encode }}' | base64 -d 2>/dev/null) || exit 42
             run='{{ execution.id }}'
             alert64='{{ steps.context.output.alert_id | base64_encode }}'
             case "$run" in ''|*[!a-zA-Z0-9_-]*) exit 42;; esac
             case "$p" in /*) ;; *) exit 42;; esac
             case "$p" in *'/../'*|*/..|*'/./'*|*/.|*'//'|*/) exit 42;; esac
-            case "$p" in
-              /dev/shm/*) ;;
-              /bin|/bin/*|/boot|/boot/*|/dev|/dev/*|/etc|/etc/*|/lib|/lib/*|/lib64|/lib64/*|/proc|/proc/*|/run|/run/*|/sbin|/sbin/*|/sys|/sys/*|/usr|/usr/*) exit 45;;
-            esac
+            if [ "$allow_os" != true ]; then
+              case "$p" in
+                /dev/shm/*) ;;
+                /bin|/bin/*|/boot|/boot/*|/dev|/dev/*|/etc|/etc/*|/lib|/lib/*|/lib64|/lib64/*|/proc|/proc/*|/run|/run/*|/sbin|/sbin/*|/sys|/sys/*|/usr|/usr/*) exit 45;;
+              esac
+            fi
             case "$p" in /opt/Elastic/Endpoint|/opt/Elastic/Endpoint/*|/var/lib/elastic-agent|/var/lib/elastic-agent/*|/var/lib/elastic/Endpoint|/var/lib/elastic/Endpoint/*|/var/lib/elastic-workflow-quarantine|/var/lib/elastic-workflow-quarantine/*) exit 45;; esac
             [ -d /var/lib ] && [ ! -L /var/lib ] && [ "$(readlink -f /var/lib)" = /var/lib ] || exit 50
             if [ ! -e "$q" ] && [ ! -L "$q" ]; then mkdir -m 700 -- "$q" || exit 50; fi
@@ -357,23 +395,28 @@ steps:
     type: data.set
     with:
       quarantine_action_id: "{{ steps.submit_quarantine.output.data.id | default: steps.submit_quarantine.output.id | default: '' }}"
+      quarantine_submitted: "{% assign id = steps.submit_quarantine.output.data.id | default: steps.submit_quarantine.output.id | default: '' %}{% if id != blank %}true{% else %}false{% endif %}"
 
   - name: poll_quarantine
     type: while
-    condition: 'variables.quarantine_action_id: * and not variables.quarantine_action_id: "" and not variables.quarantine_done: true'
+    condition: 'steps.remember_quarantine.output.quarantine_submitted: "true" and not variables.quarantine_done: true'
     max-iterations: { limit: 36, on-limit: continue }
     steps:
       - name: wait_quarantine
         type: wait
+        if: 'steps.remember_quarantine.output.quarantine_submitted: "true"'
         with: { duration: 5s }
       - name: fetch_quarantine
         type: kibana.request
+        if: 'steps.remember_quarantine.output.quarantine_submitted: "true"'
         on-failure: { continue: true }
         with:
           method: GET
           path: "/api/endpoint/action/{{ variables.quarantine_action_id | url_encode }}"
+          use_server_info: true
       - name: mark_quarantine
         type: data.set
+        if: 'steps.remember_quarantine.output.quarantine_submitted: "true"'
         with:
           quarantine_done: "{% if steps.fetch_quarantine.output.data.id == variables.quarantine_action_id and steps.fetch_quarantine.output.data.isCompleted %}true{% else %}false{% endif %}"
 
@@ -387,7 +430,8 @@ steps:
       {%- assign newline = "%0A" | url_decode -%}
       {%- assign reply = out.stdout | join: newline | strip -%}
       {%- assign fields = reply | split: "|" -%}
-      {%- assign expected_dest = consts.quarantine_dir | append: "/" | append: c.sha | append: "." | append: execution.id | append: ".quarantined" -%}
+      {%- assign expected_sha = steps.preflight.output.sha -%}
+      {%- assign expected_dest = consts.quarantine_dir | append: "/" | append: expected_sha | append: "." | append: execution.id | append: ".quarantined" -%}
       {%- assign requested = steps.get_file.output.ok -%}
       {%- assign verified = false -%}
       {%- assign status = "" -%}
@@ -410,7 +454,7 @@ steps:
       {%- elsif code == "55" -%}{%- assign status = "File was contained but its receipt could not be written" -%}
       {%- elsif d.wasSuccessful != true -%}{%- assign status = "Quarantine response action failed" -%}
       {%- elsif code != "0" -%}{%- assign status = "Unexpected quarantine shell result" -%}
-      {%- elsif fields.size != 3 or fields[0] != "QUARANTINED" or fields[1] != expected_dest or fields[2] != c.sha -%}
+      {%- elsif fields.size != 3 or fields[0] != "QUARANTINED" or fields[1] != expected_dest or fields[2] != expected_sha -%}
         {%- assign status = "Quarantine receipt did not match the requested file" -%}
       {%- else -%}{%- assign verified = true -%}{%- assign status = "Verified" -%}
       {%- endif -%}
@@ -446,7 +490,8 @@ steps:
         host={{ steps.context.output.host }}
         rule={{ steps.context.output.rule }}
         path={{ steps.context.output.path }}
-        sha256={{ steps.context.output.sha }}
+        alert_sha256={{ steps.context.output.sha }}
+        sha256={{ steps.preflight.output.sha }}
         size={{ steps.preflight.output.size }}
         original_uid={{ steps.preflight.output.uid }}
         original_gid={{ steps.preflight.output.gid }}
