@@ -69,12 +69,14 @@ steps:
     with:
       message: "Network unblock (PAN-OS) — {{ steps.set_context.output.source_ip }}: {{ steps.set_context.output.reason }}."
 
-  # The value ends up in a URL path or request body on the firewall, so only
-  # a plain address is accepted.
+  # The value ends up in an XML attribute sent to the firewall, so only a single
+  # plain IPv4 or IPv6 address is accepted (the block workflow registers both
+  # families, so this one must be able to lift both). It is also XML-escaped
+  # where it is used.
   - name: classify_ip
     type: data.set
     with:
-      is_valid_ip: "{% assign ip = steps.set_context.output.source_ip %}{% assign octets = ip | split: '.' %}{% assign rest = ip | remove: '.' | remove: '0' | remove: '1' | remove: '2' | remove: '3' | remove: '4' | remove: '5' | remove: '6' | remove: '7' | remove: '8' | remove: '9' %}{% if octets.size == 4 and rest == '' %}true{% else %}false{% endif %}"
+      is_valid_ip: "{% assign ip = steps.set_context.output.source_ip | downcase %}{% assign octets = ip | split: '.' %}{% assign v4rest = ip | remove: '.' | remove: '0' | remove: '1' | remove: '2' | remove: '3' | remove: '4' | remove: '5' | remove: '6' | remove: '7' | remove: '8' | remove: '9' %}{% assign v6rest = ip | remove: ':' | remove: '.' | remove: '0' | remove: '1' | remove: '2' | remove: '3' | remove: '4' | remove: '5' | remove: '6' | remove: '7' | remove: '8' | remove: '9' | remove: 'a' | remove: 'b' | remove: 'c' | remove: 'd' | remove: 'e' | remove: 'f' %}{% assign ok = false %}{% if octets.size == 4 and v4rest == '' %}{% assign ok = true %}{% for o in octets %}{% assign n = o | plus: 0 %}{% if o == '' or n > 255 %}{% assign ok = false %}{% endif %}{% endfor %}{% elsif ip contains ':' and v6rest == '' and ip.size <= 45 %}{% assign ok = true %}{% endif %}{{ ok }}"
 
   - name: gate_valid_ip
     type: if
@@ -121,7 +123,7 @@ steps:
         type: data.set
         with:
           unblock_ok: "{% if steps.unregister_block_tag.error %}false{% else %}{% assign body = steps.unregister_block_tag.output.data | base64_decode %}{% if body contains 'status=\"success\"' %}true{% else %}false{% endif %}{% endif %}"
-          detail: "{% if steps.unregister_block_tag.error %}{{ steps.unregister_block_tag.error }}{% else %}{{ steps.unregister_block_tag.output.data | base64_decode }}{% endif %}"
+          detail: "{% if steps.unregister_block_tag.error %}{{ steps.unregister_block_tag.error.message }}{% else %}{{ steps.unregister_block_tag.output.data | base64_decode }}{% endif %}"
 
       - name: log_result
         type: console
@@ -143,11 +145,22 @@ steps:
                 - Response: {{ steps.evaluate_result.output.detail }}
             on-failure:
               continue: true
+
+      # Outcome is recorded above; now fail the run so execution-status
+      # monitoring does not treat a block that was not lifted as a success.
+      - name: fail_if_unblock_failed
+        type: if
+        condition: 'steps.evaluate_result.output.unblock_ok: "false"'
+        steps:
+          - name: fail_unblock_not_applied
+            type: workflow.fail
+            with:
+              message: "PAN-OS unblock NOT applied for {{ steps.set_context.output.source_ip }}: {{ steps.evaluate_result.output.detail }}"
     else:
       - name: log_skip_invalid_ip
         type: console
         with:
-          message: "Skipping unblock — '{{ steps.set_context.output.source_ip }}' is not a valid IPv4 address."
+          message: "Skipping unblock — '{{ steps.set_context.output.source_ip | truncate: 64 }}' is not a valid IPv4 or IPv6 address."
 
   - name: log_summary
     type: console

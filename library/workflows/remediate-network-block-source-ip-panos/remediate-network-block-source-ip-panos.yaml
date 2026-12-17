@@ -90,8 +90,10 @@ description: |
   PAN-OS firewall (User-ID XML API, with TTL) and record everything in a case.
 
   Attach as a rule action on inbound network rules where the attacker is
-  source.ip. Set alert suppression on source.ip so one alert reaches the
-  workflow per attacker; only the first alert in the trigger event is handled.
+  source.ip. Run the action once per alert (not summary mode) and set alert
+  suppression on source.ip so one attacker reaches the workflow per run. If a
+  trigger batch contains alerts from more than one source.ip, the run fails
+  instead of blocking only the first attacker.
 
 triggers:
   - type: alert
@@ -120,6 +122,45 @@ consts:
   lookback: "24 hours"
 
 steps:
+  # Rule actions can deliver several alerts in one trigger event (summary mode,
+  # or suppression that still lets different attackers through). This workflow
+  # reads the first alert, so a batch that contains more than one distinct
+  # source.ip would silently leave the other attackers unblocked. Fail the run
+  # loudly instead. Alerts that all share one source.ip are fine: they describe
+  # the same attacker. Manual runs have no event.alerts and pass.
+  - name: check_alert_batch
+    type: data.set
+    with:
+      distinct_sources: "{% assign distinct = 0 %}{% assign seen = '|' %}{% for a in event.alerts %}{% assign key = a.source.ip | prepend: '|' | append: '|' %}{% unless seen contains key %}{% assign seen = seen | append: a.source.ip | append: '|' %}{% assign distinct = distinct | plus: 1 %}{% endunless %}{% endfor %}{{ distinct }}"
+      is_multi_source: "{% assign distinct = 0 %}{% assign seen = '|' %}{% for a in event.alerts %}{% assign key = a.source.ip | prepend: '|' | append: '|' %}{% unless seen contains key %}{% assign seen = seen | append: a.source.ip | append: '|' %}{% assign distinct = distinct | plus: 1 %}{% endunless %}{% endfor %}{% if distinct > 1 %}true{% else %}false{% endif %}"
+
+  - name: reject_multi_source_batch
+    type: if
+    condition: 'steps.check_alert_batch.output.is_multi_source: "true"'
+    steps:
+      - name: fail_multi_source_batch
+        type: workflow.fail
+        with:
+          message: "Trigger batch contains {{ steps.check_alert_batch.output.distinct_sources }} distinct source.ip values; this workflow blocks one attacker per run and would leave the others unblocked. Set the rule action to run once per alert (not summary mode) and suppress alerts on source.ip."
+
+  # The TTL is an install-time setting. Accept 0 (persistent) or a whole number
+  # of seconds from 1 to 2592000: digits only, so a negative, fractional,
+  # non-numeric or too-large value must not silently become a block that never
+  # expires. Fail before any case is opened or the firewall is called.
+  - name: validate_ttl
+    type: data.set
+    with:
+      ttl_valid: "{% assign raw = consts.block_ttl_seconds | append: '' %}{% assign nondigits = raw | remove: '0' | remove: '1' | remove: '2' | remove: '3' | remove: '4' | remove: '5' | remove: '6' | remove: '7' | remove: '8' | remove: '9' %}{% assign t = raw | plus: 0 %}{% if raw != '' and nondigits == '' and t <= 2592000 %}true{% else %}false{% endif %}"
+
+  - name: reject_invalid_ttl
+    type: if
+    condition: 'steps.validate_ttl.output.ttl_valid: "false"'
+    steps:
+      - name: fail_invalid_ttl
+        type: workflow.fail
+        with:
+          message: "Block TTL '{{ consts.block_ttl_seconds }}' is invalid. Use 0 for a persistent block, or a whole number of seconds from 1 to 2592000."
+
   # Reads from the triggering alert; the manual-run inputs backfill when there
   # is no alert. For these rules the attacker is always source.ip.
   - name: set_alert_context
@@ -141,7 +182,7 @@ steps:
 
   - name: validate_source_ip
     type: if
-    condition: 'not steps.set_alert_context.output.source_ip: *'
+    condition: 'steps.set_alert_context.output.source_ip: ""'
     steps:
       - name: log_skip_empty_ip
         type: console
@@ -151,21 +192,25 @@ steps:
       # Containment gate, part 1: never block private, loopback, link-local,
       # CGNAT, or operator-allowlisted addresses (exact IP, or a /8, /16, /24
       # prefix written with a trailing dot). A perimeter NAT can present an
-      # internal address as source.ip, so this guard is not optional.
+      # internal address as source.ip, so this guard is not optional. The value
+      # is also interpolated into an XML attribute and an ES|QL string below, so
+      # anything that is not a single plain IPv4/IPv6 address is skipped here,
+      # before it can reach either.
       - name: classify_ip
         type: data.set
         with:
           is_private: "{% assign ip = steps.set_alert_context.output.source_ip | downcase %}{% assign octets = ip | split: '.' %}{% assign p = false %}{% if octets.size == 4 %}{% assign o1 = octets[0] | plus: 0 %}{% assign o2 = octets[1] | plus: 0 %}{% if o1 == 0 or o1 == 10 or o1 == 127 %}{% assign p = true %}{% elsif o1 == 192 and o2 == 168 %}{% assign p = true %}{% elsif o1 == 172 and o2 >= 16 and o2 <= 31 %}{% assign p = true %}{% elsif o1 == 169 and o2 == 254 %}{% assign p = true %}{% elsif o1 == 100 and o2 >= 64 and o2 <= 127 %}{% assign p = true %}{% endif %}{% else %}{% assign pre4 = ip | slice: 0, 4 %}{% assign pre2 = ip | slice: 0, 2 %}{% if ip == '::1' or ip == '::' or pre4 == 'fe80' or pre2 == 'fc' or pre2 == 'fd' %}{% assign p = true %}{% endif %}{% endif %}{{ p }}"
+          is_valid_ip: "{% assign ip = steps.set_alert_context.output.source_ip | downcase %}{% assign octets = ip | split: '.' %}{% assign v4rest = ip | remove: '.' | remove: '0' | remove: '1' | remove: '2' | remove: '3' | remove: '4' | remove: '5' | remove: '6' | remove: '7' | remove: '8' | remove: '9' %}{% assign v6rest = ip | remove: ':' | remove: '.' | remove: '0' | remove: '1' | remove: '2' | remove: '3' | remove: '4' | remove: '5' | remove: '6' | remove: '7' | remove: '8' | remove: '9' | remove: 'a' | remove: 'b' | remove: 'c' | remove: 'd' | remove: 'e' | remove: 'f' %}{% assign ok = false %}{% if octets.size == 4 and v4rest == '' %}{% assign ok = true %}{% for o in octets %}{% assign n = o | plus: 0 %}{% if o == '' or n > 255 %}{% assign ok = false %}{% endif %}{% endfor %}{% elsif ip contains ':' and v6rest == '' and ip.size <= 45 %}{% assign ok = true %}{% endif %}{{ ok }}"
           is_allowlisted: "{% assign ip = steps.set_alert_context.output.source_ip %}{% assign entries = consts.allowlist_prefixes | remove: ' ' | split: ',' %}{% assign octets = ip | split: '.' %}{% assign p8 = octets[0] | append: '.' %}{% assign p16 = p8 | append: octets[1] | append: '.' %}{% assign p24 = p16 | append: octets[2] | append: '.' %}{% if entries contains ip or entries contains p24 or entries contains p16 or entries contains p8 %}true{% else %}false{% endif %}"
 
       - name: gate_private_or_allowlisted
         type: if
-        condition: 'steps.classify_ip.output.is_private: "true" or steps.classify_ip.output.is_allowlisted: "true"'
+        condition: 'steps.classify_ip.output.is_valid_ip: "false" or steps.classify_ip.output.is_private: "true" or steps.classify_ip.output.is_allowlisted: "true"'
         steps:
           - name: log_skip_protected_ip
             type: console
             with:
-              message: "Skipping block — {{ steps.set_alert_context.output.source_ip }} is private/reserved ({{ steps.classify_ip.output.is_private }}) or allowlisted ({{ steps.classify_ip.output.is_allowlisted }})."
+              message: "Skipping block — '{{ steps.set_alert_context.output.source_ip | truncate: 64 }}' is not a valid single IP address (valid: {{ steps.classify_ip.output.is_valid_ip }}), is private/reserved ({{ steps.classify_ip.output.is_private }}), or is allowlisted ({{ steps.classify_ip.output.is_allowlisted }})."
         else:
           # Containment gate, part 2: external reputation. Fails open (the
           # block still proceeds if AbuseIPDB is unreachable) but a whitelisted
@@ -188,7 +233,7 @@ steps:
             type: elasticsearch.esql.query
             with:
               query: |
-                FROM .alerts-security.alerts-*
+                FROM .alerts-security.alerts-{{ workflow.spaceId | default: 'default' }}
                 | WHERE @timestamp > NOW() - {{ consts.lookback }}
                   AND source.ip == "{{ steps.set_alert_context.output.source_ip }}"
                 | STATS alert_count = COUNT(*),
@@ -208,9 +253,9 @@ steps:
               country: "{{ steps.check_reputation.output.data.countryCode }}"
               isp: "{{ steps.check_reputation.output.data.isp }}"
               alert_count: "{% if steps.measure_blast_radius.output.values.size > 0 %}{{ steps.measure_blast_radius.output.values[0][0] }}{% else %}unknown{% endif %}"
-              rules_hit: "{% if steps.measure_blast_radius.output.values.size > 0 %}{{ steps.measure_blast_radius.output.values[0][1] }}{% else %}unknown{% endif %}"
+              rules_hit: "{% if steps.measure_blast_radius.output.values.size > 0 %}{{ steps.measure_blast_radius.output.values[0][1] | join: ', ' }}{% else %}unknown{% endif %}"
               target_count: "{% if steps.measure_blast_radius.output.values.size > 0 %}{{ steps.measure_blast_radius.output.values[0][2] }}{% else %}unknown{% endif %}"
-              targets: "{% if steps.measure_blast_radius.output.values.size > 0 %}{{ steps.measure_blast_radius.output.values[0][3] }}{% else %}unknown{% endif %}"
+              targets: "{% if steps.measure_blast_radius.output.values.size > 0 %}{{ steps.measure_blast_radius.output.values[0][3] | join: ', ' }}{% else %}unknown{% endif %}"
 
           - name: gate_whitelisted
             type: if
@@ -271,9 +316,9 @@ steps:
                     with:
                       case_id: "{{ steps.create_case.output.case.id }}"
                       observables:
-                        - typeKey: "observable-type-ipv4"
+                        - typeKey: "{% if steps.set_alert_context.output.source_ip contains ':' %}observable-type-ipv6{% else %}observable-type-ipv4{% endif %}"
                           value: "{{ steps.set_alert_context.output.source_ip }}"
-                          description: "Attacker source IP (blocked at perimeter)"
+                          description: "Attacker source IP (perimeter block candidate)"
                     on-failure:
                       continue: true
 
@@ -282,8 +327,8 @@ steps:
                 with:
                   case_id: "{% if steps.decide_case.output.has_case == 'true' %}{{ steps.decide_case.output.existing_case_id }}{% else %}{{ steps.create_case.output.case.id }}{% endif %}"
 
-              # Optional human gate. Rejecting stops the run; the case keeps the
-              # evidence gathered so far.
+              # Optional human gate. A rejection skips enforcement (see
+              # gate_enforcement below); the case keeps the evidence gathered so far.
               - name: approval_required
                 type: if
                 condition: 'consts.require_approval: true'
@@ -299,53 +344,88 @@ steps:
                       approveLabel: "Block at perimeter"
                       rejectLabel: "Do not block"
 
-              # Enforcement. User-ID XML API register call (type and cmd travel as
-              # URL-encoded query parameters); the firewall adds the
-              # IP to every dynamic address group whose criteria match the tag,
-              # and the deny policy referencing that group takes effect without
-              # a commit. timeout (seconds) auto-unregisters the mapping.
-              - name: register_block_tag
-                type: http
-                connector-id: __install__.panos-connector
-                with:
-                  path: "/api/"
-                  method: POST
-                  query:
-                    type: user-id
-                    cmd: '<uid-message><type>update</type><payload><register><entry ip="{{ steps.set_alert_context.output.source_ip }}" persistent="1"><tag><member{% if consts.block_ttl_seconds > 0 %} timeout="{{ consts.block_ttl_seconds }}"{% endif %}>{{ consts.block_tag }}</member></tag></entry></register></payload></uid-message>'
-                on-failure:
-                  retry:
-                    max-attempts: 2
-                    delay: 5s
-                  continue: true
+              # Enforcement gate. Runs when approval is not required, or when an
+              # analyst approved. waitForApproval finishes normally with
+              # response.approved false when the analyst clicks "Do not block", so
+              # that value must be checked here or the rejected IP is blocked anyway.
+              - name: gate_enforcement
+                type: if
+                condition: 'consts.require_approval: false or steps.approve_block.output.response.approved: true'
+                steps:
+                  # Enforcement. User-ID XML API register call (type and cmd travel as
+                  # URL-encoded query parameters); the firewall adds the
+                  # IP to every dynamic address group whose criteria match the tag,
+                  # and the deny policy referencing that group takes effect without
+                  # a commit. timeout (seconds) auto-unregisters the mapping.
+                  - name: register_block_tag
+                    type: http
+                    connector-id: __install__.panos-connector
+                    with:
+                      path: "/api/"
+                      method: POST
+                      query:
+                        type: user-id
+                        cmd: '<uid-message><type>update</type><payload><register><entry ip="{{ steps.set_alert_context.output.source_ip | escape }}" persistent="1"><tag><member{% if consts.block_ttl_seconds != 0 %} timeout="{{ consts.block_ttl_seconds }}"{% endif %}>{{ consts.block_tag }}</member></tag></entry></register></payload></uid-message>'
+                    on-failure:
+                      retry:
+                        max-attempts: 2
+                        delay: 5s
+                      continue: true
 
-              # PAN-OS answers with application/xml, which the http step returns as
-              # base64, so decode before reading the status.
-              - name: evaluate_result
-                type: data.set
-                with:
-                  block_ok: "{% if steps.register_block_tag.error %}false{% else %}{% assign body = steps.register_block_tag.output.data | base64_decode %}{% if body contains 'status=\"success\"' %}true{% else %}false{% endif %}{% endif %}"
-                  block_detail: "{% if steps.register_block_tag.error %}{{ steps.register_block_tag.error }}{% else %}{{ steps.register_block_tag.output.data | base64_decode }}{% endif %}"
+                  # PAN-OS answers with application/xml, which the http step returns as
+                  # base64, so decode before reading the status.
+                  - name: evaluate_result
+                    type: data.set
+                    with:
+                      block_ok: "{% if steps.register_block_tag.error %}false{% else %}{% assign body = steps.register_block_tag.output.data | base64_decode %}{% if body contains 'status=\"success\"' %}true{% else %}false{% endif %}{% endif %}"
+                      block_detail: "{% if steps.register_block_tag.error %}{{ steps.register_block_tag.error.message }}{% else %}{{ steps.register_block_tag.output.data | base64_decode }}{% endif %}"
 
-              - name: log_block_result
-                type: console
-                with:
-                  message: "{% if steps.evaluate_result.output.block_ok == 'true' %}Registered {{ steps.set_alert_context.output.source_ip }} with tag {{ consts.block_tag }} on PAN-OS (TTL {{ consts.block_ttl_seconds }}s).{% else %}PAN-OS registration FAILED for {{ steps.set_alert_context.output.source_ip }}: {{ steps.evaluate_result.output.block_detail }}{% endif %}"
+                  - name: log_block_result
+                    type: console
+                    with:
+                      message: "{% if steps.evaluate_result.output.block_ok == 'true' %}Registered {{ steps.set_alert_context.output.source_ip }} with tag {{ consts.block_tag }} on PAN-OS (TTL {{ consts.block_ttl_seconds }}s).{% else %}PAN-OS registration FAILED for {{ steps.set_alert_context.output.source_ip }}: {{ steps.evaluate_result.output.block_detail }}{% endif %}"
 
-              - name: record_outcome
-                type: cases.addComment
-                with:
-                  case_id: "{{ steps.resolve_case_id.output.case_id }}"
-                  comment: |
-                    Perimeter block {% if steps.evaluate_result.output.block_ok == 'true' %}APPLIED{% else %}FAILED{% endif %} for {{ steps.set_alert_context.output.source_ip }}.
-                    - Firewall: PAN-OS User-ID register, tag "{{ consts.block_tag }}", TTL {{ consts.block_ttl_seconds }}s
-                    - Trigger: {{ steps.set_alert_context.output.rule_name }}, alert {{ steps.set_alert_context.output.alert_id }}
-                    - Response: {{ steps.evaluate_result.output.block_detail }}
+                  - name: record_outcome
+                    type: cases.addComment
+                    with:
+                      case_id: "{{ steps.resolve_case_id.output.case_id }}"
+                      comment: |
+                        Perimeter block {% if steps.evaluate_result.output.block_ok == 'true' %}APPLIED{% else %}FAILED{% endif %} for {{ steps.set_alert_context.output.source_ip }}.
+                        - Firewall: PAN-OS User-ID register, tag "{{ consts.block_tag }}", TTL {{ consts.block_ttl_seconds }}s
+                        - Trigger: {{ steps.set_alert_context.output.rule_name }}, alert {{ steps.set_alert_context.output.alert_id }}
+                        - Response: {{ steps.evaluate_result.output.block_detail }}
 
-                    To lift the block early, unregister the tag:
-                    <uid-message><type>update</type><payload><unregister><entry ip="{{ steps.set_alert_context.output.source_ip }}"><tag><member>{{ consts.block_tag }}</member></tag></entry></unregister></payload></uid-message>
-                on-failure:
-                  continue: true
+                        To lift the block early, unregister the tag:
+                        <uid-message><type>update</type><payload><unregister><entry ip="{{ steps.set_alert_context.output.source_ip | escape }}"><tag><member>{{ consts.block_tag }}</member></tag></entry></unregister></payload></uid-message>
+                    on-failure:
+                      continue: true
+
+                  # Record first (above), then fail the run so execution-status
+                  # monitoring does not treat an unapplied block as a success.
+                  - name: fail_if_block_failed
+                    type: if
+                    condition: 'steps.evaluate_result.output.block_ok: "false"'
+                    steps:
+                      - name: fail_block_not_applied
+                        type: workflow.fail
+                        with:
+                          message: "PAN-OS block NOT applied for {{ steps.set_alert_context.output.source_ip }}: {{ steps.evaluate_result.output.block_detail }}"
+                else:
+                  - name: log_block_rejected
+                    type: console
+                    with:
+                      message: "Block NOT applied for {{ steps.set_alert_context.output.source_ip }}: the analyst rejected the approval request ({{ steps.approve_block.output.respondedBy }})."
+
+                  - name: record_rejection
+                    type: cases.addComment
+                    with:
+                      case_id: "{{ steps.resolve_case_id.output.case_id }}"
+                      comment: |
+                        Perimeter block NOT applied for {{ steps.set_alert_context.output.source_ip }}: rejected by {{ steps.approve_block.output.respondedBy }}.
+                        - Notes: {{ steps.approve_block.output.response.notes | default: '(none)' }}
+                        - Trigger: {{ steps.set_alert_context.output.rule_name }}, alert {{ steps.set_alert_context.output.alert_id }}
+                    on-failure:
+                      continue: true
 
   - name: log_summary
     type: console
