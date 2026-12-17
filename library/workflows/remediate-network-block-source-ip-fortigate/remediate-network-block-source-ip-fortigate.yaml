@@ -87,8 +87,10 @@ description: |
   with the FortiGate unblock workflow.
 
   Attach as a rule action on inbound network rules where the attacker is
-  source.ip. Set alert suppression on source.ip so one alert reaches the
-  workflow per attacker; only the first alert in the trigger event is handled.
+  source.ip. Run the action once per alert (not summary mode) and set alert
+  suppression on source.ip so one attacker reaches the workflow per run. If a
+  trigger batch contains alerts from more than one source.ip, the run fails
+  instead of blocking only the first attacker.
 
 triggers:
   - type: alert
@@ -116,6 +118,27 @@ consts:
   lookback: "24 hours"
 
 steps:
+  # Rule actions can deliver several alerts in one trigger event (summary mode,
+  # or suppression that still lets different attackers through). This workflow
+  # reads the first alert, so a batch that contains more than one distinct
+  # source.ip would silently leave the other attackers unblocked. Fail the run
+  # loudly instead. Alerts that all share one source.ip are fine: they describe
+  # the same attacker. Manual runs have no event.alerts and pass.
+  - name: check_alert_batch
+    type: data.set
+    with:
+      distinct_sources: "{% assign distinct = 0 %}{% assign seen = '|' %}{% for a in event.alerts %}{% assign key = a.source.ip | prepend: '|' | append: '|' %}{% unless seen contains key %}{% assign seen = seen | append: a.source.ip | append: '|' %}{% assign distinct = distinct | plus: 1 %}{% endunless %}{% endfor %}{{ distinct }}"
+      is_multi_source: "{% assign distinct = 0 %}{% assign seen = '|' %}{% for a in event.alerts %}{% assign key = a.source.ip | prepend: '|' | append: '|' %}{% unless seen contains key %}{% assign seen = seen | append: a.source.ip | append: '|' %}{% assign distinct = distinct | plus: 1 %}{% endunless %}{% endfor %}{% if distinct > 1 %}true{% else %}false{% endif %}"
+
+  - name: reject_multi_source_batch
+    type: if
+    condition: 'steps.check_alert_batch.output.is_multi_source: "true"'
+    steps:
+      - name: fail_multi_source_batch
+        type: workflow.fail
+        with:
+          message: "Trigger batch contains {{ steps.check_alert_batch.output.distinct_sources }} distinct source.ip values; this workflow blocks one attacker per run and would leave the others unblocked. Set the rule action to run once per alert (not summary mode) and suppress alerts on source.ip."
+
   # Reads from the triggering alert; the manual-run inputs backfill when there
   # is no alert. For these rules the attacker is always source.ip.
   - name: set_alert_context
@@ -187,7 +210,7 @@ steps:
             type: elasticsearch.esql.query
             with:
               query: |
-                FROM .alerts-security.alerts-*
+                FROM .alerts-security.alerts-{{ workflow.spaceId | default: 'default' }}
                 | WHERE @timestamp > NOW() - {{ consts.lookback }}
                   AND source.ip == "{{ steps.set_alert_context.output.source_ip }}"
                 | STATS alert_count = COUNT(*),
@@ -207,9 +230,9 @@ steps:
               country: "{{ steps.check_reputation.output.data.countryCode }}"
               isp: "{{ steps.check_reputation.output.data.isp }}"
               alert_count: "{% if steps.measure_blast_radius.output.values.size > 0 %}{{ steps.measure_blast_radius.output.values[0][0] }}{% else %}unknown{% endif %}"
-              rules_hit: "{% if steps.measure_blast_radius.output.values.size > 0 %}{{ steps.measure_blast_radius.output.values[0][1] }}{% else %}unknown{% endif %}"
+              rules_hit: "{% if steps.measure_blast_radius.output.values.size > 0 %}{{ steps.measure_blast_radius.output.values[0][1] | join: ', ' }}{% else %}unknown{% endif %}"
               target_count: "{% if steps.measure_blast_radius.output.values.size > 0 %}{{ steps.measure_blast_radius.output.values[0][2] }}{% else %}unknown{% endif %}"
-              targets: "{% if steps.measure_blast_radius.output.values.size > 0 %}{{ steps.measure_blast_radius.output.values[0][3] }}{% else %}unknown{% endif %}"
+              targets: "{% if steps.measure_blast_radius.output.values.size > 0 %}{{ steps.measure_blast_radius.output.values[0][3] | join: ', ' }}{% else %}unknown{% endif %}"
 
           - name: gate_whitelisted
             type: if
@@ -272,7 +295,7 @@ steps:
                       observables:
                         - typeKey: "observable-type-ipv4"
                           value: "{{ steps.set_alert_context.output.source_ip }}"
-                          description: "Attacker source IP (blocked at perimeter)"
+                          description: "Attacker source IP (perimeter block candidate)"
                     on-failure:
                       continue: true
 
@@ -281,8 +304,8 @@ steps:
                 with:
                   case_id: "{% if steps.decide_case.output.has_case == 'true' %}{{ steps.decide_case.output.existing_case_id }}{% else %}{{ steps.create_case.output.case.id }}{% endif %}"
 
-              # Optional human gate. Rejecting stops the run; the case keeps the
-              # evidence gathered so far.
+              # Optional human gate. A rejection skips enforcement (see
+              # gate_enforcement below); the case keeps the evidence gathered so far.
               - name: approval_required
                 type: if
                 condition: 'consts.require_approval: true'
@@ -298,73 +321,97 @@ steps:
                       approveLabel: "Block at perimeter"
                       rejectLabel: "Do not block"
 
-              # Enforcement. FortiOS REST: create a /32 address object, then add
-              # it as a member of the block group (a deny policy that uses the
-              # group as its source does the dropping). A duplicate object
-              # (the IP was blocked before) fails the create step, which is
-              # ignored; the member add decides the result.
-              - name: set_object_names
-                type: data.set
-                with:
-                  address_name: "{{ consts.address_group }}_{{ steps.set_alert_context.output.source_ip | replace: '.', '_' }}"
+              # Enforcement gate. Runs when approval is not required, or when an
+              # analyst approved. waitForApproval finishes normally with
+              # response.approved false when the analyst clicks "Do not block", so
+              # that value must be checked here or the rejected IP is blocked anyway.
+              - name: gate_enforcement
+                type: if
+                condition: 'consts.require_approval: false or steps.approve_block.output.response.approved: true'
+                steps:
+                  # Enforcement. FortiOS REST: create a /32 address object, then add
+                  # it as a member of the block group (a deny policy that uses the
+                  # group as its source does the dropping). A duplicate object
+                  # (the IP was blocked before) fails the create step, which is
+                  # ignored; the member add decides the result.
+                  - name: set_object_names
+                    type: data.set
+                    with:
+                      address_name: "{{ consts.address_group }}_{{ steps.set_alert_context.output.source_ip | replace: '.', '_' }}"
 
-              - name: create_address_object
-                type: http
-                connector-id: __install__.fortigate-connector
-                with:
-                  path: "/api/v2/cmdb/firewall/address"
-                  method: POST
-                  headers:
-                    Content-Type: "application/json"
-                  body:
-                    name: "{{ steps.set_object_names.output.address_name }}"
-                    subnet: "{{ steps.set_alert_context.output.source_ip }} 255.255.255.255"
-                    comment: "Elastic SIEM: {{ steps.set_alert_context.output.rule_name }} (alert {{ steps.set_alert_context.output.alert_id }})"
-                on-failure:
-                  continue: true
+                  - name: create_address_object
+                    type: http
+                    connector-id: __install__.fortigate-connector
+                    with:
+                      path: "/api/v2/cmdb/firewall/address"
+                      method: POST
+                      headers:
+                        Content-Type: "application/json"
+                      body:
+                        name: "{{ steps.set_object_names.output.address_name }}"
+                        subnet: "{{ steps.set_alert_context.output.source_ip }} 255.255.255.255"
+                        comment: "Elastic SIEM: {{ steps.set_alert_context.output.rule_name }} (alert {{ steps.set_alert_context.output.alert_id }})"
+                    on-failure:
+                      continue: true
 
-              - name: add_to_block_group
-                type: http
-                connector-id: __install__.fortigate-connector
-                with:
-                  path: "/api/v2/cmdb/firewall/addrgrp/{{ consts.address_group }}/member"
-                  method: POST
-                  headers:
-                    Content-Type: "application/json"
-                  body:
-                    name: "{{ steps.set_object_names.output.address_name }}"
-                on-failure:
-                  retry:
-                    max-attempts: 2
-                    delay: 5s
-                  continue: true
+                  - name: add_to_block_group
+                    type: http
+                    connector-id: __install__.fortigate-connector
+                    with:
+                      path: "/api/v2/cmdb/firewall/addrgrp/{{ consts.address_group }}/member"
+                      method: POST
+                      headers:
+                        Content-Type: "application/json"
+                      body:
+                        name: "{{ steps.set_object_names.output.address_name }}"
+                    on-failure:
+                      retry:
+                        max-attempts: 2
+                        delay: 5s
+                      continue: true
 
-              - name: evaluate_result
-                type: data.set
-                with:
-                  block_ok: "{% if steps.add_to_block_group.error %}false{% elsif steps.add_to_block_group.output.data.status != null and steps.add_to_block_group.output.data.status != 'success' %}false{% else %}true{% endif %}"
-                  block_detail: "{% if steps.add_to_block_group.error %}{{ steps.add_to_block_group.error }}{% else %}{{ steps.add_to_block_group.output.data | json }}{% endif %}"
+                  - name: evaluate_result
+                    type: data.set
+                    with:
+                      block_ok: "{% if steps.add_to_block_group.error %}false{% elsif steps.add_to_block_group.output.data.status != null and steps.add_to_block_group.output.data.status != 'success' %}false{% else %}true{% endif %}"
+                      block_detail: "{% if steps.add_to_block_group.error %}{{ steps.add_to_block_group.error }}{% else %}{{ steps.add_to_block_group.output.data | json }}{% endif %}"
 
-              - name: log_block_result
-                type: console
-                with:
-                  message: "{% if steps.evaluate_result.output.block_ok == 'true' %}Added {{ steps.set_object_names.output.address_name }} to FortiGate group {{ consts.address_group }} for {{ steps.set_alert_context.output.source_ip }}.{% else %}FortiGate group add FAILED (or IP already in the group) for {{ steps.set_alert_context.output.source_ip }}: {{ steps.evaluate_result.output.block_detail }}{% endif %}"
+                  - name: log_block_result
+                    type: console
+                    with:
+                      message: "{% if steps.evaluate_result.output.block_ok == 'true' %}Added {{ steps.set_object_names.output.address_name }} to FortiGate group {{ consts.address_group }} for {{ steps.set_alert_context.output.source_ip }}.{% else %}FortiGate group add FAILED (or IP already in the group) for {{ steps.set_alert_context.output.source_ip }}: {{ steps.evaluate_result.output.block_detail }}{% endif %}"
 
-              - name: record_outcome
-                type: cases.addComment
-                with:
-                  case_id: "{{ steps.resolve_case_id.output.case_id }}"
-                  comment: |
-                    Perimeter block {% if steps.evaluate_result.output.block_ok == 'true' %}APPLIED{% else %}FAILED (or already in place){% endif %} for {{ steps.set_alert_context.output.source_ip }}.
-                    - Firewall: FortiGate address object "{{ steps.set_object_names.output.address_name }}" in group "{{ consts.address_group }}" (no automatic expiry)
-                    - Trigger: {{ steps.set_alert_context.output.rule_name }}, alert {{ steps.set_alert_context.output.alert_id }}
-                    - Response: {{ steps.evaluate_result.output.block_detail }}
+                  - name: record_outcome
+                    type: cases.addComment
+                    with:
+                      case_id: "{{ steps.resolve_case_id.output.case_id }}"
+                      comment: |
+                        Perimeter block {% if steps.evaluate_result.output.block_ok == 'true' %}APPLIED{% else %}FAILED (or already in place){% endif %} for {{ steps.set_alert_context.output.source_ip }}.
+                        - Firewall: FortiGate address object "{{ steps.set_object_names.output.address_name }}" in group "{{ consts.address_group }}" (no automatic expiry)
+                        - Trigger: {{ steps.set_alert_context.output.rule_name }}, alert {{ steps.set_alert_context.output.alert_id }}
+                        - Response: {{ steps.evaluate_result.output.block_detail }}
 
-                    To lift the block, run the FortiGate unblock workflow for {{ steps.set_alert_context.output.source_ip }}, or remove the member and then the object:
-                      DELETE /api/v2/cmdb/firewall/addrgrp/{{ consts.address_group }}/member/{{ steps.set_object_names.output.address_name }}
-                      DELETE /api/v2/cmdb/firewall/address/{{ steps.set_object_names.output.address_name }}
-                on-failure:
-                  continue: true
+                        To lift the block, run the FortiGate unblock workflow for {{ steps.set_alert_context.output.source_ip }}, or remove the member and then the object:
+                          DELETE /api/v2/cmdb/firewall/addrgrp/{{ consts.address_group }}/member/{{ steps.set_object_names.output.address_name }}
+                          DELETE /api/v2/cmdb/firewall/address/{{ steps.set_object_names.output.address_name }}
+                    on-failure:
+                      continue: true
+                else:
+                  - name: log_block_rejected
+                    type: console
+                    with:
+                      message: "Block NOT applied for {{ steps.set_alert_context.output.source_ip }}: the analyst rejected the approval request ({{ steps.approve_block.output.respondedBy }})."
+
+                  - name: record_rejection
+                    type: cases.addComment
+                    with:
+                      case_id: "{{ steps.resolve_case_id.output.case_id }}"
+                      comment: |
+                        Perimeter block NOT applied for {{ steps.set_alert_context.output.source_ip }}: rejected by {{ steps.approve_block.output.respondedBy }}.
+                        - Notes: {{ steps.approve_block.output.response.notes | default: '(none)' }}
+                        - Trigger: {{ steps.set_alert_context.output.rule_name }}, alert {{ steps.set_alert_context.output.alert_id }}
+                    on-failure:
+                      continue: true
 
   - name: log_summary
     type: console
