@@ -52,8 +52,10 @@ description: >-
   interrupted. Domains and CIDR ranges are not supported. Manual runs accept
   up to 25 comma-separated agent IDs, or `all` to target recently seen Linux
   endpoints after mandatory approval. `status` is read-only and lists
-  workflow-owned firewall state. Leave `enable_enforce` false until audit
-  results and `protected_ips` have been checked for the selected environment.
+  workflow-owned firewall state. After the final nftables address is unblocked,
+  the workflow removes its exact owned table; unfamiliar or nonempty state is
+  left untouched. Leave `enable_enforce` false until audit results and
+  `protected_ips` have been checked for the selected environment.
   A multi-endpoint enforcement run requires every selected endpoint to detect
   the same backend; use status results and separate runs for a mixed fleet.
 enabled: true
@@ -104,7 +106,7 @@ consts:
   endpoint_metadata_index: metrics-endpoint.metadata_current_*
   # The probe embeds both forms. Their combined bound keeps the probe and
   # backend-specific mutation commands safely below 8192 characters.
-  max_protected_command_chars: 3500
+  max_protected_command_chars: 1200
 
 steps:
   # Manual values override alert fields. An alert run always blocks and must
@@ -743,6 +745,38 @@ steps:
           if [ "$r" = 2 ]; then [ "$hi" = 0 ] || ne add || exit 65; exit 60; fi
           if [ "$r" = 0 ]; then [ "$hi" = 0 ] || ne add || exit 65; exit 62; fi
           verified=absent
+          cleanup_nft() {
+            v4=$(nft list set inet "$T" blocked_v4 2>/dev/null) || return 1
+            v6=$(nft list set inet "$T" blocked_v6 2>/dev/null) || return 1
+            printf '%s\n%s\n' "$v4" "$v6" | grep -Eq 'elements[[:space:]]*=' && return 1
+            printf '%s\n' "$v4" | grep -F 'type ipv4_addr' >/dev/null || return 1
+            printf '%s\n' "$v6" | grep -F 'type ipv6_addr' >/dev/null || return 1
+            a=$(nft -a list table inet "$T" 2>/dev/null) || return 1
+            [ "$(printf '%s\n' "$a" | awk 'NF{n++} END{print n+0}')" = 23 ] || return 1
+            [ "$(printf '%s\n' "$a" | grep -c '# handle')" = 9 ] || return 1
+            [ "$(printf '%s\n' "$a" | grep -Fc "comment \"$C\"")" = 5 ] || return 1
+            [ "$(printf '%s\n' "$a" | grep -Ec '^[[:space:]]*set blocked_v[46] \{ # handle [0-9]+$')" = 2 ] || return 1
+            [ "$(printf '%s\n' "$a" | grep -Ec '^[[:space:]]*chain block_(input|output) \{ # handle [0-9]+$')" = 2 ] || return 1
+            ci=$(nft -a list chain inet "$T" block_input 2>/dev/null) || return 1
+            co=$(nft -a list chain inet "$T" block_output 2>/dev/null) || return 1
+            [ "$(printf '%s\n' "$ci" | grep -c '# handle')" = 3 ] || return 1
+            [ "$(printf '%s\n' "$co" | grep -c '# handle')" = 3 ] || return 1
+            [ "$(printf '%s\n' "$ci" | grep -Ec "^[[:space:]]*ip saddr @blocked_v4 counter packets [0-9]+ bytes [0-9]+ drop comment \"$CIN\" # handle [0-9]+$")" = 1 ] || return 1
+            [ "$(printf '%s\n' "$ci" | grep -Ec "^[[:space:]]*ip6 saddr @blocked_v6 counter packets [0-9]+ bytes [0-9]+ drop comment \"$CIN\" # handle [0-9]+$")" = 1 ] || return 1
+            [ "$(printf '%s\n' "$co" | grep -Ec "^[[:space:]]*ip daddr @blocked_v4 counter packets [0-9]+ bytes [0-9]+ drop comment \"$COUT\" # handle [0-9]+$")" = 1 ] || return 1
+            [ "$(printf '%s\n' "$co" | grep -Ec "^[[:space:]]*ip6 daddr @blocked_v6 counter packets [0-9]+ bytes [0-9]+ drop comment \"$COUT\" # handle [0-9]+$")" = 1 ] || return 1
+            printf '%s\n' "$ci" | grep -Eq 'type filter hook input priority (filter )?- ?10; policy accept;' || return 1
+            printf '%s\n' "$co" | grep -Eq 'type filter hook output priority (filter )?- ?10; policy accept;' || return 1
+            b=$(nft -a list table inet "$T" 2>/dev/null) || return 1
+            [ "$a" = "$b" ] || return 1
+            nft delete table inet "$T" >/dev/null 2>&1 || return 2
+            nft list table inet "$T" >/dev/null 2>&1 && return 2
+            nft list ruleset >/dev/null 2>&1 || return 2
+            return 0
+          }
+          cleanup_nft
+          cr=$?
+          [ "$cr" != 2 ] || exit 62
         fi
         {%- elsif expected == "iptables" %}
         [ "$FAMILY" = 6 ] && XT=ip6tables || XT=iptables
