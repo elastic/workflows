@@ -11,8 +11,9 @@ template-metadata:
     approval. Enforcement is refused when selected hosts detect different
     backends; inspect and run each backend group separately. Refuses ambiguous
     or unsupported hosts and protected addresses. UFW rules persist; other
-    backend rules are runtime-only. Fleet-wide runs also require read access
-    to Endpoint metadata.
+    backend rules are runtime-only. UFW denies new connections but does not
+    terminate sessions already accepted by UFW. Fleet-wide runs also require
+    read access to Endpoint metadata.
   solutions: [security]
   categories: [response]
   install:
@@ -48,10 +49,12 @@ description: >-
   policies. It manages only tagged INPUT and OUTPUT rules; FORWARD traffic,
   routed containers and VMs are not covered. UFW changes persist through
   reboot. firewalld direct, nftables and iptables changes are runtime-only and
-  may disappear after reload or reboot. New and existing connections may be
-  interrupted. Domains and CIDR ranges are not supported. Manual runs accept
-  up to 25 comma-separated agent IDs, or `all` to target recently seen Linux
-  endpoints after mandatory approval. `status` is read-only and lists
+  may disappear after reload or reboot. UFW denies new connections, but
+  sessions already accepted by UFW can continue until they end. Other backends
+  may interrupt existing connections. Domains and CIDR ranges are not
+  supported. Manual runs accept up to 25 comma-separated agent IDs, or `all`
+  to target recently seen Linux endpoints after mandatory approval. `status`
+  is read-only and lists
   workflow-owned firewall state. After the final nftables address is unblocked,
   the workflow removes its exact owned table; unfamiliar or nonempty state is
   left untouched. Leave `enable_enforce` false until audit results and
@@ -106,7 +109,7 @@ consts:
   endpoint_metadata_index: metrics-endpoint.metadata_current_*
   # The probe embeds both forms. Their combined bound keeps the probe and
   # backend-specific mutation commands safely below 8192 characters.
-  max_protected_command_chars: 1200
+  max_protected_command_chars: 800
 
 steps:
   # Manual values override alert fields. An alert run always blocks and must
@@ -260,6 +263,8 @@ steps:
       {%- assign listed = false -%}
       {%- assign needle = "," | append: canonical | append: "," -%}
       {%- if canonical != "" and steps.canonicalize.output.protected contains needle -%}{%- assign listed = true -%}{%- endif -%}
+      {%- assign safe_ip = "" -%}
+      {%- if ipv4 or ipv6 -%}{%- assign safe_ip = canonical -%}{%- endif -%}
       {%- assign protected = consts.protected_ips | default: "" | downcase | replace: " ", "" | strip -%}
       {%- assign protected_bad = protected | remove: "0" | remove: "1" | remove: "2" | remove: "3" | remove: "4" | remove: "5" | remove: "6" | remove: "7" | remove: "8" | remove: "9" | remove: "a" | remove: "b" | remove: "c" | remove: "d" | remove: "e" | remove: "f" | remove: "." | remove: ":" | remove: "," -%}
       {%- assign protected_head = protected | slice: 0, 1 -%}{%- assign protected_tail = protected | slice: -1, 1 -%}
@@ -272,7 +277,7 @@ steps:
       {%- elsif count == 1 and steps.context.output.os != "linux" -%}{%- assign ready = false -%}{%- assign reason = "Only Linux endpoint alerts are supported." -%}
       {%- elsif action != "block" and action != "unblock" and action != "status" -%}{%- assign ready = false -%}{%- assign reason = "action must be block, unblock, or status." -%}
       {%- elsif action != "status" and raw == "" -%}{%- assign ready = false -%}{%- assign reason = "Provide one IP address or use an alert carrying source.ip or destination.ip." -%}
-      {%- elsif action != "status" and ipv4 == false and ipv6 == false -%}{%- assign ready = false -%}{%- assign reason = "The target must be one IPv4 or IPv6 address, not a domain, URL, port, CIDR or range." -%}
+      {%- elsif raw != "" and ipv4 == false and ipv6 == false -%}{%- assign ready = false -%}{%- assign reason = "The target must be one IPv4 or IPv6 address, not a domain, URL, port, CIDR or range." -%}
       {%- elsif agents == "" or steps.normalize.output.agent_invalid_chars != "" or agents contains ",," or agents_edge == "," or agents_tail == "," -%}{%- assign ready = false -%}{%- assign reason = "Provide valid comma-separated Elastic Agent IDs, or all." -%}
       {%- elsif scope != "all" and agent_count > consts.max_agents -%}{%- assign ready = false -%}{%- assign reason = "Too many agent IDs; the maximum is " | append: consts.max_agents | append: "." -%}
       {%- elsif protected_bad == "too_long" -%}{%- assign ready = false -%}{%- assign reason = "consts.protected_ips is too long for the Execute response action command." -%}
@@ -281,7 +286,7 @@ steps:
       {%- elsif action == "block" and listed -%}{%- assign ready = false -%}{%- assign reason = "Refusing to block an address in consts.protected_ips." -%}
       {%- endif -%}
       {"ready":{{ ready }},"reason":{{ reason | json }},"action":{{ action | json }},
-       "ip":{{ canonical | json }},"family":{% if ipv6 %}6{% else %}4{% endif %},
+       "ip":{{ safe_ip | json }},"family":{% if ipv6 %}6{% else %}4{% endif %},
        "agents":{{ agents | json }},"scope":{{ scope | json }},"agent_count":{{ agent_count }}}
 
   # `all` discovers recently seen Linux endpoints. Explicit IDs avoid the
@@ -571,9 +576,10 @@ steps:
         WARNING Linux firewall backends={{ steps.detect.output.backends }}.
         Supported backends: active firewalld, active UFW for IPv4, standalone
         nftables, and iptables/ip6tables fallback. UFW rules persist; all other
-        rules are runtime-only. Only host INPUT and OUTPUT are covered. New and
-        existing connections may be interrupted. FORWARD traffic, routed
-        containers and VMs are not covered.
+        rules are runtime-only. UFW denies new connections but sessions already
+        accepted by UFW can continue until they end. Other backends may
+        interrupt existing connections. Only host INPUT and OUTPUT are covered.
+        FORWARD traffic, routed containers and VMs are not covered.
 
   # Render only the selected adapter, keeping the Execute command bounded.
   - name: build_command
@@ -615,6 +621,32 @@ steps:
         fi
         [ "$BACKEND" = "$EXPECTED" ] || exit 60
         {%- assign expected = steps.detect.output.backends %}
+        # Never report an unblock as complete while this workflow's exact
+        # target remains owned by another backend.
+        if [ "$ACTION" = unblock ]; then
+          {%- unless expected == "nftables" %}
+          if command -v nft >/dev/null 2>&1; then
+            if nft list ruleset >/dev/null 2>&1; then
+              [ "$FAMILY" = 6 ] && ns=blocked_v6 || ns=blocked_v4
+              if nft list table inet elastic_wf_ipblock >/dev/null 2>&1; then
+                nft list set inet elastic_wf_ipblock "$ns" >/dev/null 2>&1 || exit 60
+                if nft "get element inet elastic_wf_ipblock $ns { $IP }" >/dev/null 2>&1; then exit 66
+                else nr=$?; [ "$nr" = 1 ] || exit 60; fi
+              fi
+            fi
+          fi
+          {%- endunless %}
+          {%- unless expected == "iptables" %}
+          [ "$FAMILY" = 6 ] && ox=ip6tables || ox=iptables
+          if command -v "$ox" >/dev/null 2>&1; then
+            "$ox" -w 5 -S >/dev/null 2>&1 || exit 60
+            if "$ox" -w 5 -C INPUT -s "$IP" -m comment --comment "$CIN" -j DROP >/dev/null 2>&1; then exit 66
+            else xr=$?; [ "$xr" = 1 ] || exit 60; fi
+            if "$ox" -w 5 -C OUTPUT -d "$IP" -m comment --comment "$COUT" -j DROP >/dev/null 2>&1; then exit 66
+            else xr=$?; [ "$xr" = 1 ] || exit 60; fi
+          fi
+          {%- endunless %}
+        fi
         {%- if expected == "firewalld" %}
         firewall-cmd --direct --get-all-rules >/dev/null 2>&1 || exit 60
         [ "$FAMILY" = 6 ] && FAM=ipv6 || FAM=ipv4
@@ -896,11 +928,13 @@ steps:
           {%- elsif code == "63" -%}{%- assign status = "Owned firewall state is ambiguous or malformed" -%}
           {%- elsif code == "64" -%}{%- assign status = "Target became reserved, protected or endpoint-local before mutation" -%}
           {%- elsif code == "65" -%}{%- assign status = "Firewall change failed and the previous state could not be fully restored" -%}
+          {%- elsif code == "66" -%}{%- assign status = "Unblock refused because this target remains owned by another firewall backend" -%}
           {%- elsif st.wasSuccessful != true or code != "0" -%}{%- assign status = "Firewall Execute action failed" -%}
           {%- elsif parts.size != 6 or parts[0] != "OK" or parts[1] != steps.decision.output.action or parts[2] != probe.backend or parts[3] != family -%}{%- assign status = "Malformed firewall verification receipt" -%}
           {%- elsif steps.decision.output.action == "block" and parts[5] != "present" -%}{%- assign status = "Firewall block was not verified present" -%}
           {%- elsif steps.decision.output.action == "unblock" and parts[5] != "absent" -%}{%- assign status = "Firewall unblock was not verified absent" -%}
           {%- else -%}{%- assign state = "verified" -%}{%- assign status = "Verified" -%}{%- assign changed = parts[4] -%}
+            {%- if probe.backend == "ufw" and steps.decision.output.action == "block" -%}{%- assign status = "Verified for new connections; UFW may allow already-established sessions to continue until they end" -%}{%- endif -%}
           {%- endif -%}
           {%- if state == "verified" -%}{%- assign verified = verified | plus: 1 -%}{%- if changed == "no" -%}{%- assign unchanged = unchanged | plus: 1 -%}{%- endif -%}
           {%- elsif state == "pending" -%}{%- assign pending = pending | plus: 1 -%}
@@ -928,7 +962,10 @@ steps:
       {%- elsif steps.mutation.output.pending > 0 -%}{%- assign outcome = "unknown" -%}{%- assign reason = steps.mutation.output.pending | append: " firewall action(s) are pending" -%}
       {%- elsif steps.mutation.output.failed > 0 -%}{%- assign outcome = "failed" -%}{%- assign reason = steps.mutation.output.failed | append: " firewall action(s) failed" -%}
       {%- elsif steps.mutation.output.verified == steps.detect.output.supported -%}
-        {%- assign outcome = "verified" -%}{%- assign reason = "Firewall state verified on every supported endpoint" -%}
+        {%- assign outcome = "verified" -%}
+        {%- if steps.decision.output.action == "block" and steps.detect.output.backends == "ufw" -%}
+          {%- assign reason = "UFW rules verified for new connections; already-established sessions may continue until they end" -%}
+        {%- else -%}{%- assign reason = "Firewall state verified on every supported endpoint" -%}{%- endif -%}
       {%- else -%}{%- assign outcome = "failed" -%}{%- assign reason = "Not every supported endpoint returned a verified result" -%}
       {%- endif -%}
       {"outcome":{{ outcome | json }},"reason":{{ reason | json }}}
