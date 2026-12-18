@@ -1,0 +1,619 @@
+template-metadata:
+  slug: cyberhaven-resync-incident-updates
+  version: "1.0.0"
+  availability: ">=9.7.0"
+  name: "Cyberhaven - Resync incident updates"
+  description: >-
+    Keep the Elastic Security alerts of the Cyberhaven detection rule in step with
+    their Cyberhaven incidents. Every minute it finds the incidents that changed in
+    Cyberhaven and applies the differences to each alert: status and close reason,
+    assignee, and duplicate alerts, with a note that records the Cyberhaven values.
+    It needs the Cyberhaven integration installed, with its Cyberhaven External
+    Alerts detection rule enabled, and a Cyberhaven connector.
+  solutions: [security]
+  categories: [integration]
+  install:
+    form:
+      - name: cyberhaven-connector
+        label: "Cyberhaven connector"
+        description: >-
+          The Cyberhaven connector. If you don't have one yet, click "Create new" and
+          configure it with your Cyberhaven API URL and an API key for a dedicated API
+          user that can read incidents and users and update incidents.
+        inputType: connector
+        connectorType: .cyberhaven
+        required: true
+      - name: rule-id
+        label: "Detection rule ID"
+        description: >-
+          The rule ID of the Cyberhaven External Alerts detection rule. The Cyberhaven
+          integration installs this rule with a fixed rule ID, the same in every Kibana
+          deployment and space, so keep the default value.
+        inputType: text
+        required: true
+        default: 892c6292-1e72-4089-b305-358a7b581ed4
+
+version: "1"
+name: Cyberhaven - Resync incident updates
+description: >-
+  Every minute (or on demand), brings Cyberhaven incident changes into the Elastic Security alerts
+  of the Cyberhaven detection rule. It finds the Cyberhaven incidents ingested and the alerts the
+  rule created since the last completed run (the checkpoint) and works through them in chunks of
+  10 incidents. For each incident it compares the newest Cyberhaven version with the alert and
+  applies the differences in parallel: status and close reason, assignee, and duplicate alerts,
+  with a note that records the Cyberhaven values. The alert follows the newest Cyberhaven version,
+  unless a person changed the alert's status after that version. The Cyberhaven assignee (a
+  Cyberhaven user ID) is read with the Cyberhaven connector and matched to an Elastic user by
+  email; when Cyberhaven removes the assignee, the user mirrored from Cyberhaven is removed from the
+  alert. This workflow only reads from Cyberhaven and never updates an incident there. If any
+  change fails, the run fails on purpose so the next run repeats the same window, for up to an
+  hour. Requires the Cyberhaven integration to be installed and its Cyberhaven External Alerts
+  detection rule to be enabled: the integration ingests the incidents this workflow reads, and the
+  rule creates the alerts it updates.
+enabled: true
+tags:
+  - cyberhaven
+  - incident-sync
+
+settings:
+  timeout: 15m
+  # The planning steps are long Liquid loops over each chunk's incidents and their alerts. This
+  # raises the Liquid render time limit from the default 1 second to the maximum, 2 seconds.
+  liquid:
+    renderLimit: 2000
+
+consts:
+  # The rule ID (the rule_id field, not the ID in the rule's page URL) of the "Cyberhaven External
+  # Alerts" detection rule. The Cyberhaven integration installs this rule with the fixed rule ID
+  # 892c6292-1e72-4089-b305-358a7b581ed4, the same in every Kibana deployment and space, so don't
+  # change this value. Only the alerts of this rule are kept in step with their incidents.
+  rule_id: __install__.rule-id
+  # The Cyberhaven integration's incident data streams. They hold every ingested version of each
+  # incident; the workflow always compares the newest one (highest last_modified).
+  incidents_index: logs-cyberhaven.incident-*
+  # The window starts this long before the previous completed run started, to cover documents that
+  # became searchable late.
+  overlap_ms: 120000
+  # First run, or a checkpoint older than this: look back this far (30 days, the rule's suppression window).
+  max_lookback_ms: 2592000000
+  # Failed changes hold the checkpoint (every run retries them) for at most this long (1 hour). After
+  # that the run logs them and completes, so one change that can never succeed cannot stall the sync.
+  hold_ms: 3600000
+  # Incidents compared and updated per chunk; the chunks run one after another.
+  chunk_size: 10
+
+triggers:
+  - type: scheduled
+    with:
+      every: 1m
+  - type: manual
+
+steps:
+  # 1. Checkpoint: the start of the last completed run of this workflow. The recent runs show how
+  #    long failed changes have been holding the checkpoint: since the oldest run after the last
+  #    completed one. Nothing is synced until the space has the rule's alerts index and Cyberhaven
+  #    incidents; without that check, every run fails in a new space until the rule writes its
+  #    first alert.
+  - name: last_run
+    type: kibana.request
+    with:
+      method: GET
+      path: "/s/{{ workflow.spaceId }}/api/workflows/workflow/{{ workflow.id }}/executions"
+      query:
+        statuses: completed
+        size: 1
+        sortField: createdAt
+        sortOrder: desc
+        omitStepRuns: true
+    on-failure:
+      retry:
+        max-attempts: 3
+        delay: 5s
+
+  - name: recent_runs
+    type: kibana.request
+    with:
+      method: GET
+      path: "/s/{{ workflow.spaceId }}/api/workflows/workflow/{{ workflow.id }}/executions"
+      query:
+        size: 100
+        sortField: createdAt
+        sortOrder: desc
+        omitStepRuns: true
+    on-failure:
+      retry:
+        max-attempts: 3
+        delay: 5s
+
+  - name: indices_ready
+    type: elasticsearch.request
+    with:
+      method: GET
+      path: "/{{ consts.incidents_index }},.alerts-security.alerts-{{ workflow.spaceId }}/_field_caps?fields=kibana.alert.rule.rule_id,cyberhaven.incident.last_modified&ignore_unavailable=true&allow_no_indices=true"
+    on-failure:
+      retry:
+        max-attempts: 3
+        delay: 5s
+
+  # Everything that comes straight from the three requests above. A first run (no completed run yet)
+  # starts its checkpoint in 1970; the window step then raises it to the 30-day floor.
+  - name: clock
+    type: data.set
+    with:
+      now_ms: "${{ 'now' | date: '%s%L' | plus: 0 }}"
+      floor_ms: "${{ 'now' | date: '%s%L' | plus: 0 | minus: consts.max_lookback_ms }}"
+      checkpoint_ms: "${{ steps.last_run.output.results[0].startedAt | default: '1970-01-01T00:00:00Z' | date: '%s%L' | plus: 0 | minus: consts.overlap_ms }}"
+      previous_start: "{{ steps.last_run.output.results[0].startedAt | default: '' }}"
+      hold_start_ms: "{%- assign start = '' -%}{%- assign stop = false -%}{%- for r in steps.recent_runs.output.results -%}{%- unless stop -%}{%- if r.status == 'completed' -%}{%- assign stop = true -%}{%- elsif r.status != 'skipped' -%}{%- assign start = r.startedAt | default: r.createdAt -%}{%- endif -%}{%- endunless -%}{%- endfor -%}{{ start | default: 'now' | date: '%s%L' }}"
+      ready: "{% if steps.indices_ready.output.fields['kibana.alert.rule.rule_id'] and steps.indices_ready.output.fields['cyberhaven.incident.last_modified'] %}true{% else %}false{% endif %}"
+      failed_total: 0
+      failures: ""
+      applied: 0
+
+  # since_ms is the window start used by the queries; held_ms is how long runs have been failing.
+  - name: window
+    type: data.set
+    with:
+      since_ms: "${{ variables.checkpoint_ms | at_least: variables.floor_ms }}"
+      held_ms: "${{ variables.now_ms | minus: variables.hold_start_ms }}"
+
+  # 2. Candidates: incidents that have an alert from the rule and either a document ingested since
+  #    the checkpoint or an alert created since then (for example by a gap fill). Newest first, so
+  #    that if more than 10,000 changed, the most recent ones are checked.
+  - name: candidates
+    type: elasticsearch.esql.query
+    if: "${{ variables.ready == 'true' }}"
+    with:
+      query: >-
+        FROM {{ consts.incidents_index }}, .alerts-security.alerts-{{ workflow.spaceId }} METADATA _index
+        | EVAL is_alert = _index LIKE "*alerts-security*"
+        | WHERE (is_alert AND kibana.alert.rule.rule_id == ?)
+            OR (NOT is_alert AND event.ingested >= TO_DATETIME(?))
+        | EVAL iid = CASE(is_alert, kibana.alert.original_event.id, event.id)
+        | WHERE iid IS NOT NULL
+        | STATS alerts = COUNT(*) WHERE is_alert,
+            newest_alert = MAX(@timestamp) WHERE is_alert,
+            ingested = MAX(event.ingested) WHERE NOT is_alert
+          BY iid
+        | WHERE alerts > 0 AND (ingested IS NOT NULL OR newest_alert >= TO_DATETIME(?))
+        | EVAL last_change = GREATEST(COALESCE(ingested, newest_alert), newest_alert)
+        | SORT last_change DESC
+        | KEEP iid
+        | LIMIT 10000
+      params:
+        - "{{ consts.rule_id }}"
+        - "${{ variables.since_ms }}"
+        - "${{ variables.since_ms }}"
+      filter:
+        bool:
+          minimum_should_match: 1
+          should:
+            - range:
+                event.ingested:
+                  gte: "{{ variables.since_ms }}"
+                  format: epoch_millis
+            - term:
+                kibana.alert.rule.rule_id: "{{ consts.rule_id }}"
+      columnar: true
+
+  # The candidate IDs, and the position in that list where each chunk of chunk_size (10) incidents
+  # starts: 0, 10, 20, ...
+  - name: chunk_setup
+    type: data.set
+    with:
+      ids_json: "{% if steps.candidates.output.values.size > 0 %}{{ steps.candidates.output.values[0] | json }}{% else %}[]{% endif %}"
+      chunk_starts_text: "{%- assign out = '' -%}{%- for id in steps.candidates.output.values[0] -%}{%- assign m = forloop.index0 | modulo: consts.chunk_size -%}{%- if m == 0 -%}{%- capture out -%}{{ out }},{{ forloop.index0 }}{%- endcapture -%}{%- endif -%}{%- endfor -%}[{{ out | remove_first: ',' }}]"
+      limit_note: "{% if steps.candidates.output.values[0].size >= 10000 %} More than 10,000 incidents changed since the checkpoint: only the 10,000 most recent were checked.{% endif %}"
+
+  - name: chunk_list
+    type: data.set
+    with:
+      incident_ids: "${{ variables.ids_json | json_parse }}"
+      chunk_starts: "${{ variables.chunk_starts_text | json_parse }}"
+
+  - name: log_window
+    type: console
+    with:
+      message: "{% if variables.ready != 'true' %}The space has no Cyberhaven incidents or no alerts index yet, so there is nothing to sync.{% else %}Checkpoint {{ variables.previous_start | default: 'none' }}; window starts at {{ variables.since_ms }} ms; {{ variables.incident_ids.size | default: 0 }} candidate incidents in {{ variables.chunk_starts.size }} chunks.{{ variables.limit_note }}{% endif %}"
+
+  # 3. Compare and apply, one chunk of incidents at a time.
+  - name: chunks
+    type: foreach
+    foreach: "${{ variables.chunk_starts }}"
+    steps:
+      - name: chunk_ids
+        type: data.set
+        with:
+          ids: "${{ variables.incident_ids | slice: foreach.item, consts.chunk_size }}"
+
+      # One row per incident: its newest Cyberhaven version (by last_modified) next to its primary
+      # (oldest) alert, and the status decision.
+      # action is close, reclose (closed on both sides, other reason), reopen or none. It is none
+      # when a person changed the alert's status after the newest Cyberhaven version: a status change
+      # with an empty workflow_user was made by an API key (this workflow), not by a person.
+      # Reasons are compared in Cyberhaven terms. An alert closed as `other` matches every Cyberhaven
+      # reason that has no Elastic equivalent, and the custom Elastic reason "Destination not at
+      # risk" matches invalid_destination_not_risk.
+      # asg_kind is id (a 28-character Cyberhaven user ID), none (no assignee) or other (text set
+      # from Elastic, such as a username, which is left alone).
+      # Columns: 0 iid, 1 action, 2 Elastic close reason to set, 3 Cyberhaven close reason,
+      # 4 Cyberhaven close note, 5 asg_kind, 6 Cyberhaven assignee, 7 newest Cyberhaven version ms,
+      # 8 alert _id, 9 alert tags, 10 alert assignee profile IDs, 11 IDs of every open alert.
+      - name: states
+        type: elasticsearch.esql.query
+        with:
+          query: >-
+            FROM {{ consts.incidents_index }}, .alerts-security.alerts-{{ workflow.spaceId }} METADATA _index, _id
+            | EVAL is_alert = _index LIKE "*alerts-security*"
+            | WHERE (is_alert AND kibana.alert.rule.rule_id == ?) OR NOT is_alert
+            | EVAL iid = CASE(is_alert, kibana.alert.original_event.id, event.id),
+                lm = cyberhaven.incident.last_modified,
+                c_status = COALESCE(cyberhaven.incident.status, ""),
+                c_reason = COALESCE(cyberhaven.incident.close_reason, ""),
+                c_assignee = COALESCE(cyberhaven.incident.assigned_to, ""),
+                c_note = COALESCE(TO_STRING(cyberhaven.incident.close_note), ""),
+                a_status_k = COALESCE(kibana.alert.workflow_status, "open"),
+                a_reason_k = COALESCE(kibana.alert.workflow_reason, ""),
+                a_user_k = COALESCE(kibana.alert.workflow_user, ""),
+                a_changed_k = COALESCE(TO_LONG(kibana.alert.workflow_status_updated_at), 0),
+                a_tags_s = COALESCE(MV_CONCAT(kibana.alert.workflow_tags, "|~|"), ""),
+                a_asg_s = COALESCE(MV_CONCAT(kibana.alert.workflow_assignee_ids, "|~|"), "")
+            | STATS ch_lm = MAX(lm) WHERE NOT is_alert,
+                ch_status = LAST(c_status, lm) WHERE NOT is_alert,
+                ch_reason = LAST(c_reason, lm) WHERE NOT is_alert,
+                ch_assignee = LAST(c_assignee, lm) WHERE NOT is_alert,
+                ch_note = LAST(c_note, lm) WHERE NOT is_alert,
+                alert_id = FIRST(_id, @timestamp) WHERE is_alert,
+                a_status = FIRST(a_status_k, @timestamp) WHERE is_alert,
+                a_reason = FIRST(a_reason_k, @timestamp) WHERE is_alert,
+                a_user = FIRST(a_user_k, @timestamp) WHERE is_alert,
+                a_changed = FIRST(a_changed_k, @timestamp) WHERE is_alert,
+                a_tags = FIRST(a_tags_s, @timestamp) WHERE is_alert,
+                a_asg = FIRST(a_asg_s, @timestamp) WHERE is_alert,
+                open_ids = VALUES(_id) WHERE is_alert AND kibana.alert.workflow_status != "closed"
+              BY iid
+            | WHERE alert_id IS NOT NULL AND ch_lm IS NOT NULL
+            | EVAL ch_ms = TO_LONG(ch_lm),
+                a_state = CASE(a_status == "closed", "closed", "open"),
+                ch_state = CASE(ch_status == "closed", "closed", "open"),
+                target_reason = CASE(ch_reason == "valid", "true_positive",
+                  ch_reason == "invalid_user_exempt", "benign_positive",
+                  ch_reason == "invalid_data_mislabled", "false_positive",
+                  "other"),
+                a_reason_ch = CASE(a_reason == "true_positive", "valid",
+                  a_reason == "benign_positive", "invalid_user_exempt",
+                  a_reason == "false_positive", "invalid_data_mislabled",
+                  a_reason == "Destination not at risk", "invalid_destination_not_risk",
+                  "invalid_other"),
+                ch_reason_cmp = CASE(ch_reason == "" OR ch_reason == "reason_unspecified", "invalid_other", ch_reason),
+                reason_matches = a_reason_ch == ch_reason_cmp OR (a_reason == "other" AND target_reason == "other"),
+                person_newer = a_user != "" AND a_changed > ch_ms,
+                action = CASE(person_newer, "none",
+                  a_state == "open" AND ch_state == "closed", "close",
+                  a_state == "closed" AND ch_state == "open", "reopen",
+                  ch_state == "closed" AND NOT reason_matches, "reclose",
+                  "none"),
+                asg_kind = CASE(ch_assignee == "", "none",
+                  LENGTH(ch_assignee) == 28 AND NOT ch_assignee LIKE "*@*", "id",
+                  "other"),
+                open_ids = COALESCE(MV_CONCAT(open_ids, ","), "")
+            | KEEP iid, action, target_reason, ch_reason, ch_note, asg_kind, ch_assignee, ch_ms, alert_id, a_tags, a_asg, open_ids
+            | LIMIT 1000
+          params:
+            - "{{ consts.rule_id }}"
+          filter:
+            bool:
+              minimum_should_match: 1
+              should:
+                - terms:
+                    event.id: "${{ variables.ids }}"
+                - terms:
+                    kibana.alert.original_event.id: "${{ variables.ids }}"
+
+      # The status lists (from each row's action), duplicates, and the alerts whose assignee may
+      # change. The assignee is considered only when the newest Cyberhaven version is not older than
+      # the last push of an Elastic assignee (the cyberhaven_assignee_pushed marker), so older
+      # Cyberhaven values that are still in flight are ignored. A Cyberhaven user ID goes to the
+      # lookup list; no assignee in Cyberhaven, on an alert that has a mirrored user (the
+      # cyberhaven_assignee marker), removes that user.
+      - name: plan
+        type: data.set
+        with:
+          plan_text: |-
+            {%- assign close = '' -%}{%- assign reclose = '' -%}{%- assign reopen = '' -%}{%- assign asg = '' -%}{%- assign lookup = '' -%}
+            {%- for r in steps.states.output.values -%}
+              {%- assign iid = r[0] -%}
+              {%- assign action = r[1] -%}
+              {%- assign ch_reason = r[3] | default: '' -%}
+              {%- assign ch_note = r[4] | default: '' -%}
+              {%- assign ch_ms = r[7] | plus: 0 -%}
+              {%- assign alert_id = r[8] -%}
+              {%- assign a_tags_s = r[9] | default: '' -%}
+              {%- assign a_tags = a_tags_s | split: '|~|' -%}
+              {%- assign a_asg_s = r[10] | default: '' -%}
+              {%- assign open_ids = r[11] | default: '' | split: ',' -%}
+
+              {%- for d in open_ids -%}{%- if d != '' and d != alert_id -%}
+                {%- capture dnote -%}Closed as a duplicate. Cyberhaven incident `{{ iid }}` is tracked on alert `{{ alert_id }}`.{%- endcapture -%}
+                {%- capture close -%}{{ close }},{"alert_id":{{ d | json }},"reason":"duplicate","note":{{ dnote | json }}}{%- endcapture -%}
+              {%- endif -%}{%- endfor -%}
+
+              {%- if action == 'close' or action == 'reclose' -%}
+                {%- capture cnote -%}Closed to match the Cyberhaven incident{% if ch_reason != '' and ch_reason != 'reason_unspecified' %} (close reason `{{ ch_reason }}`){% endif %}.{% if ch_note != '' %} Close note: {{ ch_note | truncate: 2000 }}{% endif %}{%- endcapture -%}
+                {%- capture entry -%}{"alert_id":{{ alert_id | json }},"reason":{{ r[2] | json }},"note":{{ cnote | json }}}{%- endcapture -%}
+                {%- if action == 'close' -%}{%- capture close -%}{{ close }},{{ entry }}{%- endcapture -%}
+                {%- else -%}{%- capture reclose -%}{{ reclose }},{{ entry }}{%- endcapture -%}{%- endif -%}
+              {%- elsif action == 'reopen' -%}
+                {%- capture reopen -%}{{ reopen }},{"alert_id":{{ alert_id | json }},"note":"Reopened to match the Cyberhaven incident."}{%- endcapture -%}
+              {%- endif -%}
+
+              {%- assign pushed_ms = 0 -%}{%- assign prev_tag = '' -%}
+              {%- for t in a_tags -%}
+                {%- if t contains 'cyberhaven_assignee_pushed:' -%}{%- assign pushed_ms = t | remove: 'cyberhaven_assignee_pushed:' | plus: 0 -%}
+                {%- elsif t contains 'cyberhaven_assignee:' -%}{%- assign prev_tag = t -%}{%- endif -%}
+              {%- endfor -%}
+              {%- if ch_ms >= pushed_ms -%}
+                {%- assign v = '' -%}{%- assign consider = false -%}
+                {%- if r[5] == 'id' -%}{%- assign v = r[6] -%}{%- assign consider = true -%}
+                {%- elsif r[5] == 'none' and prev_tag != '' -%}{%- assign consider = true -%}{%- endif -%}
+                {%- if consider -%}
+                  {%- assign a_asg = a_asg_s | split: '|~|' -%}
+                  {%- capture asg -%}{{ asg }},{"alert_id":{{ alert_id | json }},"value":{{ v | json }},"prev_tag":{{ prev_tag | json }},"assignees":{{ a_asg | json }}}{%- endcapture -%}
+                  {%- if v != '' -%}{%- unless lookup contains v -%}{%- capture lookup -%}{{ lookup }},{{ v | json }}{%- endcapture -%}{%- endunless -%}{%- endif -%}
+                {%- endif -%}
+              {%- endif -%}
+            {%- endfor -%}
+            {"close":[{{ close | remove_first: ',' }}],"reclose":[{{ reclose | remove_first: ',' }}],"reopen":[{{ reopen | remove_first: ',' }}],"assignee":[{{ asg | remove_first: ',' }}],"lookup":[{{ lookup | remove_first: ',' }}]}
+
+      - name: parse_plan
+        type: data.set
+        with:
+          plan: "${{ variables.plan_text | json_parse }}"
+
+      # 4. Assignee lookups: each Cyberhaven user ID's email with the Cyberhaven connector, then the
+      #    Elastic user profile with that email. The connector's error message starts with the
+      #    Cyberhaven HTTP status: [400] or [404] means the value is not a Cyberhaven user ID. Any
+      #    other failure (credentials, Cyberhaven unreachable, 429, 5xx), and a failed profile
+      #    lookup, defers that alert's assignee to the next run, so a short outage never marks an
+      #    assignee as unmapped.
+      - name: cyberhaven_users
+        type: parallel
+        if: "${{ variables.plan.lookup.size > 0 }}"
+        foreach: "${{ variables.plan.lookup }}"
+        concurrency: 10
+        mode: settled
+        steps:
+          - name: get_cyberhaven_user
+            type: cyberhaven.getUser
+            connector-id: __install__.cyberhaven-connector
+            with:
+              userId: "{{ foreach.item }}"
+
+      - name: cyberhaven_emails
+        type: data.set
+        with:
+          email_text: "{%- assign out = '' -%}{%- for res in steps.cyberhaven_users.output.results -%}{%- if res.status == 'completed' -%}{%- assign cu = res.output.resources | first -%}{%- assign e = cu.email | default: '' | downcase -%}{%- if e != '' -%}{%- capture out -%}{{ out }},{{ res.key | json }}:{{ e | json }}{%- endcapture -%}{%- endif -%}{%- endif -%}{%- endfor -%}{{ '{' }}{{ out | remove_first: ',' }}{{ '}' }}"
+          email_list_text: "{%- assign out = '' -%}{%- for res in steps.cyberhaven_users.output.results -%}{%- if res.status == 'completed' -%}{%- assign cu = res.output.resources | first -%}{%- assign e = cu.email | default: '' | downcase -%}{%- if e != '' -%}{%- capture out -%}{{ out }},{{ e | json }}{%- endcapture -%}{%- endif -%}{%- endif -%}{%- endfor -%}[{{ out | remove_first: ',' }}]"
+          ch_failed_text: "{%- assign out = '' -%}{%- for res in steps.cyberhaven_users.output.results -%}{%- if res.status != 'completed' -%}{%- assign m = res.error.message | default: '' | slice: 0, 5 -%}{%- unless m == '[404]' or m == '[400]' -%}{%- capture out -%}{{ out }},{{ res.key | json }}{%- endcapture -%}{%- endunless -%}{%- endif -%}{%- endfor -%}[{{ out | remove_first: ',' }}]"
+
+      - name: parse_emails
+        type: data.set
+        with:
+          ch_email: "${{ variables.email_text | json_parse }}"
+          emails: "${{ variables.email_list_text | json_parse | uniq }}"
+          ch_failed: "${{ variables.ch_failed_text | json_parse }}"
+
+      - name: profile_by_email
+        type: parallel
+        foreach: "${{ variables.emails }}"
+        concurrency: 20
+        mode: settled
+        steps:
+          - name: suggest_by_email
+            type: elasticsearch.request
+            with:
+              method: POST
+              path: /_security/profile/_suggest
+              body:
+                name: "{{ foreach.item }}"
+                size: 10
+
+      # Assignee decisions. The cyberhaven_assignee marker names the Elastic user mirrored from
+      # Cyberhaven (written by this workflow, or by the push workflow when it sends an Elastic
+      # assignee). Nothing changes while the incident's assignee still resolves to that marker, so a
+      # mirrored user that an analyst removed is not added back. When it differs, the new user is
+      # assigned and only the previously mirrored user is removed; other assignees stay. No assignee
+      # in Cyberhaven removes the mirrored user. An assignee with no Elastic user gets the unmapped
+      # marker and, once, a note.
+      - name: plan_assignee
+        type: data.set
+        with:
+          assignee_text: |-
+            {%- assign asgadd = '' -%}{%- assign asgrem = '' -%}{%- assign marks = '' -%}{%- assign notes = '' -%}{%- assign defer = '' -%}
+            {%- for a in variables.plan.assignee -%}
+              {%- assign v = a.value -%}
+              {%- assign prev_uid = '' -%}
+              {%- if a.prev_tag != '' -%}{%- unless a.prev_tag contains 'cyberhaven_assignee:unmapped:' -%}{%- assign prev_uid = a.prev_tag | remove_first: 'cyberhaven_assignee:' -%}{%- endunless -%}{%- endif -%}
+              {%- assign uid = '' -%}{%- assign email = '' -%}{%- assign deferred = false -%}
+              {%- if v != '' -%}
+                {%- if variables.ch_failed contains v -%}{%- assign deferred = true -%}{%- endif -%}
+                {%- assign email = variables.ch_email[v] | default: '' -%}
+                {%- if email != '' -%}
+                  {%- for res in steps.profile_by_email.output.results -%}{%- if res.key == email -%}
+                    {%- if res.status != 'completed' -%}{%- assign deferred = true -%}{%- endif -%}
+                    {%- for pr in res.output.profiles -%}{%- assign e = pr.user.email | default: '' | downcase -%}{%- if uid == '' and e == email -%}{%- assign uid = pr.uid -%}{%- endif -%}{%- endfor -%}
+                  {%- endif -%}{%- endfor -%}
+                {%- endif -%}
+              {%- endif -%}
+              {%- if deferred -%}
+                {%- capture defer -%}{{ defer }},{"alert_id":{{ a.alert_id | json }},"value":{{ v | json }}}{%- endcapture -%}
+              {%- else -%}
+                {%- assign new_tag = '' -%}
+                {%- if uid != '' -%}{%- assign new_tag = 'cyberhaven_assignee:' | append: uid -%}
+                {%- elsif v != '' -%}{%- assign new_tag = 'cyberhaven_assignee:unmapped:' | append: v -%}{%- endif -%}
+                {%- if new_tag != a.prev_tag -%}
+                  {%- if uid != '' -%}{%- unless a.assignees contains uid -%}{%- capture asgadd -%}{{ asgadd }},{"alert_id":{{ a.alert_id | json }},"user":{{ uid | json }}}{%- endcapture -%}{%- endunless -%}{%- endif -%}
+                  {%- if prev_uid != '' and prev_uid != uid -%}{%- if a.assignees contains prev_uid -%}{%- capture asgrem -%}{{ asgrem }},{"alert_id":{{ a.alert_id | json }},"user":{{ prev_uid | json }}}{%- endcapture -%}{%- endif -%}{%- endif -%}
+                  {%- capture addj -%}{% if new_tag != '' %}{{ new_tag | json }}{% endif %}{%- endcapture -%}
+                  {%- capture remj -%}{% if a.prev_tag != '' %}{{ a.prev_tag | json }}{% endif %}{%- endcapture -%}
+                  {%- capture marks -%}{{ marks }},{"alert_id":{{ a.alert_id | json }},"add":[{{ addj }}],"remove":[{{ remj }}]}{%- endcapture -%}
+                  {%- if v != '' and uid == '' -%}
+                    {%- capture unote -%}{% if email != '' %}The Cyberhaven incident is assigned to `{{ email }}` (Cyberhaven user ID `{{ v }}`). No Elastic user profile has this email, so the alert assignee was not changed.{% else %}The Cyberhaven incident is assigned to Cyberhaven user ID `{{ v }}`, but the Cyberhaven connector found no user with an email for it, so the alert assignee was not changed.{% endif %}{%- endcapture -%}
+                    {%- capture notes -%}{{ notes }},{"alert_id":{{ a.alert_id | json }},"text":{{ unote | json }}}{%- endcapture -%}
+                  {%- endif -%}
+                {%- endif -%}
+              {%- endif -%}
+            {%- endfor -%}
+            {"assign_add":[{{ asgadd | remove_first: ',' }}],"assign_remove":[{{ asgrem | remove_first: ',' }}],"marks":[{{ marks | remove_first: ',' }}],"notes":[{{ notes | remove_first: ',' }}],"deferred":[{{ defer | remove_first: ',' }}]}
+
+      - name: parse_assignee
+        type: data.set
+        with:
+          plan2: "${{ variables.assignee_text | json_parse }}"
+
+      # 5. Apply. Every list fans out in parallel, one branch per alert, up to 20 at once; these
+      #    calls go to Elasticsearch and Kibana only, never to Cyberhaven. The close list can hold
+      #    more alerts than the chunk has incidents, because every extra open alert of an incident
+      #    is closed as a duplicate. The assignee marker is written with one Kibana request per
+      #    alert, which adds and removes in the same call; assignee changes use one user per call.
+      - name: apply_close
+        type: parallel
+        foreach: "${{ variables.plan.close }}"
+        concurrency: 20
+        mode: settled
+        steps:
+          - name: close_alert
+            type: security.setAlertStatus
+            with:
+              alert_ids: "{{ foreach.item.alert_id }}"
+              status: closed
+              close_reason: "{{ foreach.item.reason }}"
+          - name: note_closed
+            type: security.createNote
+            with:
+              document_id: "{{ foreach.item.alert_id }}"
+              text: "{{ foreach.item.note }}"
+
+      # The status API ignores a new close reason on an alert that is already closed, so a changed
+      # Cyberhaven close reason reopens the alert and closes it again with the new reason.
+      - name: apply_reclose
+        type: parallel
+        foreach: "${{ variables.plan.reclose }}"
+        concurrency: 20
+        mode: settled
+        steps:
+          - name: reopen_for_reason
+            type: security.setAlertStatus
+            with:
+              alert_ids: "{{ foreach.item.alert_id }}"
+              status: open
+          - name: close_with_reason
+            type: security.setAlertStatus
+            with:
+              alert_ids: "{{ foreach.item.alert_id }}"
+              status: closed
+              close_reason: "{{ foreach.item.reason }}"
+          - name: note_reclosed
+            type: security.createNote
+            with:
+              document_id: "{{ foreach.item.alert_id }}"
+              text: "{{ foreach.item.note }}"
+
+      - name: apply_reopen
+        type: parallel
+        foreach: "${{ variables.plan.reopen }}"
+        concurrency: 20
+        mode: settled
+        steps:
+          - name: reopen_alert
+            type: security.setAlertStatus
+            with:
+              alert_ids: "{{ foreach.item.alert_id }}"
+              status: open
+          - name: note_reopened
+            type: security.createNote
+            with:
+              document_id: "{{ foreach.item.alert_id }}"
+              text: "{{ foreach.item.note }}"
+
+      - name: apply_assignee_removals
+        type: parallel
+        foreach: "${{ variables.plan2.assign_remove }}"
+        concurrency: 20
+        mode: settled
+        steps:
+          - name: unassign_alert
+            type: security.assignAlert
+            with:
+              alert_ids: "{{ foreach.item.alert_id }}"
+              assignees_to_remove:
+                - "{{ foreach.item.user }}"
+
+      - name: apply_assignee_additions
+        type: parallel
+        foreach: "${{ variables.plan2.assign_add }}"
+        concurrency: 20
+        mode: settled
+        steps:
+          - name: assign_alert
+            type: security.assignAlert
+            with:
+              alert_ids: "{{ foreach.item.alert_id }}"
+              assignees_to_add:
+                - "{{ foreach.item.user }}"
+
+      - name: apply_assignee_marks
+        type: parallel
+        foreach: "${{ variables.plan2.marks }}"
+        concurrency: 20
+        mode: settled
+        steps:
+          - name: mark_assignee
+            type: kibana.request
+            with:
+              method: POST
+              path: "/s/{{ workflow.spaceId }}/api/detection_engine/signals/tags"
+              body:
+                ids:
+                  - "{{ foreach.item.alert_id }}"
+                tags:
+                  tags_to_add: "${{ foreach.item.add }}"
+                  tags_to_remove: "${{ foreach.item.remove }}"
+
+      - name: apply_notes
+        type: parallel
+        foreach: "${{ variables.plan2.notes }}"
+        concurrency: 20
+        mode: settled
+        steps:
+          - name: add_note
+            type: security.createNote
+            with:
+              document_id: "{{ foreach.item.alert_id }}"
+              text: "{{ foreach.item.text }}"
+
+      - name: tally
+        type: data.set
+        with:
+          failed_total: "${{ variables.failed_total | plus: steps.apply_close.output.failed | plus: steps.apply_reclose.output.failed | plus: steps.apply_reopen.output.failed | plus: steps.apply_assignee_removals.output.failed | plus: steps.apply_assignee_additions.output.failed | plus: steps.apply_assignee_marks.output.failed | plus: steps.apply_notes.output.failed | plus: variables.plan2.deferred.size }}"
+          applied: "${{ variables.applied | plus: steps.apply_close.output.succeeded | plus: steps.apply_reclose.output.succeeded | plus: steps.apply_reopen.output.succeeded | plus: steps.apply_assignee_removals.output.succeeded | plus: steps.apply_assignee_additions.output.succeeded | plus: steps.apply_assignee_marks.output.succeeded | plus: steps.apply_notes.output.succeeded }}"
+          failures: "{{ variables.failures }}{%- for res in steps.apply_close.output.results -%}{%- if res.status != 'completed' -%} close {{ res.key.alert_id }}: {{ res.error.message | default: res.status }};{%- endif -%}{%- endfor -%}{%- for res in steps.apply_reclose.output.results -%}{%- if res.status != 'completed' -%} close reason {{ res.key.alert_id }}: {{ res.error.message | default: res.status }};{%- endif -%}{%- endfor -%}{%- for res in steps.apply_reopen.output.results -%}{%- if res.status != 'completed' -%} reopen {{ res.key.alert_id }}: {{ res.error.message | default: res.status }};{%- endif -%}{%- endfor -%}{%- for res in steps.apply_assignee_removals.output.results -%}{%- if res.status != 'completed' -%} unassign {{ res.key.alert_id }}: {{ res.error.message | default: res.status }};{%- endif -%}{%- endfor -%}{%- for res in steps.apply_assignee_additions.output.results -%}{%- if res.status != 'completed' -%} assign {{ res.key.alert_id }}: {{ res.error.message | default: res.status }};{%- endif -%}{%- endfor -%}{%- for res in steps.apply_assignee_marks.output.results -%}{%- if res.status != 'completed' -%} assignee record {{ res.key.alert_id }}: {{ res.error.message | default: res.status }};{%- endif -%}{%- endfor -%}{%- for res in steps.apply_notes.output.results -%}{%- if res.status != 'completed' -%} note {{ res.key.alert_id }}: {{ res.error.message | default: res.status }};{%- endif -%}{%- endfor -%}{%- for d in variables.plan2.deferred -%} assignee {{ d.alert_id }}: the lookup of `{{ d.value }}` failed;{%- endfor -%}"
+
+  - name: summary
+    type: console
+    with:
+      message: "{{ variables.incident_ids.size | default: 0 }} candidate incidents, {{ variables.applied }} alert changes applied, {{ variables.failed_total }} failed.{{ variables.limit_note }}{{ variables.failures | truncate: 3000 }}"
+
+  # 6. A failed change keeps the checkpoint where it was (this run is not counted as completed), so
+  #    the next run retries it. After hold_ms without a completed run, the run gives up on them.
+  - name: give_up
+    type: console
+    if: "${{ variables.failed_total > 0 and variables.held_ms > consts.hold_ms }}"
+    with:
+      message: "Giving up on {{ variables.failed_total }} alert changes: they have failed for more than {{ consts.hold_ms | divided_by: 60000 }} minutes. They are retried only when the incident changes again in Cyberhaven.{{ variables.failures | truncate: 3000 }}"
+
+  - name: fail_on_errors
+    type: workflow.fail
+    if: "${{ variables.failed_total > 0 and variables.held_ms <= consts.hold_ms }}"
+    with:
+      message: "{{ variables.failed_total }} alert changes failed and will be retried by the next run:{{ variables.failures | truncate: 3000 }}"
