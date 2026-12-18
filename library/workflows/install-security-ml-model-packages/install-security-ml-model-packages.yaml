@@ -437,8 +437,8 @@ steps:
         {%- if bad == "" -%}present{%- else -%}missing{%- endif -%}
         {%- endif -%}
 
-  # Append the package pipeline and field on every source stream. Existing
-  # processors and mappings stay. The read after the loop is the gate.
+  # Replace a stale versioned package processor where it sits. Other processors
+  # and mappings stay. The read after the loop is the gate.
   - name: update_streams
     type: foreach
     foreach: "${{ steps.set_profile.output.datasets | split: ',' }}"
@@ -477,16 +477,43 @@ steps:
           {%- else -%}
           {%- assign exact = "" -%}
           {%- assign stale = "" -%}
+          {%- assign suffix = "-" | append: base -%}
+          {%- for p in pipe.processors -%}
+          {%- assign pname = p.pipeline.name | default: "" -%}
+          {%- assign prefix = pname | split: suffix | first -%}
+          {%- assign joined = prefix | append: suffix -%}
+          {%- assign versioned = "" -%}
+          {%- if pname == joined and prefix != "" and prefix contains "." -%}
+          {%- assign rest = prefix | replace: "0", "" | replace: "1", "" | replace: "2", "" | replace: "3", "" | replace: "4", "" | replace: "5", "" | replace: "6", "" | replace: "7", "" | replace: "8", "" | replace: "9", "" | replace: ".", "" -%}
+          {%- if rest == "" -%}{%- assign versioned = "yes" -%}{%- endif -%}
+          {%- endif -%}
+          {%- if pname == wanted -%}
+          {%- assign exact = "yes" -%}
+          {%- elsif versioned == "yes" -%}
+          {%- assign stale = "yes" -%}
+          {%- endif -%}
+          {%- endfor -%}
+          {%- assign replaced = "" -%}
           {%- assign kept = "" -%}
           {%- for p in pipe.processors -%}
           {%- assign pname = p.pipeline.name | default: "" -%}
           {%- assign piece = p | json -%}
+          {%- assign prefix = pname | split: suffix | first -%}
+          {%- assign joined = prefix | append: suffix -%}
+          {%- assign versioned = "" -%}
+          {%- if pname == joined and prefix != "" and prefix contains "." -%}
+          {%- assign rest = prefix | replace: "0", "" | replace: "1", "" | replace: "2", "" | replace: "3", "" | replace: "4", "" | replace: "5", "" | replace: "6", "" | replace: "7", "" | replace: "8", "" | replace: "9", "" | replace: ".", "" -%}
+          {%- if rest == "" -%}{%- assign versioned = "yes" -%}{%- endif -%}
+          {%- endif -%}
           {%- if pname == wanted -%}
-          {%- assign exact = "yes" -%}
           {%- if kept != "" -%}{%- assign kept = kept | append: "," -%}{%- endif -%}
           {%- assign kept = kept | append: piece -%}
-          {%- elsif pname != "" and pname contains base -%}
-          {%- assign stale = "yes" -%}
+          {%- elsif versioned == "yes" -%}
+          {%- if exact != "yes" and replaced != "yes" -%}
+          {%- if kept != "" -%}{%- assign kept = kept | append: "," -%}{%- endif -%}
+          {%- assign kept = kept | append: processor -%}
+          {%- assign replaced = "yes" -%}
+          {%- endif -%}
           {%- else -%}
           {%- if kept != "" -%}{%- assign kept = kept | append: "," -%}{%- endif -%}
           {%- assign kept = kept | append: piece -%}
@@ -495,13 +522,15 @@ steps:
           {%- if exact == "yes" and stale != "yes" -%}
           {"action":"present"}
           {%- else -%}
-          {%- if exact != "yes" -%}
+          {%- if exact != "yes" and replaced != "yes" -%}
           {%- if kept != "" -%}{%- assign kept = kept | append: "," -%}{%- endif -%}
           {%- assign kept = kept | append: processor -%}
           {%- endif -%}
           {%- assign new_procs = "[" | append: kept | append: "]" -%}
           {%- if procs != blank and procs != "null" -%}
-          {"action":"append","json":{{ full | replace_first: procs, new_procs }}}
+          {%- assign old_procs = '"processors":' | append: procs -%}
+          {%- assign new_field = '"processors":' | append: new_procs -%}
+          {"action":"append","json":{{ full | replace_first: old_procs, new_field }}}
           {%- elsif full == blank or full == "null" or full == "{}" -%}
           {"action":"append","json":{"processors":{{ new_procs }}}}
           {%- else -%}
@@ -1009,9 +1038,10 @@ steps:
       status: >-
         {%- if steps.set_job_result.output.ok != "yes" -%}skipped
         {%- elsif steps.find_rules.error or steps.build_enable_body.error -%}rules_error
-        {%- elsif steps.build_enable_body.output.complete != "yes" -%}rules_error
+        {%- elsif steps.build_enable_body.output.complete != "yes" -%}rules_incomplete
         {%- elsif steps.build_enable_body.output.has_rules != "yes" -%}rules_missing
-        {%- elsif steps.enable_rules.error or steps.confirm_rules.error -%}rules_error
+        {%- elsif steps.enable_rules.error -%}rules_enable_error
+        {%- elsif steps.confirm_rules.error -%}rules_confirm_error
         {%- else -%}
         {%- assign bad = "" -%}
         {%- assign seen = 0 -%}
@@ -1053,6 +1083,9 @@ steps:
         {%- elsif steps.set_job_result.output.ok != "yes" -%}An anomaly job or its datafeed is not started for {{ steps.resolve_package.output.package }}.
         {%- elsif steps.set_rule_result.output.status == "rules_missing" -%}No prebuilt detection rules are installed with tag "{{ steps.set_profile.output.rule_tag }}".
         {%- elsif steps.set_rule_result.output.status == "rules_error" -%}The detection rule lookup failed for {{ steps.resolve_package.output.package }}.
+        {%- elsif steps.set_rule_result.output.status == "rules_incomplete" -%}More detection rules match this tag than one page returns, so none were enabled for {{ steps.resolve_package.output.package }}.
+        {%- elsif steps.set_rule_result.output.status == "rules_enable_error" -%}Enabling the detection rules failed for {{ steps.resolve_package.output.package }}.
+        {%- elsif steps.set_rule_result.output.status == "rules_confirm_error" -%}The detection rule read-back failed for {{ steps.resolve_package.output.package }}.
         {%- elsif steps.set_rule_result.output.ok != "yes" -%}A detection rule is still disabled for {{ steps.resolve_package.output.package }}.
         {%- endif -%}
 
