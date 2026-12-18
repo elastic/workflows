@@ -1,0 +1,201 @@
+template-metadata:
+  slug: remediate-network-unblock-source-ip-opnsense
+  version: "1.0.0"
+  availability: ">=9.5.0"
+  name: "Remediate Network - Unblock Source IP (OPNsense)"
+  description: >-
+    Analyst-triggered companion to the OPNsense block workflow. Takes an IP
+    address, removes it from the block alias on an OPNsense firewall through
+    its REST API, and then reads the alias back to confirm the address is
+    gone, so the floating block rule stops matching it. OPNsense aliases have
+    no automatic expiry, so this is how a block is lifted. If the original
+    containment case is still open, the outcome is added to it as a comment.
+  solutions: [security]
+  categories: [response, case-management]
+  install:
+    form:
+      - name: opnsense-connector
+        label: "OPNsense HTTP connector"
+        description: >-
+          HTTP connector pointing at the OPNsense web interface, e.g.
+          https://opnsense.example.com, authenticated with HTTP Basic (API key
+          as the username, its secret as the password) for a user whose only
+          privilege is "Diagnostics: PF Table IP addresses". Use the same
+          connector as the block workflow.
+        inputType: connector
+        connectorType: .http
+        required: true
+      - name: block-alias
+        label: "Block alias"
+        description: >-
+          Name of the Host(s) alias the block workflow adds attackers to. Must
+          match the value used at block time.
+        inputType: text
+        required: true
+        default: elastic_block
+
+name: Remediate Network - Unblock Source IP (OPNsense)
+description: |
+  Remove the IP from the block alias on the OPNsense firewall (REST API),
+  confirm it is gone, and comment on the open containment case if there is
+  one. Run it manually with the IP that was blocked.
+
+triggers:
+  - type: manual
+    inputs:
+      - name: source_ip
+        type: string
+        description: IP to unblock (e.g. 203.0.113.42), written as it appears in the containment case. An IPv6 address must use the same text form it was blocked with.
+        required: true
+        default: ""
+      - name: reason
+        type: string
+        description: Optional reason, recorded in the case comment.
+        default: ""
+
+consts:
+  block_alias: "__install__.block-alias"
+
+steps:
+  # The block workflow stores addresses in lower case, so the same form is
+  # used here.
+  - name: set_context
+    type: data.set
+    with:
+      source_ip: "{{ inputs.source_ip | strip | downcase }}"
+      reason: "{% if inputs.reason != '' and inputs.reason != null %}{{ inputs.reason }}{% else %}manual unblock{% endif %}"
+
+  - name: log_context
+    type: console
+    with:
+      message: "Network unblock (OPNsense) — {{ steps.set_context.output.source_ip | truncate: 64 }}: {{ steps.set_context.output.reason }}."
+
+  # The value is sent to the firewall, so only a single plain IPv4 or IPv6
+  # address is accepted (the block workflow adds both families, so this one
+  # must be able to lift both).
+  - name: classify_ip
+    type: data.set
+    with:
+      is_valid_ip: "{% assign ip = steps.set_context.output.source_ip | downcase %}{% assign octets = ip | split: '.' %}{% assign v4rest = ip | remove: '.' | remove: '0' | remove: '1' | remove: '2' | remove: '3' | remove: '4' | remove: '5' | remove: '6' | remove: '7' | remove: '8' | remove: '9' %}{% assign v6rest = ip | remove: ':' | remove: '.' | remove: '0' | remove: '1' | remove: '2' | remove: '3' | remove: '4' | remove: '5' | remove: '6' | remove: '7' | remove: '8' | remove: '9' | remove: 'a' | remove: 'b' | remove: 'c' | remove: 'd' | remove: 'e' | remove: 'f' %}{% assign ok = false %}{% if octets.size == 4 and v4rest == '' %}{% assign ok = true %}{% for o in octets %}{% assign n = o | plus: 0 %}{% if o == '' or n > 255 %}{% assign ok = false %}{% endif %}{% endfor %}{% elsif ip contains ':' and v6rest == '' and ip.size <= 45 %}{% assign ok = true %}{% endif %}{{ ok }}"
+
+  - name: gate_valid_ip
+    type: if
+    condition: 'steps.classify_ip.output.is_valid_ip: "true"'
+    steps:
+      # Look up the containment case so the outcome is recorded next to the
+      # original block. The unblock still runs when no case exists.
+      - name: find_existing_case
+        type: cases.findCases
+        with:
+          searchFields: ["title"]
+          search: "{{ steps.set_context.output.source_ip }}"
+          tags: ["network-containment"]
+          status: open
+        on-failure:
+          continue: true
+
+      - name: decide_case
+        type: data.set
+        with:
+          has_case: "{% if steps.find_existing_case.output.total > 0 %}true{% else %}false{% endif %}"
+          existing_case_id: "{% if steps.find_existing_case.output.total > 0 %}{{ steps.find_existing_case.output.cases[0].id }}{% endif %}"
+
+      # OPNsense REST: remove the address from the block alias. The firewall
+      # deletes it from its saved configuration and from the running table at
+      # once (no apply step).
+      - name: remove_from_block_alias
+        type: http
+        connector-id: __install__.opnsense-connector
+        with:
+          path: "/api/firewall/alias_util/delete/{{ consts.block_alias }}"
+          method: POST
+          headers:
+            Content-Type: "application/json"
+          body:
+            address: "{{ steps.set_context.output.source_ip }}"
+        on-failure:
+          retry:
+            max-attempts: 2
+            delay: 5s
+          continue: true
+
+      # Each delete call removes one saved copy of the address. An address that
+      # was added twice by hand or by another tool can be stored twice (seen on
+      # OPNsense 26.1), and the remaining copy would return on the next alias
+      # reload, so the call is repeated once. It is a no-op when nothing is
+      # left to remove.
+      - name: remove_duplicate_entry
+        type: http
+        connector-id: __install__.opnsense-connector
+        with:
+          path: "/api/firewall/alias_util/delete/{{ consts.block_alias }}"
+          method: POST
+          headers:
+            Content-Type: "application/json"
+          body:
+            address: "{{ steps.set_context.output.source_ip }}"
+        on-failure:
+          continue: true
+
+      # The delete call answers {"status": "done"} whether or not the alias or
+      # the address exists, so read the alias table back. The list call only
+      # filters when the search phrase is sent as a POST body, and it is a
+      # substring filter, so rows are compared exactly below.
+      - name: verify_removed
+        type: http
+        connector-id: __install__.opnsense-connector
+        with:
+          path: "/api/firewall/alias_util/list/{{ consts.block_alias }}"
+          method: POST
+          headers:
+            Content-Type: "application/json"
+          body:
+            searchPhrase: "{{ steps.set_context.output.source_ip }}"
+        on-failure:
+          continue: true
+
+      - name: evaluate_result
+        type: data.set
+        with:
+          still_listed: "{% assign ip = steps.set_context.output.source_ip %}{% assign found = false %}{% for row in steps.verify_removed.output.data.rows %}{% if row.ip == ip %}{% assign found = true %}{% endif %}{% endfor %}{{ found }}"
+          verified: "{% if steps.verify_removed.error %}false{% elsif steps.verify_removed.output.data.rows %}true{% else %}false{% endif %}"
+          delete_ok: "{% if steps.remove_from_block_alias.error %}false{% elsif steps.remove_from_block_alias.output.data.status == 'done' %}true{% else %}false{% endif %}"
+          detail: "{% if steps.remove_from_block_alias.error %}{{ steps.remove_from_block_alias.error.message }}{% else %}{{ steps.remove_from_block_alias.output.data | json }}{% endif %}"
+
+      - name: summarize_result
+        type: data.set
+        with:
+          unblock_ok: "{% if steps.evaluate_result.output.delete_ok == 'true' and steps.evaluate_result.output.still_listed == 'false' %}true{% else %}false{% endif %}"
+          verification: "{% if steps.evaluate_result.output.verified == 'false' %}alias could not be read back, removal not confirmed{% elsif steps.evaluate_result.output.still_listed == 'true' %}address is still in the alias table{% else %}address is no longer in the alias table{% endif %}"
+
+      - name: log_result
+        type: console
+        with:
+          message: "{% if steps.summarize_result.output.unblock_ok == 'true' %}Removed {{ steps.set_context.output.source_ip }} from OPNsense alias {{ consts.block_alias }} ({{ steps.summarize_result.output.verification }}).{% else %}OPNsense alias removal FAILED for {{ steps.set_context.output.source_ip }}: {{ steps.evaluate_result.output.detail }} ({{ steps.summarize_result.output.verification }}){% endif %}"
+
+      - name: comment_if_case
+        type: if
+        condition: 'steps.decide_case.output.has_case: "true"'
+        steps:
+          - name: record_outcome
+            type: cases.addComment
+            with:
+              case_id: "{{ steps.decide_case.output.existing_case_id }}"
+              comment: |
+                Perimeter block {% if steps.summarize_result.output.unblock_ok == 'true' %}LIFTED{% else %}NOT lifted (alias removal failed){% endif %} for {{ steps.set_context.output.source_ip }}.
+                - Firewall: OPNsense alias "{{ consts.block_alias }}"
+                - Reason: {{ steps.set_context.output.reason }}
+                - Response: {{ steps.evaluate_result.output.detail }}
+                - Check: {{ steps.summarize_result.output.verification }}
+            on-failure:
+              continue: true
+    else:
+      - name: log_skip_invalid_ip
+        type: console
+        with:
+          message: "Skipping unblock — '{{ steps.set_context.output.source_ip | truncate: 64 }}' is not a valid single IPv4 or IPv6 address."
+
+  - name: log_summary
+    type: console
+    with:
+      message: "Network unblock workflow finished for {{ steps.set_context.output.source_ip | truncate: 64 }}."
