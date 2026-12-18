@@ -466,28 +466,48 @@ steps:
           {%- assign full = pipe | json -%}
           {%- assign base = steps.set_profile.output.pipeline_base -%}
           {%- assign version = steps.set_profile.output.version | default: "" | strip -%}
-          {%- assign processor = '{"pipeline":{"name":"' | append: version | append: "-" | append: base | append: '","ignore_missing_pipeline":true,"ignore_failure":true}}' -%}
+          {%- assign wanted = version | append: "-" | append: base -%}
+          {%- assign processor = '{"pipeline":{"name":"' | append: wanted | append: '","ignore_missing_pipeline":true,"ignore_failure":true}}' -%}
           {%- if version == "" -%}
           {"action":"failed"}
           {%- elsif steps.get_custom_pipeline.error and msg != "HTTP 404:" -%}
           {"action":"failed"}
           {%- elsif msg == "HTTP 404:" -%}
           {"action":"create","json":{"processors":[{{ processor }}]}}
-          {%- elsif procs contains base -%}
-          {"action":"present"}
-          {%- elsif procs == blank or procs == "null" -%}
-          {%- if full == blank or full == "null" or full == "{}" -%}
-          {"action":"append","json":{"processors":[{{ processor }}]}}
           {%- else -%}
-          {"action":"append","json":{{ full | remove_last: "}" | append: ',"processors":[' | append: processor | append: "]}" }}}
+          {%- assign exact = "" -%}
+          {%- assign stale = "" -%}
+          {%- assign kept = "" -%}
+          {%- for p in pipe.processors -%}
+          {%- assign pname = p.pipeline.name | default: "" -%}
+          {%- assign piece = p | json -%}
+          {%- if pname == wanted -%}
+          {%- assign exact = "yes" -%}
+          {%- if kept != "" -%}{%- assign kept = kept | append: "," -%}{%- endif -%}
+          {%- assign kept = kept | append: piece -%}
+          {%- elsif pname != "" and pname contains base -%}
+          {%- assign stale = "yes" -%}
+          {%- else -%}
+          {%- if kept != "" -%}{%- assign kept = kept | append: "," -%}{%- endif -%}
+          {%- assign kept = kept | append: piece -%}
           {%- endif -%}
-          {%- elsif procs == "[]" -%}
-          {%- assign repl = '"processors":[' | append: processor | append: ']' -%}
-          {"action":"append","json":{{ full | replace_first: '"processors":[]', repl }}}
+          {%- endfor -%}
+          {%- if exact == "yes" and stale != "yes" -%}
+          {"action":"present"}
           {%- else -%}
-          {%- assign rest = procs | remove_first: "[" -%}
-          {%- assign new_procs = "[" | append: processor | append: "," | append: rest -%}
+          {%- if exact != "yes" -%}
+          {%- if kept != "" -%}{%- assign kept = kept | append: "," -%}{%- endif -%}
+          {%- assign kept = kept | append: processor -%}
+          {%- endif -%}
+          {%- assign new_procs = "[" | append: kept | append: "]" -%}
+          {%- if procs != blank and procs != "null" -%}
           {"action":"append","json":{{ full | replace_first: procs, new_procs }}}
+          {%- elsif full == blank or full == "null" or full == "{}" -%}
+          {"action":"append","json":{"processors":{{ new_procs }}}}
+          {%- else -%}
+          {"action":"append","json":{{ full | remove_last: "}" | append: ',"processors":' | append: new_procs | append: "}" }}}
+          {%- endif -%}
+          {%- endif -%}
           {%- endif -%}
 
       - name: put_custom_pipeline
@@ -538,19 +558,29 @@ steps:
           {"action":"add","json":{{ full | replace_first: '"properties":{}', repl }}}
           {%- else -%}
           {%- assign mappings = component.template.mappings | json -%}
-          {%- assign settings = component.template.settings | json -%}
-          {%- assign meta = component._meta | json -%}
           {%- if mappings != blank and mappings != "null" and mappings != "{}" -%}
           {%- assign mappings_rest = mappings | remove_first: "{" -%}
           {%- assign inserted = '{"properties":' | append: props_obj | append: ',' | append: mappings_rest -%}
           {"action":"add","json":{{ full | replace_first: mappings, inserted }}}
+          {%- elsif full contains '"mappings":{}' -%}
+          {%- assign repl = '"mappings":{"properties":' | append: props_obj | append: '}' -%}
+          {"action":"add","json":{{ full | replace_first: '"mappings":{}', repl }}}
           {%- else -%}
-          {%- assign built = '{"template":{' -%}
-          {%- if settings != blank and settings != "null" -%}{%- assign built = built | append: '"settings":' | append: settings | append: ',' -%}{%- endif -%}
-          {%- assign built = built | append: '"mappings":{"properties":' | append: props_obj | append: '}}' -%}
-          {%- if meta != blank and meta != "null" -%}{%- assign built = built | append: ',"_meta":' | append: meta -%}{%- endif -%}
-          {%- assign built = built | append: '}' -%}
-          {"action":"create","json":{{ built }}}
+          {%- assign template = component.template | json -%}
+          {%- if template == blank or template == "null" -%}
+          {%- if full == blank or full == "null" or full == "{}" -%}
+          {%- assign built = '{"template":{"mappings":{"properties":' | append: props_obj | append: '}}}' -%}
+          {%- else -%}
+          {%- assign built = full | remove_last: "}" | append: ',"template":{"mappings":{"properties":' | append: props_obj | append: '}}}' -%}
+          {%- endif -%}
+          {"action":"add","json":{{ built }}}
+          {%- elsif template == "{}" -%}
+          {%- assign repl = '"template":{"mappings":{"properties":' | append: props_obj | append: '}}' -%}
+          {"action":"add","json":{{ full | replace_first: '"template":{}', repl }}}
+          {%- else -%}
+          {%- assign new_template = template | remove_last: "}" | append: ',"mappings":{"properties":' | append: props_obj | append: '}}' -%}
+          {"action":"add","json":{{ full | replace_first: template, new_template }}}
+          {%- endif -%}
           {%- endif -%}
           {%- endif -%}
           {%- endif -%}
@@ -565,30 +595,60 @@ steps:
           path: "/_component_template/{{ foreach.item }}@custom"
           body: ${{ steps.build_mapping.output.json }}
 
-      - name: get_data_stream
+      # Every namespace of this dataset. A missing stream is not a failure.
+      - name: get_data_streams
         type: elasticsearch.request
         on-failure:
           continue: true
         with:
           method: GET
-          path: "/_data_stream/{{ foreach.item }}-default"
+          path: "/_data_stream/{{ foreach.item }}-*"
 
-      - name: plan_rollover
-        type: data.set
-        with:
-          rollover: >-
-            {%- assign act = steps.build_mapping.output.action | default: "" -%}
-            {%- if steps.get_data_stream.error -%}no
-            {%- elsif act == "add" or act == "create" -%}yes
-            {%- else -%}no
-            {%- endif -%}
+      - name: plan_streams
+        type: data.parseJson
+        source: |
+          {%- assign streams = "" | split: "" | slice: 0, 0 -%}
+          {%- if steps.get_data_streams.error -%}
+          {%- else -%}
+          {%- for ds in steps.get_data_streams.output.data_streams -%}
+          {%- assign write = ds.indices | last -%}
+          {%- assign write_index = write.index_name | default: write -%}
+          {%- if ds.name != blank and write_index != blank -%}
+          {%- assign pair = ds.name | append: "|" | append: write_index -%}
+          {%- assign streams = streams | push: pair -%}
+          {%- endif -%}
+          {%- endfor -%}
+          {%- endif -%}
+          {"streams":{{ streams | json }},"has_streams":"{% if streams.size > 0 %}yes{% else %}no{% endif %}"}
 
-      - name: rollover_data_stream
-        type: elasticsearch.request
-        if: 'steps.plan_rollover.output.rollover: "yes"'
-        with:
-          method: POST
-          path: "/{{ foreach.item }}-default/_rollover"
+      # Roll over when the write index still lacks the field, including a retry after the template update.
+      - name: rollover_streams
+        type: foreach
+        foreach: "${{ steps.plan_streams.output.streams }}"
+        if: 'steps.plan_streams.output.has_streams: "yes" AND not steps.build_mapping.error: * AND not steps.build_mapping.output.action: "failed" AND not steps.put_component_template.error: *'
+        steps:
+          - name: get_write_mapping
+            type: elasticsearch.request
+            with:
+              method: GET
+              path: "/{{ foreach.item | split: '|' | last }}/_mapping"
+
+          - name: plan_one_rollover
+            type: data.set
+            with:
+              rollover: >-
+                {%- assign field = steps.set_profile.output.field_name -%}
+                {%- assign key = '"' | append: field | append: '":' -%}
+                {%- assign write_index = foreach.item | split: "|" | last -%}
+                {%- assign props = steps.get_write_mapping.output[write_index].mappings.properties | json -%}
+                {%- if props contains key -%}no{%- else -%}yes{%- endif -%}
+
+          - name: rollover_one_stream
+            type: elasticsearch.request
+            if: 'steps.plan_one_rollover.output.rollover: "yes"'
+            with:
+              method: POST
+              path: "/{{ foreach.item | split: '|' | first }}/_rollover"
 
   - name: confirm_pipelines
     type: elasticsearch.request
@@ -641,13 +701,18 @@ steps:
         {%- elsif steps.update_streams.error or steps.confirm_pipelines.error or steps.confirm_templates.error -%}no
         {%- else -%}
         {%- assign base = steps.set_profile.output.pipeline_base -%}
+        {%- assign version = steps.set_profile.output.version | default: "" | strip -%}
+        {%- assign wanted = version | append: "-" | append: base -%}
         {%- assign bad = "" -%}
         {%- assign datasets = steps.set_profile.output.datasets | split: "," -%}
         {%- for d in datasets -%}
         {%- assign name = d | strip -%}
         {%- assign pid = name | append: "@custom" -%}
-        {%- assign procs = steps.confirm_pipelines.output[pid].processors | json -%}
-        {%- unless procs contains base -%}{%- assign bad = "pipeline" -%}{%- endunless -%}
+        {%- assign found = "" -%}
+        {%- for p in steps.confirm_pipelines.output[pid].processors -%}
+        {%- if p.pipeline.name == wanted -%}{%- assign found = "yes" -%}{%- endif -%}
+        {%- endfor -%}
+        {%- if found != "yes" -%}{%- assign bad = "pipeline" -%}{%- endif -%}
         {%- endfor -%}
         {%- if bad == "" -%}yes{%- else -%}no{%- endif -%}
         {%- endif -%}
@@ -657,13 +722,18 @@ steps:
         {%- elsif steps.confirm_templates.error -%}mapping_error
         {%- else -%}
         {%- assign base = steps.set_profile.output.pipeline_base -%}
+        {%- assign version = steps.set_profile.output.version | default: "" | strip -%}
+        {%- assign wanted = version | append: "-" | append: base -%}
         {%- assign bad = "" -%}
         {%- assign datasets = steps.set_profile.output.datasets | split: "," -%}
         {%- for d in datasets -%}
         {%- assign name = d | strip -%}
         {%- assign pid = name | append: "@custom" -%}
-        {%- assign procs = steps.confirm_pipelines.output[pid].processors | json -%}
-        {%- unless procs contains base -%}{%- assign bad = "pipeline_error" -%}{%- endunless -%}
+        {%- assign found = "" -%}
+        {%- for p in steps.confirm_pipelines.output[pid].processors -%}
+        {%- if p.pipeline.name == wanted -%}{%- assign found = "yes" -%}{%- endif -%}
+        {%- endfor -%}
+        {%- if found != "yes" -%}{%- assign bad = "pipeline_error" -%}{%- endif -%}
         {%- endfor -%}
         {%- if steps.update_streams.error and bad == "" -%}rollover_error
         {%- elsif bad == "" -%}ok
@@ -861,19 +931,31 @@ steps:
       continue: true
     source: |
       {%- assign rules = steps.find_rules.output.data -%}
-      {%- if rules == blank -%}
-      {%- assign n = 0 -%}
-      {%- else -%}
-      {%- assign n = rules.size -%}
-      {%- endif -%}
-      {%- assign total = steps.find_rules.output.total | default: n | plus: 0 -%}
-      {"count":{{ n }},"total":{{ total }},"has_rules":"{% if n > 0 %}yes{% else %}no{% endif %}","complete":"{% if total > n %}no{% else %}yes{% endif %}","body":{"action":"enable","ids":[
-      {%- if n > 0 -%}
+      {%- assign ids = "" | split: "" | slice: 0, 0 -%}
+      {%- assign page = 0 -%}
+      {%- assign non_external = 0 -%}
+      {%- if rules != blank -%}
+      {%- assign page = rules.size | plus: 0 -%}
       {%- for r in rules -%}
-      {%- unless forloop.first -%},{%- endunless -%}
-      {{ r.id | json }}
+      {%- assign prebuilt = "" -%}
+      {%- if r.rule_source.type == "external" or r.immutable == true -%}
+      {%- assign prebuilt = "yes" -%}
+      {%- endif -%}
+      {%- if prebuilt == "yes" -%}
+      {%- assign ids = ids | push: r.id -%}
+      {%- else -%}
+      {%- assign non_external = non_external | plus: 1 -%}
+      {%- endif -%}
       {%- endfor -%}
       {%- endif -%}
+      {%- assign n = ids.size | plus: 0 -%}
+      {%- assign api_total = steps.find_rules.output.total | default: page | plus: 0 -%}
+      {%- assign total = api_total | minus: non_external -%}
+      {"count":{{ n }},"total":{{ total }},"has_rules":"{% if n > 0 %}yes{% else %}no{% endif %}","complete":"{% if total > n %}no{% else %}yes{% endif %}","body":{"action":"enable","ids":[
+      {%- for id in ids -%}
+      {%- unless forloop.first -%},{%- endunless -%}
+      {{ id | json }}
+      {%- endfor -%}
       ]}}
 
   - name: enable_rules
@@ -915,10 +997,14 @@ steps:
         {%- elsif steps.enable_rules.error or steps.confirm_rules.error -%}no
         {%- else -%}
         {%- assign bad = "" -%}
+        {%- assign seen = 0 -%}
         {%- for r in steps.confirm_rules.output.data -%}
+        {%- if r.rule_source.type == "external" or r.immutable == true -%}
+        {%- assign seen = seen | plus: 1 -%}
         {%- unless r.enabled == true or r.enabled == "true" -%}{%- assign bad = "yes" -%}{%- endunless -%}
+        {%- endif -%}
         {%- endfor -%}
-        {%- if bad == "" and steps.confirm_rules.output.data.size > 0 -%}yes{%- else -%}no{%- endif -%}
+        {%- if bad == "" and seen > 0 -%}yes{%- else -%}no{%- endif -%}
         {%- endif -%}
       status: >-
         {%- if steps.set_job_result.output.ok != "yes" -%}skipped
@@ -928,10 +1014,14 @@ steps:
         {%- elsif steps.enable_rules.error or steps.confirm_rules.error -%}rules_error
         {%- else -%}
         {%- assign bad = "" -%}
+        {%- assign seen = 0 -%}
         {%- for r in steps.confirm_rules.output.data -%}
+        {%- if r.rule_source.type == "external" or r.immutable == true -%}
+        {%- assign seen = seen | plus: 1 -%}
         {%- unless r.enabled == true or r.enabled == "true" -%}{%- assign bad = "yes" -%}{%- endunless -%}
+        {%- endif -%}
         {%- endfor -%}
-        {%- if bad == "" and steps.confirm_rules.output.data.size > 0 -%}enabled{%- else -%}disabled{%- endif -%}
+        {%- if bad == "" and seen > 0 -%}enabled{%- else -%}disabled{%- endif -%}
         {%- endif -%}
 
   - name: set_summary
@@ -962,6 +1052,7 @@ steps:
         {%- elsif steps.set_pipeline_result.output.ok != "yes" -%}The ingest pipeline update failed for {{ steps.resolve_package.output.package }}.
         {%- elsif steps.set_job_result.output.ok != "yes" -%}An anomaly job or its datafeed is not started for {{ steps.resolve_package.output.package }}.
         {%- elsif steps.set_rule_result.output.status == "rules_missing" -%}No prebuilt detection rules are installed with tag "{{ steps.set_profile.output.rule_tag }}".
+        {%- elsif steps.set_rule_result.output.status == "rules_error" -%}The detection rule lookup failed for {{ steps.resolve_package.output.package }}.
         {%- elsif steps.set_rule_result.output.ok != "yes" -%}A detection rule is still disabled for {{ steps.resolve_package.output.package }}.
         {%- endif -%}
 

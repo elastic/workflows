@@ -638,19 +638,31 @@ steps:
       continue: true
     source: |
       {%- assign rules = steps.find_rules.output.data -%}
-      {%- if rules == blank -%}
-      {%- assign n = 0 -%}
-      {%- else -%}
-      {%- assign n = rules.size -%}
-      {%- endif -%}
-      {%- assign total = steps.find_rules.output.total | default: n | plus: 0 -%}
-      {"count":{{ n }},"total":{{ total }},"has_rules":"{% if n > 0 %}yes{% else %}no{% endif %}","complete":"{% if total > n %}no{% else %}yes{% endif %}","body":{"action":"enable","ids":[
-      {%- if n > 0 -%}
+      {%- assign ids = "" | split: "" | slice: 0, 0 -%}
+      {%- assign page = 0 -%}
+      {%- assign non_external = 0 -%}
+      {%- if rules != blank -%}
+      {%- assign page = rules.size | plus: 0 -%}
       {%- for r in rules -%}
-      {%- unless forloop.first -%},{%- endunless -%}
-      {{ r.id | json }}
+      {%- assign prebuilt = "" -%}
+      {%- if r.rule_source.type == "external" or r.immutable == true -%}
+      {%- assign prebuilt = "yes" -%}
+      {%- endif -%}
+      {%- if prebuilt == "yes" -%}
+      {%- assign ids = ids | push: r.id -%}
+      {%- else -%}
+      {%- assign non_external = non_external | plus: 1 -%}
+      {%- endif -%}
       {%- endfor -%}
       {%- endif -%}
+      {%- assign n = ids.size | plus: 0 -%}
+      {%- assign api_total = steps.find_rules.output.total | default: page | plus: 0 -%}
+      {%- assign total = api_total | minus: non_external -%}
+      {"count":{{ n }},"total":{{ total }},"has_rules":"{% if n > 0 %}yes{% else %}no{% endif %}","complete":"{% if total > n %}no{% else %}yes{% endif %}","body":{"action":"enable","ids":[
+      {%- for id in ids -%}
+      {%- unless forloop.first -%},{%- endunless -%}
+      {{ id | json }}
+      {%- endfor -%}
       ]}}
 
   - name: enable_rules
@@ -692,10 +704,14 @@ steps:
         {%- elsif steps.enable_rules.error or steps.confirm_rules.error -%}no
         {%- else -%}
         {%- assign bad = "" -%}
+        {%- assign seen = 0 -%}
         {%- for r in steps.confirm_rules.output.data -%}
+        {%- if r.rule_source.type == "external" or r.immutable == true -%}
+        {%- assign seen = seen | plus: 1 -%}
         {%- unless r.enabled == true or r.enabled == "true" -%}{%- assign bad = "yes" -%}{%- endunless -%}
+        {%- endif -%}
         {%- endfor -%}
-        {%- if bad == "" and steps.confirm_rules.output.data.size > 0 -%}yes{%- else -%}no{%- endif -%}
+        {%- if bad == "" and seen > 0 -%}yes{%- else -%}no{%- endif -%}
         {%- endif -%}
       status: >-
         {%- if steps.set_job_result.output.ok != "yes" -%}skipped
@@ -705,10 +721,14 @@ steps:
         {%- elsif steps.enable_rules.error or steps.confirm_rules.error -%}rules_error
         {%- else -%}
         {%- assign bad = "" -%}
+        {%- assign seen = 0 -%}
         {%- for r in steps.confirm_rules.output.data -%}
+        {%- if r.rule_source.type == "external" or r.immutable == true -%}
+        {%- assign seen = seen | plus: 1 -%}
         {%- unless r.enabled == true or r.enabled == "true" -%}{%- assign bad = "yes" -%}{%- endunless -%}
+        {%- endif -%}
         {%- endfor -%}
-        {%- if bad == "" and steps.confirm_rules.output.data.size > 0 -%}enabled{%- else -%}disabled{%- endif -%}
+        {%- if bad == "" and seen > 0 -%}enabled{%- else -%}disabled{%- endif -%}
         {%- endif -%}
 
   - name: set_summary
@@ -744,6 +764,7 @@ steps:
         {%- elsif steps.set_job_result.output.status == "partial" -%}Some anomaly jobs are missing for {{ steps.resolve_package.output.package }}: {{ steps.set_job_plan.output.missing_ids }}.
         {%- elsif steps.set_job_result.output.ok != "yes" -%}An anomaly job or its datafeed is not started for {{ steps.resolve_package.output.package }}.
         {%- elsif steps.set_rule_result.output.status == "rules_missing" -%}No prebuilt detection rules are installed with tag "{{ steps.set_profile.output.rule_tag }}".
+        {%- elsif steps.set_rule_result.output.status == "rules_error" -%}The detection rule lookup failed for {{ steps.resolve_package.output.package }}.
         {%- elsif steps.set_rule_result.output.ok != "yes" -%}A detection rule is still disabled for {{ steps.resolve_package.output.package }}.
         {%- endif -%}
 
