@@ -1,0 +1,1875 @@
+template-metadata:
+  slug: linux-systemd-persistence-investigation
+  version: "1.0.0"
+  availability: ">=9.6.0"
+  name: Linux Systemd Persistence Investigation
+  description: >-
+    Investigate creation and rename alerts for Linux systemd services, timers
+    and named drop-ins. Reconstruct the writer's process tree, correlate
+    session alerts and compare fleet history in a Security case. Requires
+    access to Elastic Defend file and process events, alerts and Security
+    Cases. Endpoint inspection, Osquery, VirusTotal and file retrieval are
+    optional. The workflow leaves services and files unchanged.
+  solutions: [security]
+  categories: [hunting, enrichment, case-management]
+  install:
+    form:
+      - name: fleet-days
+        label: Fleet history before the file event
+        inputType: select
+        default: "7"
+        options:
+          - { value: "1", label: 1 day }
+          - { value: "7", label: 7 days }
+          - { value: "30", label: 30 days }
+      - name: osquery-results
+        label: Include existing Osquery Manager results
+        description: Read indexed file, hash, process and systemd_units rows near the change.
+        inputType: boolean
+        default: false
+      - name: osquery-live
+        label: Run a live Osquery Manager query on alert runs
+        description: >-
+          Query the changed file and unit on the verified system agent, plus
+          the executable when identified by endpoint inspection. Requires
+          Osquery Manager, live and ad hoc query privileges and result index
+          access. Does not require Execute. Manual previews never dispatch.
+        inputType: boolean
+        default: false
+      - name: inspect-endpoint
+        label: Include current unit files and system manager state on alert runs
+        description: >-
+          Requires Elastic Defend Execute privileges and systemctl. The read-only
+          inspection includes unit text in action results, workflow logs and
+          cases. Common credential settings are masked, but other sensitive
+          text may remain. Skips user managers, containers and manual previews.
+        inputType: boolean
+        default: false
+      - name: all-cases
+        label: Open cases for timers and overrides without supporting evidence
+        description: By default, report these changes and update matching cases without opening a new case unless corroborated.
+        inputType: boolean
+        default: false
+      - name: virustotal-enabled
+        label: Look up SHA-256 hashes in VirusTotal
+        description: Sends only SHA-256 hashes, never files or paths. Requires a connector and quota for up to 25 lookups per alert by default.
+        inputType: boolean
+        default: false
+      - name: virustotal-connector
+        label: VirusTotal connector (optional)
+        inputType: connector
+        connectorType: .virustotal
+        required: false
+      - name: collect-malicious-files
+        label: Retrieve evidence with Elastic Defend get-file
+        description: >-
+          Requires endpoint inspection and File Operations. Select at least
+          one file type below. For high-confidence findings, the case records
+          retrieval results and action IDs for up to eight files per alert.
+          Archives contain unredacted files and may include secrets.
+        inputType: boolean
+        default: false
+      - name: collect-service-definition
+        label: Include changed unit, service fragment and named drop-ins
+        description: Requires get-file. Does not require VirusTotal.
+        inputType: boolean
+        default: false
+      - name: collect-service-executable
+        label: Include strongly flagged service and process-tree binaries
+        description: Requires get-file and a strong VirusTotal match for the current hash. Paths are checked locally.
+        inputType: boolean
+        default: false
+
+name: Linux Systemd Persistence Investigation
+description: >-
+  Run on Linux file creation or rename alerts carrying host.id, file.path
+  and the source event time. Service definitions open a case. Timers and
+  named drop-ins enrich existing cases, or open one on supporting evidence.
+  Manual runs preview the investigation without endpoint actions or case
+  writes. Alert runs can optionally check hashes with VirusTotal and retrieve
+  files for high-confidence findings. No service or file changes are made.
+enabled: true
+tags: [security, linux, elastic-defend, systemd]
+triggers:
+  - type: alert
+  - type: manual
+    inputs:
+      - name: host_id
+        type: string
+        default: ""
+        description: Linux host.id for the preview.
+      - name: file_path
+        type: string
+        default: ""
+        description: Absolute path of the service, timer or named configuration drop-in.
+      - name: event_time
+        type: string
+        default: ""
+        description: ISO 8601 UTC time of the file event.
+      - name: writer_entity_id
+        type: string
+        default: ""
+        description: Optional writer process.entity_id to disambiguate nearby changes.
+settings:
+  # Allow for up to five live inspections, Osquery, hash lookups and file retrievals.
+  timeout: 2h
+  # Serialize lookups and writes, including batches containing the same file.
+  concurrency:
+    key: "{{ workflow.id }}"
+    strategy: queue
+    max: 1
+consts:
+  fleet_days: __install__.fleet-days
+  osquery_results: __install__.osquery-results
+  osquery_live: __install__.osquery-live
+  inspect_endpoint: __install__.inspect-endpoint
+  all_cases: __install__.all-cases
+  virustotal_enabled: __install__.virustotal-enabled
+  virustotal_connector: "__install__.virustotal-connector"
+  # Per alert: 1–25 unique hashes. The strong threshold must be at least
+  # five malicious engines and greater than the weak threshold.
+  virustotal_max_hashes: 25
+  virustotal_min_detections: 1
+  virustotal_strong_detections: 5
+  collect_malicious_files: __install__.collect-malicious-files
+  collect_service_definition: __install__.collect-service-definition
+  collect_service_executable: __install__.collect-service-executable
+  window_minutes: 30
+  max_inspections: 5
+
+steps:
+  - name: prepare_targets
+    type: data.parseJson
+    source: |
+      {%- if event.alerts -%}
+        {"manual":false,"items":{{ event.alerts | json }}}
+      {%- else -%}
+        {"manual":true,"items":[{"host":{"id":{{ inputs.host_id | json }},"os":{"type":"linux"}},
+        "file":{"path":{{ inputs.file_path | json }}},"@timestamp":{{ inputs.event_time | json }},
+        "process":{"entity_id":{{ inputs.writer_entity_id | default: "" | json }}}}]}
+      {%- endif -%}
+
+  - name: investigate_files
+    type: foreach
+    foreach: "${{ steps.prepare_targets.output.items }}"
+    steps:
+      # Only literal paths below known unit roots. Never interpolate an
+      # arbitrary alert string, command line or manual input into a shell.
+      - name: check_path
+        type: data.regexReplace
+        source: "{{ foreach.item.file.path | default: '' }}"
+        with:
+          pattern: '^/(?:(?:etc|run|usr/lib|usr/local/lib|lib)/systemd/(?:system|user)|(?:home/[a-zA-Z0-9_.-]+|root)/(?:\.config|\.local/share)/systemd/user)/[a-zA-Z0-9_][a-zA-Z0-9_@.:-]*\.(?:service|timer)(?:\.d/[a-zA-Z0-9_][a-zA-Z0-9_.-]*\.conf)?$'
+          replacement: "VALID"
+      - name: target
+        type: data.parseJson
+        source: |
+          {%- assign a = foreach.item -%}
+          {%- assign manual = steps.prepare_targets.output.manual -%}
+          {%- assign path = a.file.path | default: "" | append: "" -%}
+          {%- assign host = a.host.id | default: "" | append: "" -%}
+          {%- assign anchor = a.kibana.alert.original_time | default: a['@timestamp'] | default: "" -%}
+          {%- assign id = a._id | default: a.kibana.alert.uuid | default: "" -%}
+          {%- assign parts = path | split: "/" -%}
+          {%- assign unit = parts | last -%}
+          {%- assign kind = unit | split: "." | last -%}
+          {%- if kind == "conf" -%}
+            {%- assign kind = "override" -%}
+            {%- assign unit = parts[-2] -%}
+            {%- assign n = unit.size | minus: 2 -%}
+            {%- assign unit = unit | slice: 0, n -%}
+          {%- endif -%}
+          {%- assign scope = "system" -%}
+          {%- if path contains "/systemd/user/" -%}
+            {%- assign scope = "global-user" -%}
+            {%- if parts[1] == "home" -%}{%- assign scope = "user:" | append: parts[2] -%}
+            {%- elsif parts[1] == "root" -%}{%- assign scope = "user:root" -%}{%- endif -%}
+          {%- endif -%}
+          {%- assign reason = "" -%}
+          {%- if a.host.os.type != "linux" or host == "" or anchor == "" -%}
+            {%- assign reason = "Need a Linux host ID and source event time" -%}
+          {%- elsif steps.check_path.output != "VALID" or path == "VALID" or path contains ".." or path contains "/./" or path.size > 200 -%}
+            {%- assign reason = "Not a supported direct unit or named drop-in path (broad overrides and enablement links are not definitions)" -%}
+          {%- elsif unit contains "@." or unit contains "-.service" or unit contains "-.timer" -%}
+            {%- assign reason = "Template or prefix-wide target; select a concrete instance for investigation" -%}
+          {%- elsif a.container.id or a.orchestrator.resource.id -%}
+            {%- assign reason = "Container context; host manager attribution is unsafe" -%}
+          {%- elsif a.event.action and a.event.action != "creation" and a.event.action != "rename" and a.event.action[0] != "creation" and a.event.action[0] != "rename" -%}
+            {%- assign reason = "Expected a file creation or rename" -%}
+          {%- elsif manual == false -%}
+            {%- if id == "" or a._index == blank -%}{%- assign reason = "Missing alert ID or index" -%}{%- endif -%}
+          {%- endif -%}
+          {"host":{{ host | json }},"path":{{ path | json }},"unit":{{ unit | json }},"kind":{{ kind | json }},
+           "scope":{{ scope | json }},"anchor":{{ anchor | json }},"reason":{{ reason | json }},
+           "id":{{ id | json }},"file_tag":{{ "systemd-file:" | append: host | append: ":" | append: path | json }}}
+      - name: supported_target
+        type: if
+        condition: "${{ steps.target.output.reason == '' }}"
+        steps:
+          # A nearby write is not automatically the triggering write.
+          - name: source_filters
+            type: data.parseJson
+            source: |
+              {%- assign t = steps.target.output -%}
+              [{"term":{"host.id":{{ t.host | json }}}},{"term":{"host.os.type":"linux"}},
+               {"term":{"file.path":{{ t.path | json }}}},{"terms":{"event.action":["creation","rename"]}},
+               {"range":{"@timestamp":{"gte":{{ t.anchor | append: "||-2m" | json }},"lte":{{ t.anchor | append: "||+2m" | json }}}}}
+               {% if foreach.item.process.entity_id != blank %},{"term":{"process.entity_id":{{ foreach.item.process.entity_id | json }}}}{% endif %}
+               {% if foreach.item.event.id != blank %},{"term":{"event.id":{{ foreach.item.event.id | json }}}}{% endif %}]
+          - name: source_event
+            type: elasticsearch.search
+            with:
+              index: logs-endpoint.events.file-*
+              allow_partial_search_results: false
+              size: 2
+              _source: ["@timestamp", event.id, event.action, agent.id, elastic.agent.id, host.name, container.id, user.name, user.id,
+                file.path, file.Ext.original.path, file.size, file.hash.sha256, file.created, file.mode, file.uid,
+                process.entity_id, process.pid, process.executable, process.hash.sha256, process.entry_leader.entity_id,
+                process.entry_leader.pid, process.entry_leader.entry_meta.type,
+                process.parent.entity_id, process.parent.pid, process.parent.executable]
+              query:
+                bool:
+                  filter: "${{ steps.source_filters.output }}"
+          - name: evidence
+            type: data.parseJson
+            source: |
+              {%- assign t = steps.target.output -%}
+              {%- assign a = foreach.item -%}
+              {%- assign verified = false -%}
+              {%- assign state = "No unique source event; using trigger fields only" -%}
+              {%- assign inspect = consts.inspect_endpoint | append: "" -%}
+              {%- assign query = consts.osquery_live | append: "" -%}
+              {%- if steps.source_event.output.hits.hits.size == 1 -%}
+                {%- assign raw = steps.source_event.output.hits.hits[0]._source -%}
+                {%- assign state = "Matched one file event" -%}
+                {%- if steps.prepare_targets.output.manual == false and t.scope == "system" and foreach.index < consts.max_inspections -%}
+                  {%- if raw.agent.id != blank and raw.agent.id == a.agent.id and raw.process.entity_id == a.process.entity_id and raw.process.entity_id != blank and raw.container.id == nil -%}
+                    {%- assign verified = true -%}
+                  {%- endif -%}
+                {%- endif -%}
+              {%- endif -%}
+              {%- assign at = raw['@timestamp'] | default: t.anchor -%}
+              {%- assign writer = raw.process.entity_id | default: a.process.entity_id | default: "" -%}
+              {%- assign parent = raw.process.parent.entity_id | default: a.process.parent.entity_id | default: "" -%}
+              {%- assign sha = raw.file.hash.sha256 | default: a.file.hash.sha256 | default: "" -%}
+              {%- assign artifact = raw.file | default: a.file -%}
+              {%- assign keys = artifact | json -%}
+              {%- assign bytes = "unknown" -%}
+              {%- if keys contains '"size":' and artifact.size > 0 -%}{%- assign bytes = artifact.size -%}{%- endif -%}
+              {"at":{{ at | json }},"state":{{ state | json }},"agent":{{ raw.agent.id | default: "" | json }},
+               "live":{% if verified and inspect == "true" %}true{% else %}false{% endif %},
+               "query":{% if verified and query == "true" %}true{% else %}false{% endif %},
+               "fleet_agent":{{ raw.elastic.agent.id | default: raw.agent.id | default: "" | json }},
+               "writer_pid":{{ raw.process.pid | default: a.process.pid | default: "" | json }},
+               "writer_hash":{{ raw.process.hash.sha256 | default: a.process.hash.sha256 | default: "" | json }},
+               "parent_pid":{{ raw.process.parent.pid | default: a.process.parent.pid | default: "" | json }},
+               "parent_exe":{{ raw.process.parent.executable | default: a.process.parent.executable | default: "" | json }},
+               "event_id":{{ raw.event.id | default: a.event.id | default: "" | json }},
+               "file_leader":{{ raw.process.entry_leader | default: "" | json }},
+               "hostname":{{ raw.host.name | default: a.host.name | default: t.host | json }},
+               "user":{{ raw.user.name | default: a.user.name | default: "" | json }},
+               "uid":{{ raw.user.id | default: a.user.id | default: "" | json }},
+               "file":{{ artifact | json }},"bytes":{{ bytes | json }},"sha":{{ sha | json }},
+               "writer":{{ writer | json }},"parent":{{ parent | json }},
+               "exe":{{ raw.process.executable | default: a.process.executable | default: "unknown" | json }},
+               "start":{{ at | append: "||-" | append: consts.window_minutes | append: "m" | json }},
+               "end":{{ at | append: "||+" | append: consts.window_minutes | append: "m" | json }}}
+
+          # Exact destination path, strictly before this write. A shared
+          # path does not establish identical content.
+          - name: prior_writes
+            type: elasticsearch.search
+            with:
+              index: logs-endpoint.events.file-*
+              size: 0
+              track_total_hits: true
+              allow_partial_search_results: false
+              query:
+                bool:
+                  filter:
+                    - term: { host.os.type: linux }
+                    - exists: { field: host.id }
+                    - term: { file.path: "{{ steps.target.output.path }}" }
+                    - terms: { event.action: [creation, rename] }
+                    - range:
+                        "@timestamp":
+                          gte: "{{ steps.evidence.output.at }}||-{{ consts.fleet_days }}d"
+                          lt: "{{ steps.evidence.output.at }}"
+                  must_not:
+                    - exists: { field: container.id }
+              aggregations:
+                first_seen: { min: { field: "@timestamp" } }
+                local:
+                  filter: { term: { host.id: "{{ steps.target.output.host }}" } }
+                peers:
+                  filter:
+                    bool:
+                      must_not:
+                        - term: { host.id: "{{ steps.target.output.host }}" }
+                  aggregations:
+                    hosts: { cardinality: { field: host.id } }
+                    same_hash:
+                      filter: { term: { file.hash.sha256: "{{ steps.evidence.output.sha | default: 'unavailable' }}" } }
+                      aggregations:
+                        hosts: { cardinality: { field: host.id } }
+                    samples:
+                      top_hits:
+                        size: 3
+                        _source:
+                          includes: ["@timestamp", host.id, host.name, process.executable]
+
+          - name: writer_branch
+            type: elasticsearch.search
+            if: "${{ steps.evidence.output.writer != '' or steps.evidence.output.parent != '' }}"
+            with:
+              index: logs-endpoint.events.process-*
+              size: 50
+              track_total_hits: true
+              allow_partial_search_results: false
+              sort: [_score, { "@timestamp": asc }]
+              _source: [process.entity_id, process.pid, process.executable, process.hash.sha256,
+                process.parent.entity_id, process.parent.pid, process.parent.executable, process.parent.hash.sha256, process.Ext.ancestry, process.entry_leader.entity_id,
+                process.entry_leader.pid, process.entry_leader.user.name, process.entry_leader.entry_meta.type, process.entry_leader.entry_meta.source.ip,
+                user.name, user.id]
+              query:
+                bool:
+                  filter:
+                    - term: { host.id: "{{ steps.target.output.host }}" }
+                    - term: { event.type: start }
+                    - range: { "@timestamp": { gte: "{{ steps.evidence.output.at }}||-1d", lte: "{{ steps.evidence.output.end }}" } }
+                  minimum_should_match: 1
+                  should:
+                    - constant_score:
+                        filter:
+                          terms:
+                            process.entity_id:
+                              - "{{ steps.evidence.output.writer | default: 'unavailable' }}"
+                              - "{{ steps.evidence.output.parent | default: 'unavailable' }}"
+                        boost: 10
+                    - bool:
+                        filter:
+                          - range: { "@timestamp": { gte: "{{ steps.evidence.output.start }}" } }
+                        minimum_should_match: 1
+                        should:
+                          - term: { process.parent.entity_id: "{{ steps.evidence.output.writer | default: 'unavailable' }}" }
+                          - term: { process.Ext.ancestry: "{{ steps.evidence.output.writer | default: 'unavailable' }}" }
+
+          # Only score a scoped login or terminal session. Services can share
+          # an init leader; its ID alone cannot link unrelated activity.
+          - name: branch_ids
+            type: data.parseJson
+            source: |
+              {%- assign e = steps.evidence.output -%}
+              {%- assign ids = "" | split: "" -%}
+              {%- assign parents = "" | split: "" -%}
+              {%- assign children = "" | split: "" -%}
+              {%- if e.writer != "" -%}{%- assign ids = ids | push: e.writer -%}{%- endif -%}
+              {%- if e.parent != "" -%}{%- assign parents = parents | push: e.parent -%}{%- endif -%}
+              {%- for hit in steps.writer_branch.output.hits.hits -%}
+                {%- assign p = hit._source.process -%}
+                {%- if p.entity_id == e.writer -%}
+                  {%- assign origin = p.entry_leader -%}
+                  {%- assign writer = p -%}
+                  {%- for id in p.Ext.ancestry limit: 4 -%}
+                    {%- unless parents contains id -%}{%- assign parents = parents | push: id -%}{%- endunless -%}
+                  {%- endfor -%}
+                {%- elsif p.entity_id == e.parent -%}
+                  {%- assign parent = p -%}
+                  {%- assign parent_user = hit._source.user.name | default: hit._source.user.id -%}
+                {%- elsif p.entity_id != blank -%}
+                  {%- unless ids contains p.entity_id -%}
+                    {%- assign ids = ids | push: p.entity_id -%}
+                    {%- assign children = children | push: hit._source -%}
+                  {%- endunless -%}
+                {%- endif -%}
+              {%- endfor -%}
+              {%- assign leaders = "" | split: "" | push: origin | push: e.file_leader | push: foreach.item.process.entry_leader -%}
+              {%- assign scoped = "sshd,ssm,teleport,terminal,console" | split: "," -%}
+              {%- assign session = "" -%}
+              {%- assign skip = "No verified login or terminal session" -%}
+              {%- for leader in leaders -%}
+                {%- assign kind = leader.entry_meta.type | default: "" | downcase -%}
+                {%- assign pid = leader.pid | append: "" -%}
+                {%- if kind == "init" or kind == "systemd" or pid == "1" -%}
+                  {%- assign skip = "Shared init or PID 1 leader" -%}{%- break -%}
+                {%- endif -%}
+                {%- if leader.entity_id == blank -%}{%- continue -%}{%- endif -%}
+                {%- if session != blank and session != leader.entity_id -%}
+                  {%- assign skip = "Conflicting entry leaders" -%}{%- break -%}
+                {%- endif -%}
+                {%- assign session = leader.entity_id -%}
+                {%- if scoped contains kind -%}{%- assign skip = "" -%}{%- endif -%}
+              {%- endfor -%}
+              {%- if e.writer == blank -%}{%- assign skip = "Writer not identified" -%}{%- endif -%}
+              {%- if skip != "" -%}{%- assign session = "" -%}{%- endif -%}
+              {"direct":{{ ids | json }},"all":{{ ids | concat: parents | json }},"origin":{{ origin | default: "" | json }},
+               "session":{{ session | json }},"session_skip":{{ skip | json }},
+               "children":{{ children | json }},"parent_user":{{ parent_user | default: "" | json }},
+               "writer":{{ writer | default: "" | json }},"parent":{{ parent | default: "" | json }}}
+
+          # Inventory is optional and never sends a command to a user manager.
+          # Read unit text as data only. Mask common secrets on the endpoint
+          # and frame every line separately from manager properties.
+          - name: inspect_system
+            type: if
+            condition: "${{ steps.evidence.output.live == true }}"
+            steps:
+              - name: submit_inspection
+                type: kibana.request
+                on-failure: { continue: true }
+                with:
+                  method: POST
+                  path: /api/endpoint/action/execute
+                  headers: { kbn-xsrf: "true" }
+                  body:
+                    agent_type: endpoint
+                    endpoint_ids: ["{{ steps.evidence.output.agent }}"]
+                    comment: "Read systemd state, unit text and file metadata for {{ steps.target.output.unit }}"
+                    parameters:
+                      timeout: 45
+                      command: |
+                        PATH=/usr/bin:/bin:/usr/sbin:/sbin
+                        export PATH LC_ALL=C TZ=UTC SYSTEMD_COLORS=0
+                        set -f
+                        unit='{{ steps.target.output.unit }}'
+                        file='{{ steps.target.output.path }}'
+                        # A newly written unit may not yet be known to the manager.
+                        file_only() { printf 'Manager unavailable\nInspection complete\n'; exit 0; }
+                        show() { systemctl --no-pager show --property="$1" -- "$2" 2>/dev/null; }
+                        # Check the opened file before reading its contents or hash.
+                        same_file() {
+                          [ "$(readlink /proc/self/fd/3)" = "$real" ] &&
+                          [ "$(stat -Lc '%d:%i %u:%g %a %s %Y' /proc/self/fd/3)" = "$before" ]
+                        }
+                        unit_text() {
+                          same_file || return
+                          awk -v tag="$1" '
+                            {
+                              sub(/\r$/, "")
+                              gsub(/[\000-\010\013-\037\177]/, "?")
+                              line = $0
+                              if (hide || tolower(line) ~ /^[[:space:]]*(environment|setcredential(encrypted)?|standardinput(text|data))[[:space:]]*=/ ||
+                                  tolower(line) ~ /(password|passwd|secret|token|api[_-]?key|authorization|bearer |:\/\/[^ /]+:[^ /]+@|private key)/) {
+                                name = hide ? "" : line
+                                hide = (line ~ /\\[[:space:]]*$/ || (hide && line ~ /^[[:space:]]*[#;]/))
+                                sub(/=.*/, "", name)
+                                line = (name ~ /^[[:space:]]*[A-Za-z]+[[:space:]]*$/ && line ~ /=/) ? name "=[redacted]" : "[redacted]"
+                              }
+                              bytes += length(line) + 1
+                              if (bytes > 8192 || NR > 512) { print tag "[truncated]"; exit }
+                              print tag line
+                            }' <&3
+                        }
+                        # get-file follows links: require a canonical single-link
+                        # regular file and root-controlled path up to the root.
+                        trusted() {
+                          [ "$(stat -c %h "$1")" = 1 ] || return 1
+                          dir=$1
+                          while [ -n "$dir" ]; do
+                            case "$(stat -c '%u:%a' "$dir" 2>/dev/null)" in
+                              0:[0-7][0145][0145]) ;;
+                              *) return 1;;
+                            esac
+                            dir=${dir%/*}
+                          done
+                        }
+                        metadata() {
+                          role=$1 f=$2 collectable=yes
+                          case "$f" in *[!a-zA-Z0-9_./@:+-]*|*/../*|*/./*|*//*) return;; esac
+                          case "$role:$f" in
+                            unit:/etc/systemd/system/*|unit:/usr/lib/systemd/system/*|unit:/lib/systemd/system/*|unit:/usr/local/lib/systemd/system/*|unit:/run/systemd/system/*) ;;
+                            dropin:/etc/systemd/system/"$unit".d/*.conf|dropin:/run/systemd/system/"$unit".d/*.conf|dropin:/usr/lib/systemd/system/"$unit".d/*.conf) ;;
+                            tree:/opt/*|tree:/usr/local/*|exe:/bin/*|exe:/sbin/*|exe:/usr/bin/*|exe:/usr/sbin/*|exe:/lib/*|exe:/usr/lib/*|exe:/usr/libexec/*|exe:/usr/local/*|exe:/opt/*)
+                              [ -x "$f" ] || { printf 'Not executable or missing: %s\n' "$f"; return; };;
+                            # Additional ExecStart locations are metadata-only, even for root-owned files.
+                            exe:/tmp/*|exe:/var/tmp/*|exe:/dev/shm/*|exe:/home/*/*|exe:/root/*)
+                              [ "$phase" = ExecStart ] || return
+                              collectable=no;;
+                            *) printf 'Metadata outside supported roots: %s\n' "$f"; return;;
+                          esac
+                          if [ -L "$f" ] || [ ! -f "$f" ]; then printf 'Link, missing or nonregular: %s\n' "$f"; return; fi
+                          real=$(readlink -f "$f" 2>/dev/null) || { printf 'Cannot resolve: %s\n' "$f"; return; }
+                          if [ "$real" != "$f" ]; then
+                            case "$f" in /bin/*|/sbin/*|/lib/*) [ "$real" = "/usr$f" ] || return;; *) return;; esac
+                          fi
+                          before=$(stat -c '%d:%i %u:%g %a %s %Y' "$real" 2>/dev/null) || { printf 'stat unavailable: %s\n' "$f"; return; }
+                          birth=$(stat -c %W "$real" 2>/dev/null) || birth=0
+                          case "$birth" in ''|0|*[!0-9]*) birth=unknown;; esac
+                          digest=unavailable
+                          size=$(stat -c %s "$real" 2>/dev/null)
+                          text=
+                          if [ "$role" = unit ] && [ "$size" -gt 0 ] && [ "$size" -le 65536 ] 2>/dev/null && command -v awk >/dev/null; then
+                            case "$f" in
+                              "$file") text=$(unit_text ':' 3< "$real" 2>/dev/null) || text=;;
+                              *.service) text=$(unit_text '+' 3< "$real" 2>/dev/null) || text=;;
+                            esac
+                          fi
+                          if [ "$role" = unit ] && [ "$f" = "$file" ] && [ "$size" -le 65536 ] 2>/dev/null; then
+                            case "$f" in
+                              *.conf)
+                                while read -r setting; do
+                                  name=${setting%%=*}
+                                  case "${name%% *}" in
+                                    ExecStart|ExecStartPre|ExecStartPost|ExecCondition|User|Group|EnvironmentFile|AmbientCapabilities|CapabilityBoundingSet|NoNewPrivileges|Unit)
+                                      printf 'ReviewDirective=%s\n' "${name%% *}"; break;;
+                                  esac
+                                done < "$real";;
+                            esac
+                          fi
+                          if [ "$size" -le 104857600 ] 2>/dev/null && command -v sha256sum >/dev/null; then
+                            sum=$( { same_file && sha256sum <&3; } 3< "$real" 2>/dev/null) && digest=${sum%% *}
+                          fi
+                          after=$(stat -c '%d:%i %u:%g %a %s %Y' "$real" 2>/dev/null)
+                          [ "$before" = "$after" ] || { printf 'Changed during inspection: %s\n' "$f"; return; }
+                          printf 'Metadata|%s|%s|%s|%s|%s|SHA256=%s\n' "$role" "$f" "$real" "$before" "$birth" "$digest"
+                          if [ "$collectable" = yes ] && [ "$real" = "$f" ] && [ "${#digest}" = 64 ] && trusted "$real"; then
+                            printf 'Collect|%s|%s|%s\n' "$role" "$real" "$digest"
+                          fi
+                          if [ -n "$text" ]; then printf '%s\n' "$text"; fi
+                        }
+                        timer() {
+                          printf 'Timer=%s\n' "$1"
+                          show UnitFileState,ActiveState,LastTriggerUSec,NextElapseUSecRealtime "$1"
+                          printf 'EndTimer\n'
+                        }
+                        metadata unit "$file"
+                        command -v systemctl >/dev/null || file_only
+                        case "$unit" in
+                          *.timer)
+                            timer "$unit"
+                            target=$(show Unit "$unit") || file_only
+                            unit=${target#Unit=}
+                            case "$unit" in -*|*[!a-zA-Z0-9_@.:-]*|*..*) file_only;; *.service) ;; *) file_only;; esac;;
+                        esac
+                        printf 'Service=%s\n' "$unit"
+                        show LoadState,FragmentPath,DropInPaths,NeedDaemonReload,UnitFileState,ActiveState,SubState,Result,ExecMainPID,ExecMainStartTimestamp,TriggeredBy,WantedBy,RequiredBy "$unit" || file_only
+                        fragment=$(show FragmentPath "$unit")
+                        fragment=${fragment#FragmentPath=}
+                        if [ -n "$fragment" ] && [ "$fragment" != "$file" ]; then metadata unit "$fragment"; fi
+                        {% assign collect = consts.collect_malicious_files | append: "" %}
+                        {% assign defs = consts.collect_service_definition | append: "" %}
+                        {% assign bins = consts.collect_service_executable | append: "" %}
+                        {% if collect == "true" and defs == "true" %}
+                        drops=$(show DropInPaths "$unit")
+                        n=0
+                        for drop in ${drops#DropInPaths=}; do
+                          [ "$drop" = "$file" ] || metadata dropin "$drop"
+                          n=$((n+1)); [ "$n" -lt 4 ] || break
+                        done
+                        {% endif %}
+                        links=$(show TriggeredBy "$unit")
+                        n=0
+                        for link in ${links#TriggeredBy=}; do
+                          case "$link" in -*|*[!a-zA-Z0-9_@.:-]*) continue;; *.timer) timer "$link";; esac
+                          n=$((n+1)); [ "$n" -lt 5 ] || break
+                        done
+                        for phase in ExecCondition ExecStartPre ExecStart ExecStartPost; do
+                          entry=$(show "$phase" "$unit") || continue
+                          case "$entry" in
+                            "$phase={ path="*" ; "*)
+                              path=${entry#*path=}
+                              path=${path%% ; *}
+                              case "$path" in /*) ;; *) continue;; esac
+                              case "$path" in *[!a-zA-Z0-9_./@:+-]*) continue;; esac
+                              printf '%s=%s\n' "$phase" "$path"
+                              metadata exe "$path";;
+                          esac
+                        done
+                        {% if collect == "true" and bins == "true" %}
+                        {% assign seen = "" | split: "" -%}
+                        {% assign room = 700 -%}
+                        {% for hit in steps.writer_branch.output.hits.hits limit: 25 -%}
+                        {% assign image = hit._source.process.executable | default: "" -%}
+                        {% assign root = image | split: "/" -%}
+                        {% unless seen contains image or image.size > 256 -%}
+                        {% if root[1] == "opt" or root[2] == "local" -%}
+                        {% assign encoded = image | base64_encode -%}
+                        {% assign room = room | minus: encoded.size | minus: 80 -%}
+                        {% if room < 0 %}{% break %}{% endif -%}
+                        metadata tree "$(printf '%s' '{{ encoded }}' | base64 -d 2>/dev/null)"
+                        {% assign seen = seen | push: image -%}
+                        {% endif -%}
+                        {% endunless -%}
+                        {% endfor -%}
+                        {% endif %}
+                        printf 'Inspection complete\n'
+              - name: action_status
+                type: data.set
+                with:
+                  inspection_id: "{{ steps.submit_inspection.output.data.id | default: '' }}"
+                  inspection_done: false
+              - name: poll_inspection
+                type: while
+                condition: 'variables.inspection_id: * and not variables.inspection_id: "" and not variables.inspection_done: true'
+                max-iterations: { limit: 12, on-limit: continue }
+                steps:
+                  - name: wait_inspection
+                    type: wait
+                    with: { duration: 5s }
+                  - name: fetch_inspection
+                    type: kibana.request
+                    on-failure: { continue: true }
+                    with:
+                      method: GET
+                      path: "/api/endpoint/action/{{ variables.inspection_id | url_encode }}"
+                  - name: remember_inspection
+                    type: data.set
+                    with:
+                      inspection_done: "{% if steps.fetch_inspection.output.data.id == variables.inspection_id and steps.fetch_inspection.output.data.isCompleted %}true{% else %}false{% endif %}"
+
+          - name: snapshot
+            type: data.parseJson
+            source: |
+              {%- assign t = steps.target.output -%}
+              {%- assign e = steps.evidence.output -%}
+              {%- assign unit = t.unit -%}
+              {%- assign status = "Skipped (preview, scope, source verification or batch limit)" -%}
+              {%- assign timers = "" | split: "" -%}
+              {%- assign fields = "LoadState,FragmentPath,DropInPaths,NeedDaemonReload,UnitFileState,ActiveState,SubState,Result,TriggeredBy,WantedBy,RequiredBy" | split: "," -%}
+              {%- assign contents = "" | split: "" -%}
+              {%- assign eligible = "" | split: "" -%}
+              {%- assign service = "" | split: "" -%}
+              {%- assign newline = "%0A" | url_decode -%}
+              {%- assign exe = "" -%}
+              {%- assign active = false -%}
+              {%- if e.live -%}
+                {%- assign d = steps.fetch_inspection.output.data -%}
+                {%- assign c = d.outputs[e.agent].content -%}
+                {%- assign code = c.shell_code | append: "" -%}
+                {%- assign status = "Unavailable, failed or timed out; current state unknown" -%}
+                {%- if variables.inspection_id != blank and d.id == variables.inspection_id and d.isCompleted and d.wasSuccessful and code == "0" -%}
+                  {%- assign stdout = c.stdout | join: newline | strip -%}
+                  {%- assign lines = stdout | split: newline -%}
+                  {%- assign marker = lines | last | strip -%}
+                  {%- if marker == "Inspection complete" -%}
+                    {%- assign status = "No readable regular file at the alert path" -%}
+                    {%- assign reading_timer = false -%}
+                    {%- capture properties -%}
+                    {%- for row in lines -%}
+                      {%- assign tag = row | slice: 0, 1 -%}
+                      {%- if tag == ":" or tag == "+" -%}
+                        {%- assign body = row | remove_first: tag -%}
+                        {%- if tag == ":" -%}{%- assign contents = contents | push: body -%}
+                        {%- else -%}{%- assign service = service | push: body -%}{%- endif -%}
+                        {%- continue -%}
+                      {%- endif -%}
+                      {%- assign line = row | strip -%}
+                      {%- assign field = line | split: "=" | first -%}
+                      {%- assign prefix = field | append: "=" -%}
+                      {%- assign value = line | remove_first: prefix -%}
+                      {%- assign parts = line | split: "|" -%}
+                      {%- if parts[0] == "Collect" and parts.size == 4 -%}
+                        {%- capture candidate -%}{"role":{{ parts[1] | json }},"path":{{ parts[2] | json }},"sha":{{ parts[3] | json }}}{%- endcapture -%}
+                        {%- assign eligible = eligible | push: candidate -%}
+                      {%- elsif parts[0] == "Metadata" and parts.size == 7 -%}
+                        {%- assign stat = parts[4] | split: " " -%}
+                        {%- assign owner = stat[1] | split: ":" -%}
+                        {%- assign digest = parts[6] | remove_first: "SHA256=" -%}
+                        {%- capture meta -%}
+                        {"path":{{ parts[3] | json }},"inode":{{ stat[0] | json }},"uid":{{ owner[0] | json }},"gid":{{ owner[1] | json }},
+                         "mode":{{ stat[2] | json }},"bytes":{{ stat[3] | json }},"mtime":{{ stat[4] | json }},"btime":{{ parts[5] | json }},
+                         "sha256":{% if digest.size == 64 %}{{ digest | json }}{% else %}""{% endif %}}
+                        {%- endcapture -%}
+                        {%- if parts[1] == "unit" and parts[2] == t.path -%}
+                          {%- assign file = meta | json_parse -%}
+                          {%- assign status = "File inspected" -%}
+                        {%- elsif parts[1] == "exe" and parts[2] == exe -%}{%- assign binary = meta | json_parse -%}
+                        {%- elsif parts[1] == "unit" -%}{%- assign fragment = meta | json_parse -%}{%- endif -%}
+                      {%- elsif field == "Timer" -%}
+                        {%- assign reading_timer = true -%}{%- assign timer = value -%}
+                      {%- elsif line == "EndTimer" -%}
+                        {%- assign reading_timer = false -%}{%- assign timers = timers | push: timer -%}
+                      {%- elsif reading_timer -%}
+                        {%- if line == "ActiveState=active" or line == "UnitFileState=enabled" -%}{%- assign active = true -%}{%- endif -%}
+                        {%- if value != blank -%}
+                          {%- assign timer = timer | append: " · " -%}
+                          {%- if field == "LastTriggerUSec" -%}{%- assign timer = timer | append: "last: " -%}
+                          {%- elsif field == "NextElapseUSecRealtime" -%}{%- assign timer = timer | append: "next: " -%}{%- endif -%}
+                          {%- assign timer = timer | append: value -%}
+                        {%- endif -%}
+                      {%- elsif line == "Manager unavailable" -%}
+                        ,"unavailable":true
+                      {%- elsif fields contains field and value != blank -%}
+                        ,{{ field | json }}:{{ value | json }}
+                      {%- endif -%}
+                      {%- if field == "Service" -%}
+                        {%- assign unit = line | remove_first: "Service=" -%}
+                        {%- assign reading_timer = false -%}
+                      {%- endif -%}
+                      {%- if field == "ExecStart" -%}{%- assign exe = line | remove_first: "ExecStart=" -%}{%- endif -%}
+                      {%- if field == "ReviewDirective" -%}{%- assign sensitive = true -%}{%- endif -%}
+                      {%- if field == "ExecMainPID" -%}{%- assign pid = line | split: "=" | last | plus: 0 -%}{%- endif -%}
+                      {%- if field == "ExecMainStartTimestamp" -%}
+                        {%- assign ts = line | split: " " -%}
+                        {%- if ts.size == 4 and ts[3] == "UTC" -%}
+                          {%- assign started = ts[1] | append: "T" | append: ts[2] | append: "Z" -%}
+                        {%- endif -%}
+                      {%- endif -%}
+                    {%- endfor -%}
+                    {%- endcapture -%}
+                  {%- endif -%}
+                {%- endif -%}
+              {%- endif -%}
+              {%- assign images = "" | split: "" | push: exe -%}
+              {%- if binary.path != blank and binary.path != exe -%}
+                {%- assign images = images | push: binary.path -%}
+              {%- endif -%}
+              {"unit":{{ unit | json }},"exe":{{ exe | json }},"images":{{ images | json }},"active":{{ active }},"status":{{ status | json }},
+               "contents":{{ contents | join: newline | json }},"service":{{ service | join: newline | json }},
+               "eligible":[{{ eligible | join: "," }}],
+               "manager":{"timers":{{ timers | json }}{{ properties }}},
+               "file":{{ file | default: "" | json }},"binary":{{ binary | default: "" | json }},"fragment":{{ fragment | default: "" | json }},
+               "sensitive":{{ sensitive | default: false | json }},"pid":{{ pid | default: 0 }},"started":{{ started | default: "" | json }},
+               "tag":{{ "systemd-unit:" | append: t.host | append: ":" | append: t.scope | append: ":" | append: unit | json }}}
+
+          # Only the validated trigger path and a separately checked ExecStart
+          # path can become SQL literals. Query once; poll indexed results by
+          # the query's child action ID, not the parent live-query request ID.
+          - name: check_image
+            type: data.regexReplace
+            # Require prior inspection for the extra metadata-only roots.
+            # Preserve the Osquery fallback for standard executable locations.
+            source: >-
+              {%- assign s = steps.snapshot.output -%}
+              {%- assign root = s.exe | split: "/" -%}
+              {%- assign extra = "tmp,var,dev,home,root" | split: "," -%}
+              {%- if extra contains root[1] and s.binary.path != s.exe -%}none
+              {%- else -%}{{ s.exe | default: "none" }}{%- endif -%}
+            with:
+              pattern: '^/(?:s?bin|lib|usr/(?:s?bin|lib|libexec|local)|opt|tmp|var/tmp|dev/shm|home/\.?[a-zA-Z0-9_@:+-][a-zA-Z0-9_@.:+-]*|root)/(?:\.?[a-zA-Z0-9_@:+-][a-zA-Z0-9_@.:+-]*/)*\.?[a-zA-Z0-9_@:+-][a-zA-Z0-9_@.:+-]*$'
+              replacement: "VALID"
+          - name: live_inventory
+            type: if
+            condition: "${{ steps.evidence.output.query == true }}"
+            steps:
+              - name: submit_osquery
+                type: kibana.request
+                on-failure: { continue: true }
+                with:
+                  method: POST
+                  path: /api/osquery/live_queries
+                  headers: { kbn-xsrf: "true", elastic-api-version: "2023-10-31" }
+                  body:
+                    agent_ids: ["{{ steps.evidence.output.fleet_agent }}"]
+                    timeout: 60
+                    query: >-
+                      SELECT f.path, f.size, f.mode, f.uid, f.gid, f.inode, f.mtime, f.btime,
+                        f.type, f.symlink, u.username, s.id, s.fragment_path, s.load_state,
+                        s.active_state, s.sub_state, s.unit_file_state, s.user,
+                        CASE WHEN f.type = 'regular' AND f.symlink = 0 AND f.size BETWEEN 0 AND 104857600
+                          THEN (SELECT h.sha256 FROM hash h WHERE h.path = f.path LIMIT 1) END AS sha256
+                      FROM file f
+                      LEFT JOIN users u ON u.uid = f.uid
+                      LEFT JOIN systemd_units s ON s.id = '{{ steps.target.output.unit }}'
+                        AND f.path = '{{ steps.target.output.path }}'
+                      WHERE f.path IN ('{{ steps.target.output.path }}'
+                        {% if steps.check_image.output == "VALID" %}, '{{ steps.snapshot.output.exe }}'{% endif %})
+                      LIMIT 2;
+              - name: query_status
+                type: data.set
+                with:
+                  query_id: "{% unless steps.submit_osquery.error %}{{ steps.submit_osquery.output.data.queries[0].action_id | default: '' | strip }}{% endunless %}"
+                  query_done: false
+              # Do not enter the polling loop at all after a rejected submission.
+              - name: query_accepted
+                type: if
+                condition: "${{ steps.query_status.output.query_id.size > 0 }}"
+                steps:
+                  - name: poll_osquery
+                    type: while
+                    condition: 'not variables.query_done: true'
+                    max-iterations: { limit: 12, on-limit: continue }
+                    steps:
+                      - name: wait_osquery
+                        type: wait
+                        with: { duration: 5s }
+                      - name: fetch_osquery
+                        type: elasticsearch.search
+                        on-failure: { continue: true }
+                        with:
+                          index: logs-osquery_manager.result-*
+                          allow_no_indices: true
+                          size: 2
+                          _source: ["@timestamp", action_id, agent.id, osquery]
+                          query:
+                            bool:
+                              filter:
+                                - term: { action_id: "{{ variables.query_id }}" }
+                                - term: { agent.id: "{{ steps.evidence.output.fleet_agent }}" }
+                      - name: remember_osquery
+                        type: data.set
+                        with:
+                          query_done: >-
+                            {%- assign rows = steps.fetch_osquery.output.hits.hits -%}
+                            {%- if rows.size >= 2 -%}true
+                            {%- elsif rows.size == 1 and steps.check_image.output != "VALID" -%}true
+                            {%- else -%}false{%- endif -%}
+
+          # Historical rows are context only and never substitute for live observations.
+          - name: osquery_inventory
+            type: elasticsearch.search
+            if: 'consts.osquery_results: true'
+            on-failure: { continue: true }
+            with:
+              index: logs-osquery_manager.result-*
+              allow_no_indices: true
+              size: 8
+              sort: [{ "@timestamp": desc }]
+              _source: ["@timestamp", osquery.path, osquery.sha256, osquery.uid, osquery.gid, osquery.mode, osquery.btime,
+                osquery.mtime, osquery.size, osquery.pid, osquery.id, osquery.fragment_path, osquery.unit_file_state,
+                osquery.load_state, osquery.active_state, osquery.sub_state, osquery.user]
+              query:
+                bool:
+                  filter:
+                    - term: { host.id: "{{ steps.target.output.host }}" }
+                    - range: { "@timestamp": { gte: "{{ steps.evidence.output.at }}||-1d", lte: "{{ steps.evidence.output.at }}||+1d" } }
+                  must_not:
+                    - term: { action_id: "{{ steps.submit_osquery.output.data.queries[0].action_id | default: 'unavailable' }}" }
+                  minimum_should_match: 1
+                  should:
+                    - term: { osquery.fragment_path: "{{ steps.target.output.path }}" }
+                    - term: { osquery.id: "{{ steps.snapshot.output.unit }}" }
+                    - terms:
+                        osquery.path:
+                          - "{{ steps.target.output.path }}"
+                          - "{{ steps.evidence.output.exe }}"
+                          - "{{ steps.snapshot.output.exe | default: 'unavailable' }}"
+
+          - name: unit_history
+            type: elasticsearch.search
+            if: 'steps.target.output.scope: "system"'
+            on-failure: { continue: true }
+            with:
+              index: logs-journald.logs-*
+              allow_no_indices: true
+              size: 10
+              sort: [{ "@timestamp": desc }]
+              _source: ["@timestamp", systemd.invocation_id, process.executable]
+              query:
+                bool:
+                  filter:
+                    - term: { host.id: "{{ steps.target.output.host }}" }
+                    - term: { systemd.unit: "{{ steps.snapshot.output.unit }}" }
+                    - range: { "@timestamp": { gte: "{{ steps.evidence.output.at }}", lte: "{{ steps.evidence.output.end }}" } }
+
+          # The service is a different branch from the writer. A PID alone
+          # can be reused. Require the same agent, host, image, parent and
+          # start time, and a start inside the post-write investigation window.
+          - name: service_start
+            type: elasticsearch.search
+            if: "${{ steps.snapshot.output.pid > 0 and steps.snapshot.output.started != '' and steps.snapshot.output.exe != '' }}"
+            on-failure: { continue: true }
+            with:
+              index: logs-endpoint.events.process-*
+              size: 2
+              allow_partial_search_results: false
+              _source: [process.entity_id, process.pid, process.executable, process.start, process.hash.sha256,
+                process.parent.executable, process.parent.pid, process.working_directory, process.user.name, process.user.id,
+                user.name, user.id]
+              query:
+                bool:
+                  filter:
+                    - term: { host.id: "{{ steps.target.output.host }}" }
+                    - term: { agent.id: "{{ steps.evidence.output.agent }}" }
+                    - term: { event.type: start }
+                    - term: { process.parent.name: systemd }
+                    - term: { process.pid: "${{ steps.snapshot.output.pid }}" }
+                    # On usr-merged hosts, telemetry may use the inspected canonical path.
+                    - terms: { process.executable: "${{ steps.snapshot.output.images }}" }
+                    - range: { process.start: { gte: "{{ steps.evidence.output.at }}", lte: "{{ steps.evidence.output.end }}" } }
+                    - range:
+                        process.start:
+                          gte: "{{ steps.snapshot.output.started }}||-2s"
+                          lte: "{{ steps.snapshot.output.started }}||+2s"
+
+          # Some alerts carry only the process entity ID. Recover membership
+          # from same-host starts, never from a username, PID or remote IP.
+          - name: session_processes
+            type: elasticsearch.search
+            if: "${{ steps.branch_ids.output.session != '' }}"
+            on-failure: { continue: true }
+            with:
+              index: logs-endpoint.events.process-*
+              allow_partial_search_results: false
+              size: 0
+              query:
+                bool:
+                  filter:
+                    - term: { host.id: "{{ steps.target.output.host }}" }
+                    - term: { event.type: start }
+                    - term: { process.entry_leader.entity_id: "{{ steps.branch_ids.output.session }}" }
+                    - range: { "@timestamp": { gte: "{{ steps.evidence.output.start }}", lte: "{{ steps.evidence.output.end }}" } }
+              aggregations:
+                members: { terms: { field: process.entity_id, size: 200 } }
+
+          - name: investigation_ids
+            type: data.parseJson
+            source: |
+              {%- assign direct = steps.branch_ids.output.direct -%}
+              {%- assign all = steps.branch_ids.output.all -%}
+              {%- assign workload = "" -%}
+              {%- if steps.snapshot.output.pid > 0 and steps.service_start.output.hits.hits.size == 1 -%}
+                {%- assign workload = steps.service_start.output.hits.hits[0]._source.process.entity_id | default: "" -%}
+                {%- if workload != "" -%}
+                  {%- assign direct = direct | push: workload -%}
+                  {%- assign all = all | push: workload -%}
+                {%- endif -%}
+              {%- endif -%}
+              {%- assign session = steps.branch_ids.output.session -%}
+              {%- assign members = "" | split: "" -%}
+              {%- if session != blank -%}
+                {%- assign members = members | push: steps.evidence.output.writer -%}
+                {%- for bucket in steps.session_processes.output.aggregations.members.buckets -%}
+                  {%- assign members = members | push: bucket.key -%}
+                {%- endfor -%}
+              {%- endif -%}
+              {"workload":{{ workload | json }},"direct":{{ direct | json }},"all":{{ all | json }},
+               "session":{{ session | json }},"members":{{ members | json }},
+               "matches":[
+                 {"constant_score":{"filter":{"terms":{"process.entity_id":{{ direct | json }}}},"boost":5}},
+                 {"constant_score":{"filter":{"terms":{"process.entity_id":{{ all | json }}}},"boost":1}}
+                 {% if session != blank %}
+                 ,{"constant_score":{"filter":{"terms":{"process.entity_id":{{ members | json }}}},"boost":1}},
+                 {"constant_score":{"filter":{"term":{"process.entry_leader.entity_id":{{ session | json }}}},"boost":1}}
+                 {% endif %}
+               ]}
+
+          - name: artifacts
+            type: data.parseJson
+            source: |
+              {%- assign e = steps.evidence.output -%}
+              {%- assign s = steps.snapshot.output -%}
+              {%- assign action = steps.query_status.output.query_id -%}
+              {%- assign state = "Skipped (preview, scope, source verification or batch limit)" -%}
+              {%- if e.query -%}
+                {%- if steps.submit_osquery.error -%}
+                  {%- assign state = "Submission failed; see submit_osquery" -%}
+                {%- elsif action == blank or action != variables.query_id -%}
+                  {%- assign state = "No query ID returned; results not polled" -%}
+                {%- else -%}
+                  {%- assign state = "No matching results by the end of polling" -%}
+                  {%- if steps.fetch_osquery.error -%}{%- assign state = "Result search failed" -%}{%- endif -%}
+                  {%- for hit in steps.fetch_osquery.output.hits.hits -%}
+                    {%- assign row = hit._source -%}
+                    {%- if row.action_id == action and row.agent.id == e.fleet_agent -%}
+                      {%- if row.osquery.path == steps.target.output.path -%}
+                        {%- assign unit_row = row.osquery -%}
+                      {%- elsif s.exe != "" and row.osquery.path == s.exe -%}
+                        {%- assign image_row = row.osquery -%}
+                      {%- endif -%}
+                    {%- endif -%}
+                  {%- endfor -%}
+                  {%- if unit_row and image_row -%}{%- assign state = "Received file and executable" -%}
+                  {%- elsif unit_row -%}{%- assign state = "Received changed file only" -%}
+                  {%- elsif image_row -%}{%- assign state = "Received executable only" -%}{%- endif -%}
+                {%- endif -%}
+              {%- endif -%}
+              {%- if steps.investigation_ids.output.workload != "" -%}
+                {%- assign run = steps.service_start.output.hits.hits[0]._source -%}
+              {%- endif -%}
+              {%- assign observed = run.process.hash.sha256 | default: "" | downcase -%}
+              {%- assign current = s.binary.sha256 | default: image_row.sha256 | default: "" | downcase -%}
+              {%- assign hash = observed | default: current -%}
+              {%- assign comparison = "Insufficient hashes to compare execution with disk" -%}
+              {%- if observed != "" and current != "" -%}
+                {%- if observed == current -%}{%- assign comparison = "Execution and current disk SHA-256 match" -%}
+                {%- else -%}{%- assign comparison = "SHA-256 changed since execution; check for replacement or updates" -%}{%- endif -%}
+              {%- endif -%}
+              {"unit_row":{{ unit_row | default: "" | json }},"image_row":{{ image_row | default: "" | json }},
+               "query_status":{{ state | json }},"run":{{ run | default: "" | json }},"hash":{{ hash | json }},
+               "observed":{{ observed | json }},"current":{{ current | json }},"comparison":{{ comparison | json }}}
+
+          # Keep path attribution local. Prioritize the current artifacts, then
+          # historical revisions and the sampled writer tree. Never send paths.
+          - name: reputation_plan
+            type: data.parseJson
+            source: |
+              {%- assign enabled = consts.virustotal_enabled | append: "" -%}
+              {%- assign connector = consts.virustotal_connector | default: "" | strip -%}
+              {%- assign limit = consts.virustotal_max_hashes | default: 25 | plus: 0 | floor -%}
+              {%- assign weak = consts.virustotal_min_detections | default: 1 | plus: 0 | floor -%}
+              {%- assign strong = consts.virustotal_strong_detections | default: 5 | plus: 0 | floor -%}
+              {%- assign reason = "" -%}
+              {%- if enabled != "true" -%}{%- assign reason = "Disabled" -%}
+              {%- elsif steps.prepare_targets.output.manual -%}{%- assign reason = "Skipped in preview" -%}
+              {%- elsif foreach.index >= consts.max_inspections -%}{%- assign reason = "Alert batch limit reached" -%}
+              {%- elsif connector == blank -%}{%- assign reason = "No connector configured" -%}
+              {%- elsif limit < 1 or limit > 25 or weak < 1 or strong < 5 or weak >= strong -%}
+                {%- assign reason = "Invalid lookup limit or detection thresholds" -%}
+              {%- endif -%}
+              {%- assign hashes = "" | split: "" -%}
+              {%- assign sources = "" | split: "" -%}
+              {%- assign omitted = 0 -%}
+              {%- if reason == "" -%}
+                {%- assign e = steps.evidence.output -%}
+                {%- assign t = steps.target.output -%}
+                {%- assign s = steps.snapshot.output -%}
+                {%- assign a = steps.artifacts.output -%}
+                {%- capture candidates -%}
+                [
+                  ["unit",{{ t.path | json }},{{ s.file.sha256 | default: a.unit_row.sha256 | default: "" | json }}],
+                  ["ExecStart",{{ s.exe | json }},{{ a.current | json }}],
+                  ["file event",{{ t.path | json }},{{ e.sha | json }}],
+                  ["execution",{{ s.exe | json }},{{ a.observed | json }}],
+                  ["fragment",{{ s.fragment.path | default: "" | json }},{{ s.fragment.sha256 | default: "" | json }}],
+                  ["writer",{{ e.exe | json }},{{ e.writer_hash | default: steps.branch_ids.output.writer.hash.sha256 | default: "" | json }}]
+                  {% for hit in steps.writer_branch.output.hits.hits %}
+                    {% assign p = hit._source.process %}
+                    ,["tree",{{ p.executable | default: "" | json }},{{ p.hash.sha256 | default: "" | json }}]
+                    ,["tree",{{ p.parent.executable | default: "" | json }},{{ p.parent.hash.sha256 | default: "" | json }}]
+                  {% endfor %}
+                ]
+                {%- endcapture -%}
+                {%- assign rows = candidates | json_parse -%}
+                {%- assign hex = "0123456789abcdef" | split: "" -%}
+                {%- for row in rows -%}
+                  {%- assign sha = row[2] | downcase -%}
+                  {%- if sha.size != 64 -%}{%- continue -%}{%- endif -%}
+                  {%- assign residue = sha -%}
+                  {%- for digit in hex -%}{%- assign residue = residue | remove: digit -%}{%- endfor -%}
+                  {%- if residue != "" -%}{%- continue -%}{%- endif -%}
+                  {%- unless hashes contains sha -%}{%- assign hashes = hashes | push: sha -%}{%- endunless -%}
+                  {%- capture src -%}{"role":{{ row[0] | json }},"path":{{ row[1] | json }},"sha":{{ sha | json }}}{%- endcapture -%}
+                  {%- unless sources contains src -%}{%- assign sources = sources | push: src -%}{%- endunless -%}
+                {%- endfor -%}
+                {%- if hashes.size > limit -%}{%- assign omitted = hashes.size | minus: limit -%}{%- endif -%}
+                {%- if hashes.size == 0 -%}{%- assign reason = "No valid SHA-256 available" -%}{%- endif -%}
+              {%- endif -%}
+              {"hashes":{{ hashes | slice: 0, limit | json }},"sources":[{{ sources | join: "," }}],
+               "weak":{{ weak }},"strong":{{ strong }},"reason":{{ reason | json }},"omitted":{{ omitted }}}
+          - name: reset_reputation
+            type: data.set
+            with:
+              vt_results: []
+          - name: lookup_hashes
+            type: foreach
+            foreach: "${{ steps.reputation_plan.output.hashes }}"
+            steps:
+              - name: lookup_hash
+                type: virustotal.scanFileHash
+                connector-id: "__install__.virustotal-connector"
+                timeout: 10s
+                on-failure: { continue: true }
+                with:
+                  hash: "{{ foreach.item }}"
+              - name: normalize_hash
+                type: data.parseJson
+                source: |
+                  {%- assign out = steps.lookup_hash.output -%}
+                  {%- assign digest = out.id | default: "" | downcase -%}
+                  {%- assign stats = out.stats | default: out.attributes.last_analysis_stats -%}
+                  {%- assign count = stats.malicious | default: 0 | plus: 0 -%}
+                  {%- assign total = count -%}
+                  {%- assign categories = "undetected,harmless,suspicious" | split: "," -%}
+                  {%- for category in categories -%}
+                    {%- assign value = stats[category] | default: 0 | plus: 0 -%}
+                    {%- assign total = total | plus: value -%}
+                  {%- endfor -%}
+                  {%- assign tier = "no detections" -%}
+                  {%- if steps.lookup_hash.error or out.error or digest != foreach.item or stats.malicious == nil or total <= 0 -%}
+                    {%- assign tier = "unknown" -%}
+                  {%- elsif count >= steps.reputation_plan.output.strong -%}{%- assign tier = "strong" -%}
+                  {%- elsif count >= steps.reputation_plan.output.weak -%}{%- assign tier = "weak" -%}
+                  {%- elsif count > 0 -%}{%- assign tier = "below threshold" -%}{%- endif -%}
+                  {"sha":{{ foreach.item | json }},"tier":{{ tier | json }},"count":{{ count }},"total":{{ total }}}
+              - name: save_hash
+                type: data.set
+                with:
+                  vt_results: "${{ variables.vt_results | push: steps.normalize_hash.output }}"
+          - name: reputation
+            type: data.parseJson
+            source: |
+              {%- assign plan = steps.reputation_plan.output -%}
+              {%- assign flagged = false -%}
+              {%- assign strong = "" | split: "" -%}
+              {%- assign direct = false -%}
+              {%- assign results = variables.vt_results | sort: "count" | reverse -%}
+              {%- assign unknown = results | where: "tier", "unknown" | size -%}
+              {%- assign negative = results | where: "tier", "no detections" | size -%}
+              {%- capture lines -%}
+              {% for result in results -%}
+                {%- if result.tier == "unknown" or result.tier == "no detections" -%}{%- continue -%}{%- endif -%}
+                {%- assign matches = plan.sources | where: "sha", result.sha -%}
+                {%- if result.tier == "weak" or result.tier == "strong" -%}{%- assign flagged = true -%}{%- endif -%}
+                {%- if result.tier == "strong" -%}
+                  {%- assign strong = strong | push: result.sha -%}
+                  {%- for src in matches -%}
+                    {%- unless src.role == "tree" -%}{%- assign direct = true -%}{%- endunless -%}
+                  {%- endfor -%}
+                {%- endif -%}
+                {%- assign first = matches | first -%}
+                - **{{ result.count }}/{{ result.total }} malicious** · {{ result.tier }} · {{ first.role }} `{{ first.path | strip_newlines | replace: "`", "'" | truncate: 120 }}` · [{{ result.sha }}](https://www.virustotal.com/gui/file/{{ result.sha }})
+              {% endfor -%}
+              {% if plan.reason != blank %}{{ plan.reason }}
+              {% else %}Hashes checked: {{ results.size }} · No malicious detections: {{ negative }} · Unknown or unavailable: {{ unknown }}
+              {% endif -%}
+              {%- endcapture -%}
+              {"strong":{{ strong | json }},"direct":{{ direct }},"flagged":{{ flagged }},
+               "text":{{ lines | strip | json }}}
+
+          # Prefer the hash at execution, even if the disk image has since changed.
+          - name: binary_history
+            type: elasticsearch.search
+            if: "${{ steps.artifacts.output.hash != '' }}"
+            on-failure: { continue: true }
+            with:
+              index: logs-endpoint.events.process-*
+              size: 0
+              allow_partial_search_results: false
+              query:
+                bool:
+                  filter:
+                    - term: { host.os.type: linux }
+                    - exists: { field: host.id }
+                    - term: { event.type: start }
+                    - term: { process.hash.sha256: "{{ steps.artifacts.output.hash }}" }
+                    - range:
+                        "@timestamp":
+                          gte: "{{ steps.evidence.output.at }}||-{{ consts.fleet_days }}d"
+                          lt: "{{ steps.evidence.output.at }}"
+                  must_not:
+                    - exists: { field: container.id }
+              aggregations:
+                first_seen: { min: { field: "@timestamp" } }
+                local:
+                  filter: { term: { host.id: "{{ steps.target.output.host }}" } }
+                peers:
+                  filter:
+                    bool:
+                      must_not:
+                        - term: { host.id: "{{ steps.target.output.host }}" }
+                  aggregations:
+                    hosts: { cardinality: { field: host.id } }
+
+          - name: related_alerts
+            type: elasticsearch.search
+            if: "${{ steps.investigation_ids.output.all.size > 0 }}"
+            with:
+              index: ".alerts-security.alerts-{{ workflow.spaceId | default: 'default' }}"
+              ignore_unavailable: true
+              allow_partial_search_results: false
+              track_total_hits: true
+              size: 50
+              sort: [_score, { kibana.alert.original_time: desc }]
+              _source: false
+              fields:
+                - { field: kibana.alert.rule.name }
+                - { field: kibana.alert.rule.uuid }
+                - { field: kibana.alert.rule.rule_id }
+                - { field: rule.id }
+                - { field: rule.name }
+                - { field: kibana.alert.severity }
+                - { field: kibana.alert.original_time }
+                - { field: event.id }
+                - { field: process.entity_id }
+                - { field: process.entry_leader.entity_id }
+                - { field: file.path }
+              query:
+                bool:
+                  filter:
+                    - term: { host.id: "{{ steps.target.output.host }}" }
+                    - range: { kibana.alert.original_time: { gte: "{{ steps.evidence.output.start }}", lte: "{{ steps.evidence.output.end }}" } }
+                  minimum_should_match: 1
+                  should: "${{ steps.investigation_ids.output.matches }}"
+                  must_not:
+                    - ids: { values: ["{{ steps.target.output.id | default: 'manual' }}"] }
+                    - exists: { field: kibana.alert.building_block_type }
+
+          - name: effects
+            type: elasticsearch.search
+            if: "${{ steps.investigation_ids.output.direct.size > 0 }}"
+            on-failure: { continue: true }
+            with:
+              index: "logs-endpoint.events.file-*,logs-endpoint.events.network-*"
+              size: 10
+              sort: [{ "@timestamp": asc }]
+              _source: ["@timestamp", process.entity_id, event.action, file.path, destination.ip, destination.port, dns.question.name]
+              query:
+                bool:
+                  filter:
+                    - term: { host.id: "{{ steps.target.output.host }}" }
+                    - terms: { process.entity_id: "${{ steps.investigation_ids.output.direct }}" }
+                    - range: { "@timestamp": { gte: "{{ steps.evidence.output.start }}", lte: "{{ steps.evidence.output.end }}" } }
+              aggregations:
+                workload:
+                  filter: { term: { process.entity_id: "{{ steps.investigation_ids.output.workload | default: 'unavailable' }}" } }
+                  aggregations:
+                    files: { filter: { exists: { field: file.path } } }
+                    network: { filter: { term: { event.category: network } } }
+                    destinations: { terms: { field: destination.ip, size: 5 } }
+                    paths: { terms: { field: file.path, size: 5 } }
+
+          # One vote and attachment per source event. Prefer direct evidence,
+          # then session-only evidence, and the strongest alert within each.
+          - name: assess
+            type: data.parseJson
+            source: |
+              {%- assign a = foreach.item -%}
+              {%- assign t = steps.target.output -%}
+              {%- assign e = steps.evidence.output -%}
+              {%- assign ids = steps.investigation_ids.output -%}
+              {%- assign refs = "" | split: "" -%}
+              {%- assign seen = "" | split: "" -%}
+              {%- assign writer_rules = "" | split: "" -%}
+              {%- assign session_refs = "" | split: "" -%}
+              {%- assign session_count = 0 -%}
+              {%- assign independent = 0 -%}
+              {%- assign strong_session = false -%}
+              {%- assign strong_writer = false -%}
+              {%- assign strong_workload = false -%}
+              {%- assign levels = "low,medium,high,critical" | split: "," -%}
+              {%- assign rank = 0 -%}
+              {%- assign open = false -%}
+              {%- assign all = consts.all_cases | append: "" -%}
+              {%- if t.kind == "service" or steps.snapshot.output.active or steps.snapshot.output.sensitive or steps.investigation_ids.output.workload != "" -%}
+                {%- assign rank = 1 -%}{%- assign open = true -%}
+              {%- endif -%}
+              {%- if all == "true" -%}{%- assign open = true -%}{%- endif -%}
+              {%- if steps.prepare_targets.output.manual == false -%}
+                {%- capture trigger -%}{"alertId":{{ t.id | json }},"index":{{ a._index | json }},"rule":{"id":{{ a.kibana.alert.rule.uuid | default: a.rule.id | default: "" | json }},"name":{{ a.kibana.alert.rule.name | default: "Systemd file alert" | json }}}}{%- endcapture -%}
+                {%- assign ref = trigger | json_parse -%}
+                {%- assign refs = refs | push: ref -%}
+              {%- endif -%}
+              {%- assign direct_high = "" | split: "" -%}
+              {%- assign direct_other = "" | split: "" -%}
+              {%- assign context_high = "" | split: "" -%}
+              {%- assign context_other = "" | split: "" -%}
+              {%- for hit in steps.related_alerts.output.hits.hits -%}
+                {%- assign entity = hit.fields['process.entity_id'] | first -%}
+                {%- assign severity = hit.fields['kibana.alert.severity'] | first -%}
+                {%- if ids.direct contains entity -%}
+                  {%- if severity == "critical" or severity == "high" -%}
+                    {%- assign direct_high = direct_high | push: hit -%}
+                  {%- else -%}{%- assign direct_other = direct_other | push: hit -%}{%- endif -%}
+                {%- elsif severity == "critical" or severity == "high" -%}
+                  {%- assign context_high = context_high | push: hit -%}
+                {%- else -%}{%- assign context_other = context_other | push: hit -%}{%- endif -%}
+              {%- endfor -%}
+              {%- assign ordered = direct_high | concat: direct_other | concat: context_high | concat: context_other -%}
+              {%- capture links -%}
+              {% for hit in ordered -%}
+                {%- assign f = hit.fields -%}
+                {%- assign entity = f['process.entity_id'] | first -%}
+                {%- assign leader = f['process.entry_leader.entity_id'] | first -%}
+                {%- assign source = f['event.id'] | first | default: "" -%}
+                {%- assign severity = f['kibana.alert.severity'] | first -%}
+                {%- assign rule = f['rule.id'] | first | default: f['kibana.alert.rule.rule_id'][0] | default: f['kibana.alert.rule.uuid'][0] -%}
+                {%- assign label = f['rule.name'] | first | default: f['kibana.alert.rule.name'][0] | default: "Unnamed rule" -%}
+                {%- assign strong = false -%}
+                {%- if severity == "critical" or severity == "high" -%}{%- assign strong = true -%}{%- endif -%}
+                {%- assign same_session = false -%}
+                {%- if ids.session != blank -%}
+                  {%- if leader == ids.session and f['process.entry_leader.entity_id'].size == 1 -%}
+                    {%- assign same_session = true -%}
+                  {%- elsif leader == blank and ids.members contains entity -%}
+                    {%- assign same_session = true -%}
+                  {%- endif -%}
+                {%- endif -%}
+                {%- assign branch = "" -%}
+                {%- if ids.direct contains entity -%}
+                  {%- assign branch = "writer branch" -%}
+                  {%- if entity == ids.workload -%}{%- assign branch = "service workload" -%}{%- endif -%}
+                {%- elsif same_session -%}{%- assign branch = "entry session" -%}{%- endif -%}
+                {%- assign reason = "context only" -%}
+                {%- if branch != "" -%}
+                  {%- assign reason = branch | append: ", independence unverified" -%}
+                  {%- unless source == blank or f['event.id'].size != 1 or e.event_id == blank or source == e.event_id or f['file.path'] contains t.path or severity == blank or f['process.entity_id'].size > 1 -%}
+                    {%- if seen contains source -%}
+                      {%- assign reason = branch | append: ", repeated event" -%}
+                    {%- else -%}
+                      {%- assign reason = branch | append: ", distinct event" -%}
+                      {%- assign seen = seen | push: source -%}
+                      {%- if same_session -%}
+                        {%- assign session_count = session_count | plus: 1 -%}
+                        {%- if strong -%}{%- assign strong_session = true -%}{%- endif -%}
+                      {%- endif -%}
+                      {%- capture support -%}{"alertId":{{ hit._id | json }},"index":{{ hit._index | json }},"rule":{"id":{{ f['kibana.alert.rule.uuid'] | first | default: "" | json }},"name":{{ f['kibana.alert.rule.name'] | first | default: "" | json }}}}{%- endcapture -%}
+                      {%- assign ref = support | json_parse -%}
+                      {%- if branch == "entry session" -%}
+                        {%- assign session_refs = session_refs | push: ref -%}
+                      {%- else -%}
+                        {%- assign refs = refs | push: ref -%}
+                        {%- assign independent = independent | plus: 1 -%}
+                        {%- assign open = true -%}
+                        {%- if rank < 1 -%}{%- assign rank = 1 -%}{%- endif -%}
+                        {%- if entity == ids.workload -%}
+                          {%- if strong -%}{%- assign strong_workload = true -%}{%- endif -%}
+                        {%- else -%}
+                          {%- if strong -%}{%- assign strong_writer = true -%}{%- endif -%}
+                          {%- unless rule == blank or writer_rules contains rule -%}
+                            {%- assign writer_rules = writer_rules | push: rule -%}
+                          {%- endunless -%}
+                        {%- endif -%}
+                      {%- endif -%}
+                    {%- endif -%}
+                  {%- endunless -%}
+                {%- endif -%}
+                {% if forloop.index <= 10 -%}
+                - {% if f['kibana.alert.original_time'] %}`{{ f['kibana.alert.original_time'] | first | strip_newlines | replace: "`", "'" }}` · {% endif %}`{{ severity | default: "unknown" | strip_newlines | replace: "`", "'" }}` · `{{ label | strip_newlines | replace: "`", "'" | truncate: 150 }}` · {{ reason }}
+              {% endif -%}
+              {%- endfor -%}
+              {%- endcapture -%}
+              {%- assign session_support = false -%}
+              {%- if session_count >= 3 and strong_session -%}
+                {%- assign session_support = true -%}
+                {%- assign refs = refs | concat: session_refs -%}
+                {%- assign independent = independent | plus: session_refs.size -%}
+              {%- endif -%}
+              {%- assign vt = steps.reputation.output -%}
+              {%- if strong_writer or strong_workload or session_support or vt.direct -%}{%- assign rank = 2 -%}
+              {%- elsif vt.flagged -%}{%- assign rank = 1 -%}{%- assign open = true -%}{%- endif -%}
+              {%- for level in levels -%}
+                {%- if level == a.kibana.alert.severity and forloop.index0 > rank -%}{%- assign rank = forloop.index0 -%}{%- endif -%}
+              {%- endfor -%}
+              {%- if rank >= 2 -%}{%- assign open = true -%}{%- endif -%}
+              {%- assign level_name = levels[rank] -%}
+              {%- assign verdict = "Inconclusive" -%}
+              {%- assign confidence = "Low" -%}
+              {%- assign why = "No independent high or critical alert tied to the writer or service." -%}
+              {%- if vt.direct -%}
+                {%- assign verdict = "Likely malicious" -%}{%- assign confidence = "High" -%}
+                {%- assign why = "Multiple VirusTotal engines flagged a unit, writer or service hash." -%}
+              {%- elsif strong_writer and strong_workload -%}
+                {%- assign verdict = "Likely malicious" -%}{%- assign confidence = "High" -%}
+                {%- assign why = "Separate high or critical events implicate both the writer branch and the matched service process." -%}
+              {%- elsif strong_writer and writer_rules.size >= 2 -%}
+                {%- assign verdict = "Likely malicious" -%}{%- assign confidence = "High" -%}
+                {%- assign why = "Different rules flagged separate events on the writer branch, including a high or critical alert." -%}
+              {%- elsif session_support -%}
+                {%- assign verdict = "Likely malicious" -%}{%- assign confidence = "High" -%}
+                {%- capture why -%}{{ session_count }} distinct events in the writer's entry session, including a high or critical alert.{%- endcapture -%}
+              {%- elsif strong_writer or strong_workload -%}
+                {%- assign verdict = "Suspicious" -%}{%- assign confidence = "Medium" -%}
+                {%- assign why = "A distinct high or critical event implicates one branch." -%}
+              {%- elsif vt.flagged -%}
+                {%- assign verdict = "Suspicious" -%}{%- assign confidence = "Medium" -%}
+                {%- assign why = "VirusTotal flagged a related hash. This does not establish that the current service is malicious." -%}
+              {%- elsif e.writer == "" or e.event_id == "" -%}
+                {%- assign confidence = "Insufficient evidence" -%}
+                {%- assign why = "The writer or original event ID is missing, so related events cannot be assessed reliably." -%}
+              {%- elsif strong_session -%}
+                {%- capture why -%}High or critical activity in the same session, but only {{ session_count }} of 3 required events and no high or critical alert on the writer or service.{%- endcapture -%}
+              {%- endif -%}
+              {"severity":{{ level_name | json }},"open":{{ open }},"refs":{{ refs | json }},"links":{{ links | strip | json }},"independent":{{ independent }},
+               "session_count":{{ session_count }},"session_support":{{ session_support }},
+               "verdict":{{ verdict | json }},"confidence":{{ confidence | json }},"why":{{ why | json }}}
+
+          # Depth-first walk of recorded parent links. Ancestry alone is
+          # insufficient to place a node when its immediate parent is missing.
+          - name: process_rows
+            type: data.parseJson
+            source: |
+              {%- assign b = steps.branch_ids.output -%}
+              {%- assign e = steps.evidence.output -%}
+              {%- assign r = steps.artifacts.output.run -%}
+              {%- assign p = r.process -%}
+              {%- assign grand = b.parent.parent -%}
+              {%- assign indent = "" -%}
+              {%- assign edge = "" -%}
+              {%- assign stack = "" | split: "" -%}
+              {%- assign shown = 0 -%}
+              {"rows":[
+              {% if grand.executable or grand.pid %}
+                {"pid":{{ grand.pid | default: "?" | json }},"exe":{{ grand.executable | default: "unknown" | json }}},
+                {% assign edge = "└─ " %}{% assign indent = "   " %}
+              {% endif %}
+              {% if e.parent != "" or e.parent_exe != "" or e.parent_pid != "" or b.writer.parent.executable %}
+                {"pid":{{ b.parent.pid | default: e.parent_pid | default: b.writer.parent.pid | default: "?" | json }},
+                 "exe":{{ b.parent.executable | default: e.parent_exe | default: b.writer.parent.executable | default: "unknown parent" | json }},
+                 "user":{{ b.parent_user | json }},"edge":{{ edge | json }}},
+                {% assign edge = indent | append: "└─ " %}{% assign indent = indent | append: "   " %}
+              {% endif %}
+              {"pid":{{ e.writer_pid | default: b.writer.pid | default: "?" | json }},
+               "user":{{ e.user | default: e.uid | default: "?" | json }},"exe":{{ e.exe | json }},"edge":{{ edge | json }},"role":"writer"}
+              {% assign id = e.writer %}
+              {% for i in (1..20) %}
+                {% if id == blank %}{% break %}{% endif %}
+                {% assign children = b.children | where: "process.parent.entity_id", id %}
+                {% for child in children reversed %}
+                  {% capture entry %}
+                    {"node":{{ child | json }},"indent":{{ indent | json }},"last":{{ forloop.first }}}
+                  {% endcapture %}
+                  {% assign item = entry | json_parse %}
+                  {% assign stack = stack | push: item %}
+                {% endfor %}
+                {% if stack.size == 0 %}{% break %}{% endif %}
+                {% assign item = stack | last %}
+                {% assign remaining = stack.size | minus: 1 %}
+                {% assign stack = stack | slice: 0, remaining %}
+                {% assign node = item.node %}
+                {% assign id = node.process.entity_id %}
+                {% if item.last %}
+                  {% assign edge = item.indent | append: "└─ " %}{% assign indent = item.indent | append: "   " %}
+                {% else %}
+                  {% assign edge = item.indent | append: "├─ " %}{% assign indent = item.indent | append: "│  " %}
+                {% endif %}
+                {% assign shown = shown | plus: 1 %}
+                ,{"pid":{{ node.process.pid | default: "?" | json }},"user":{{ node.user.name | default: node.user.id | default: "?" | json }},
+                  "exe":{{ node.process.executable | default: "unknown" | json }},"edge":{{ edge | json }}}
+              {% endfor %}
+              {% if p.entity_id %}
+                ,{"pid":{{ p.parent.pid | default: "?" | json }},"exe":{{ p.parent.executable | default: "systemd" | json }},"separate":true}
+                ,{"pid":{{ p.pid | json }},"exe":{{ p.executable | json }},"edge":"└─ ","role":"service",
+                  "user":{{ r.user.name | default: p.user.name | default: r.user.id | default: p.user.id | default: "?" | json }}}
+              {% endif %}
+              ],"hidden":{{ b.children.size | minus: shown }}}
+
+          - name: report
+            type: data.set
+            with:
+              text: |
+                {%- assign t = steps.target.output -%}
+                {%- assign e = steps.evidence.output -%}
+                {%- assign fleet = steps.prior_writes.output.aggregations -%}
+                {%- assign branch = steps.branch_ids.output -%}
+                {%- assign origin = branch.origin -%}
+                {%- assign s = steps.snapshot.output -%}
+                {%- assign m = s.manager -%}
+                {%- assign a = steps.artifacts.output -%}
+                {%- assign r = a.run -%}
+                {%- assign p = r.process -%}
+                {%- assign runtime = r.user.name | default: p.user.name | default: r.user.id | default: p.user.id -%}
+                {%- assign history = steps.binary_history.output.aggregations -%}
+                {%- assign effects = steps.effects.output.aggregations.workload -%}
+                {%- assign plan = steps.assess.output -%}
+                {%- assign live = consts.osquery_live | append: "" -%}
+                {%- assign indexed = consts.osquery_results | append: "" -%}
+                {%- assign inspect = consts.inspect_endpoint | append: "" -%}
+                {%- assign vt_enabled = consts.virustotal_enabled | append: "" -%}
+                {%- assign collect = consts.collect_malicious_files | append: "" -%}
+                {%- assign disabled = "" | split: "" -%}
+                {%- unless inspect == "true" -%}{%- assign disabled = disabled | push: "endpoint inspection" -%}{%- endunless -%}
+                {%- unless live == "true" -%}{%- assign disabled = disabled | push: "live Osquery" -%}{%- endunless -%}
+                {%- unless indexed == "true" -%}{%- assign disabled = disabled | push: "indexed Osquery" -%}{%- endunless -%}
+                {%- unless vt_enabled == "true" -%}{%- assign disabled = disabled | push: "VirusTotal" -%}{%- endunless -%}
+                {%- unless collect == "true" -%}{%- assign disabled = disabled | push: "get-file" -%}{%- endunless -%}
+                {%- assign tree = steps.process_rows.output -%}
+                {%- capture report -%}
+                ## Systemd {{ t.kind }} · `{{ e.hostname | strip_newlines | replace: "`", "'" | truncate: 150 }}`
+
+                **Path:** `{{ t.path }}`{% if e.file.Ext.original.path %} · renamed from `{{ e.file.Ext.original.path | strip_newlines | replace: "`", "'" | truncate: 250 }}`{% endif %}
+
+                - **Changed:** `{{ e.at | strip_newlines | replace: "`", "'" }}` · {{ t.scope }} manager{% if e.state != "Matched one file event" %} · **{{ e.state }}**{% endif %}
+                - **Execution:** {% if p.entity_id %}`{{ p.executable | strip_newlines | replace: "`", "'" | truncate: 250 }}` started at `{{ p.start }}` after the write. File revision unverified.{% elsif steps.service_start.error %}Process search unavailable.{% elsif s.pid == 0 or s.started == blank or s.exe == blank %}Not assessed: missing service PID, start time or executable.{% else %}No confirmed service start after the write.{% endif %}
+                {% if origin.entry_meta.type or origin.user.name %}- **Session:** `{{ origin.entry_meta.type | default: "session" | strip_newlines | replace: "`", "'" }}`{% if origin.user.name %} as `{{ origin.user.name | strip_newlines | replace: "`", "'" }}`{% endif %}{% if origin.entry_meta.source.ip %} from `{{ origin.entry_meta.source.ip | strip_newlines | replace: "`", "'" }}`{% endif %}
+                {% endif %}
+                **{{ plan.verdict }}** · Confidence of malicious activity: **{{ plan.confidence }}** · Suggested severity: **{{ plan.severity | capitalize }}**
+
+                {{ plan.why }}
+
+                **Next step:** {% if steps.reputation.output.direct %}Compare the flagged hash and its source below with the deployed revision before attributing it to the service.
+                {% elsif plan.session_support %}Verify the session owner and whether the other alerts belong to the same deployment.
+                {% elsif plan.independent > 0 %}Compare the related alerts with the writer and service process IDs and timestamps.
+                {% elsif e.writer == blank or e.event_id == blank %}Locate the original file event and confirm the writer before attributing this change.
+                {% elsif t.kind == "timer" %}Confirm the timer schedule and target service against the approved configuration.
+                {% elsif t.kind == "override" %}Compare the drop-in with the base unit and confirm which directives changed.
+                {% else %}Confirm who deployed the service and compare ExecStart with the approved unit.
+                {% endif %}
+                {% if vt_enabled == "true" -%}
+                ### VirusTotal · SHA-256
+
+                {{ steps.reputation.output.text }}
+                {% if steps.reputation_plan.output.omitted > 0 %}{{ steps.reputation_plan.output.omitted }} additional hashes skipped at the lookup limit.
+                {% endif %}
+                {% endif -%}
+                ### Process tree
+
+                ```text
+                PID      USER          EXECUTABLE
+                {% for row in tree.rows -%}
+                {% if row.separate %}{{ "%0A" | url_decode }}{% endif -%}
+                {{ row.pid | default: "?" | strip_newlines | replace: "`", "'" | append: "        " | slice: 0, 8 }} {{ row.user | default: "?" | strip_newlines | replace: "`", "'" | truncate: 13, "…" | append: "             " | slice: 0, 13 }} {{ row.edge }}{{ row.exe | default: "unknown" | strip_newlines | replace: "`", "'" | truncate: 150 }}{% if row.role %}  [{{ row.role }}]{% endif %}
+                {% endfor -%}
+                ```
+                {% if tree.hidden > 0 or steps.writer_branch.output.hits.total.value > 50 %}
+                Partial tree: only recorded parent links are shown (up to 20 descendants from at most 50 starts).
+                {% endif %}
+                ### Current file on disk
+
+                {% if s.contents != blank -%}
+                ```ini
+                {{ s.contents | replace: "```", "``ˋ" }}
+                ```
+                {% elsif s.file.bytes == "0" %}The file is empty.
+                {% elsif inspect != "true" %}No file text collected. Endpoint inspection is disabled.
+                {% elsif e.live == false %}No file text collected. {{ s.status }}.
+                {% elsif s.file.bytes != blank and s.file.bytes > 65536 %}File exceeds the 64 KiB inspection limit.
+                {% elsif s.file != blank %}File text unavailable. Check read access and `awk` on the endpoint.
+                {% else %}{{ s.status }}. File text unavailable.
+                {% endif %}
+                {% if m.FragmentPath and m.FragmentPath != t.path -%}
+                **Service fragment:** `{{ m.FragmentPath | strip_newlines | replace: "`", "'" | truncate: 250 }}`
+                {% if s.service != blank %}
+                ```ini
+                {{ s.service | replace: "```", "``ˋ" }}
+                ```
+                {% endif %}{% endif %}
+                {% if m.NeedDaemonReload == "yes" %}**Reload pending:** systemd may still be using an earlier configuration.
+
+                {% endif %}{% if m.unavailable %}- Systemd manager unavailable.
+                {% elsif m.LoadState and m.LoadState != "loaded" %}- **{{ s.unit }}:** {{ m.LoadState }}
+                {% elsif m.ActiveState or m.LoadState %}- **{{ s.unit }}:** {{ m.ActiveState | default: m.LoadState }}{% if m.SubState %} ({{ m.SubState }}){% endif %}{% if m.UnitFileState %} · {{ m.UnitFileState }}{% endif %}{% if m.Result %} · {{ m.Result }}{% endif %}
+                {% elsif a.unit_row.id %}- **Osquery:** `{{ a.unit_row.id | strip_newlines | replace: "`", "'" }}` · {{ a.unit_row.active_state }} ({{ a.unit_row.sub_state }}) · {{ a.unit_row.unit_file_state }}
+                {% endif %}{% if m.DropInPaths %}- **Drop-ins:** `{{ m.DropInPaths | strip_newlines | replace: "`", "'" | truncate: 500 }}`
+                {% endif %}{% if m.TriggeredBy %}- **Triggered by:** `{{ m.TriggeredBy | strip_newlines | replace: "`", "'" | truncate: 250 }}`
+                {% endif %}{% if m.WantedBy or m.RequiredBy %}- **Activation:** {% if m.WantedBy %}wanted by `{{ m.WantedBy | strip_newlines | replace: "`", "'" | truncate: 250 }}` {% endif %}{% if m.RequiredBy %}required by `{{ m.RequiredBy | strip_newlines | replace: "`", "'" | truncate: 250 }}`{% endif %}
+                {% endif %}{% for timer in m.timers %}- **Timer:** `{{ timer | strip_newlines | replace: "`", "'" | truncate: 500 }}`
+                {% endfor %}
+                {% assign roles = "file,binary" | split: "," -%}
+                {% for role in roles -%}
+                {% if role == "file" -%}
+                {% assign stat = s.file -%}{% assign oq = a.unit_row %}
+
+                ### File evidence
+
+                {% if e.writer != "" %}- **Writer entity:** `{{ e.writer | strip_newlines | replace: "`", "'" }}`{% if e.uid != "" %} · UID `{{ e.uid | strip_newlines | replace: "`", "'" }}`{% endif %}
+                {% endif %}{% assign writer_sha = e.writer_hash | default: branch.writer.hash.sha256 -%}
+                {% if writer_sha != blank %}- **Writer SHA-256:** `{{ writer_sha | strip_newlines | replace: "`", "'" }}`
+                {% endif -%}
+                {% else -%}
+                {% if s.exe == blank %}{% continue %}{% endif -%}
+                {% assign stat = s.binary -%}{% assign oq = a.image_row %}
+
+                ### Service executable
+
+                - **ExecStart:** `{{ s.exe | strip_newlines | replace: "`", "'" | truncate: 350 }}`{% if stat.path and stat.path != s.exe %} → `{{ stat.path | strip_newlines | replace: "`", "'" | truncate: 350 }}`{% endif %}
+                {% if p.entity_id %}- **Service entity:** `{{ p.entity_id | strip_newlines | replace: "`", "'" }}`
+                - **Runtime identity:** {% if runtime != blank %}{% if runtime == r.user.id or runtime == p.user.id %}UID {% endif %}`{{ runtime | strip_newlines | replace: "`", "'" }}`{% if r.user.id and r.user.id != runtime %} · UID `{{ r.user.id | strip_newlines | replace: "`", "'" }}`{% endif %}{% else %}not recorded{% endif %}{% if p.working_directory %} · working directory `{{ p.working_directory | strip_newlines | replace: "`", "'" | truncate: 250 }}`{% endif %}
+                {% if a.observed != "" %}- **Execution SHA-256:** `{{ a.observed | strip_newlines | replace: "`", "'" }}`
+                {% endif %}- **Integrity:** {{ a.comparison }}
+                {% if effects %}- **Process activity:** {{ effects.files.doc_count }} file and {{ effects.network.doc_count }} network events{% for b in effects.paths.buckets %} · `{{ b.key | strip_newlines | replace: "`", "'" | truncate: 140 }}`{% endfor %}{% for b in effects.destinations.buckets %} · `{{ b.key | strip_newlines | replace: "`", "'" }}`{% endfor %}
+                {% endif %}{% elsif steps.service_start.error %}- Process search unavailable.
+                {% endif %}{% endif -%}
+                {% if stat != blank or oq != blank -%}
+                {% assign birth = stat.btime | default: oq.btime | plus: 0 -%}
+                {% assign modified = stat.mtime | default: oq.mtime | plus: 0 -%}
+                {% assign digest = stat.sha256 | default: oq.sha256 -%}
+                {% assign oq_fields = oq | json -%}
+                - **Current disk** ({% if stat != blank %}Defend{% else %}Osquery{% endif %}): {% if stat.bytes or oq_fields contains '"size":' %}{{ stat.bytes | default: oq.size }} bytes · {% endif %}mode `{{ stat.mode | default: oq.mode | default: "?" }}` · UID:GID `{{ stat.uid | default: oq.uid | default: "?" }}:{{ stat.gid | default: oq.gid | default: "?" }}`{% if oq.username %} · owner `{{ oq.username | strip_newlines | replace: "`", "'" }}`{% endif %} · inode `{{ stat.inode | default: oq.inode | default: "?" }}`
+                {% if birth > 0 %}- **Created:** {{ birth | date: "%Y-%m-%d %H:%M:%S", 0 }} UTC
+                {% elsif role == "file" and e.file.created %}- **Created (event):** `{{ e.file.created | strip_newlines | replace: "`", "'" }}`
+                {% endif %}{% if modified > 0 %}- **Modified:** {{ modified | date: "%Y-%m-%d %H:%M:%S", 0 }} UTC
+                {% endif %}{% if digest != blank and digest != a.observed %}- **Disk SHA-256:** `{{ digest | strip_newlines | replace: "`", "'" }}`{% if stat.sha256 == blank %} (Osquery){% endif %}
+                {% endif %}{% if stat.sha256 != blank and oq.sha256 != blank and stat.sha256 != oq.sha256 %}- **Recheck:** live Osquery and Defend disk hashes differ. Osquery: `{{ oq.sha256 | strip_newlines | replace: "`", "'" }}`
+                {% endif %}{% elsif role == "file" %}- No current file inspection.{% if e.bytes != "unknown" %} Event size: {{ e.bytes }} bytes.{% endif %}{% if e.file.created %} Event creation time: `{{ e.file.created }}`.{% endif %}{% if e.file.mode %} Event mode: `{{ e.file.mode }}`.{% endif %}{% if e.file.uid %} Event UID: `{{ e.file.uid }}`.{% endif %}
+                {% endif %}{% if role == "file" and e.sha != "" %}- **Event SHA-256:** `{{ e.sha | strip_newlines | replace: "`", "'" }}`
+                {% endif %}{% endfor %}
+                ### Fleet history · {{ consts.fleet_days }} days before the change
+
+                - **Same path:** {{ fleet.local.doc_count }} local writes · ~{{ fleet.peers.hosts.value }} other hosts{% if fleet.first_seen.value_as_string %} · first seen `{{ fleet.first_seen.value_as_string }}`{% endif %}{% if e.sha != "" %} · ~{{ fleet.peers.same_hash.hosts.value }} other hosts with matching hashes{% endif %}
+                {% for hit in fleet.peers.samples.hits.hits limit: 3 %}  - `{{ hit._source['@timestamp'] }}` · `{{ hit._source.host.name | default: hit._source.host.id | strip_newlines | replace: "`", "'" | truncate: 120 }}` · `{{ hit._source.process.executable | strip_newlines | replace: "`", "'" | truncate: 180 }}`
+                {% endfor %}{% if history %}- **Same executable hash:** {{ history.local.doc_count }} local starts · ~{{ history.peers.hosts.value }} other hosts{% if history.first_seen.value_as_string %} · first seen `{{ history.first_seen.value_as_string }}`{% endif %}
+                {% elsif steps.binary_history.error %}- Binary history unavailable.
+                {% endif %}
+                ### Related alerts and activity
+
+                {% if steps.investigation_ids.output.all.size == 0 %}No process IDs available for correlation.
+                {% elsif plan.links == blank %}No related alerts.
+                {% else %}**{{ plan.independent }} distinct supporting events** · {{ steps.related_alerts.output.hits.total.value }} related alerts{% if steps.related_alerts.output.hits.total.value > 10 %} (up to 50 assessed, 10 shown){% endif %}
+
+                {{ plan.links }}
+                {% endif %}
+
+                {% if steps.effects.error %}File and network search unavailable.
+                {% else %}{% for hit in steps.effects.output.hits.hits limit: 10 -%}
+                {% assign row = hit._source -%}
+                {% unless row.file.path == t.path or row.process.entity_id == steps.investigation_ids.output.workload -%}
+                - **Writer branch:** `{{ row['@timestamp'] }}` · `{{ row.event.action | join: ", " | default: "unknown" | strip_newlines | replace: "`", "'" }}` · `{{ row.file.path | default: row.dns.question.name | default: row.destination.ip | default: "event" | strip_newlines | replace: "`", "'" | truncate: 180 }}{% if row.destination.port %}:{{ row.destination.port }}{% endif %}`
+                {% endunless %}{% endfor %}{% endif %}
+                ### Collection
+
+                - **Host ID:** `{{ t.host | strip_newlines | replace: "`", "'" | truncate: 100 }}`
+                - **Window:** ±{{ consts.window_minutes }} minutes · run started {{ execution.startedAt | date: "%Y-%m-%d %H:%M:%S", 0 }} UTC
+                - **Entry session:** {% if branch.session != blank %}`{{ branch.session | strip_newlines | replace: "`", "'" | truncate: 100 }}` · {{ plan.session_count }} distinct events{% if steps.session_processes.error %} · process lookup failed; coverage limited{% elsif steps.session_processes.output.aggregations.members.sum_other_doc_count > 0 %} · process lookup limited to 200 IDs{% endif %}{% else %}{{ branch.session_skip }}; session scoring skipped{% endif %}
+                {% if disabled.size > 0 %}- **Disabled:** {{ disabled | join: ", " }}
+                {% endif %}{% if inspect == "true" %}- **Endpoint inspection:** {{ s.status }}
+                {% endif %}{% if collect == "true" %}- **get-file:** {% if steps.prepare_targets.output.manual %}skipped in preview{% elsif inspect != "true" %}requires endpoint inspection{% elsif plan.confidence != "High" %}skipped (requires high confidence){% else %}see the case for retrieval results on eligible new alerts{% endif %}
+                {% endif %}{% if live == "true" %}- **Live Osquery:** {{ a.query_status }}{% if e.query and steps.submit_osquery.output.data.action_id %} · action `{{ steps.submit_osquery.output.data.action_id }}`{% endif %}
+                {% endif %}{% if indexed == "true" %}- **Indexed Osquery** (±1 day): {% if steps.osquery_inventory.error %}search unavailable{% else %}{{ steps.osquery_inventory.output.hits.hits.size | default: 0 }} matching rows sampled{% endif %}
+                {% for hit in steps.osquery_inventory.output.hits.hits limit: 4 -%}
+                {% assign q = hit._source.osquery -%}
+                  - `{{ hit._source['@timestamp'] }}` · `{{ q.path | default: q.fragment_path | default: q.id | strip_newlines | replace: "`", "'" | truncate: 200 }}`{% if q.sha256 %} · SHA-256 `{{ q.sha256 | strip_newlines | replace: "`", "'" | truncate: 64 }}`{% endif %}{% if q.active_state %} · `{{ q.active_state | strip_newlines | replace: "`", "'" }}`{% endif %}{% if q.pid %} · PID `{{ q.pid | strip_newlines | replace: "`", "'" }}`{% endif %}
+                {% endfor %}{% endif %}{% if t.scope == "system" %}- **Journal after write:** {% if steps.unit_history.error %}search unavailable{% else %}{{ steps.unit_history.output.hits.hits.size | default: 0 }} matching records sampled{% endif %}
+                {% for hit in steps.unit_history.output.hits.hits limit: 3 %}  - `{{ hit._source['@timestamp'] }}`{% if hit._source.process.executable %} · `{{ hit._source.process.executable | strip_newlines | replace: "`", "'" | truncate: 180 }}`{% endif %}{% if hit._source.systemd.invocation_id %} · invocation `{{ hit._source.systemd.invocation_id | strip_newlines | replace: "`", "'" }}`{% endif %}
+                {% endfor %}{% endif %}
+                {%- endcapture -%}
+                {{ report | truncate: 26000, " (truncated)" }}
+          - name: manual_report
+            type: workflow.output
+            if: 'steps.prepare_targets.output.manual: true'
+            with:
+              report: "{{ steps.report.output.text }}"
+              would_open_case: "${{ steps.assess.output.open }}"
+          - name: preview
+            type: console
+            with:
+              message: "{{ steps.report.output.text }}"
+
+          # Reuse a case even if the alert was attached outside this template.
+          # A failed lookup must stop the run rather than create a duplicate.
+          - name: deliver
+            type: if
+            condition: "${{ steps.prepare_targets.output.manual == false }}"
+            steps:
+              - name: attached_cases
+                type: cases.getCasesByAlertId
+                with:
+                  alert_id: "{{ steps.target.output.id }}"
+                  owner: securitySolution
+              - name: file_cases
+                type: cases.findCases
+                with:
+                  owner: [securitySolution]
+                  status: [open, in-progress]
+                  tags: ["{{ steps.target.output.file_tag }}"]
+                  perPage: 2
+              - name: unit_cases
+                type: cases.findCases
+                with:
+                  owner: [securitySolution]
+                  status: [open, in-progress]
+                  tags: ["{{ steps.snapshot.output.tag }}"]
+                  perPage: 2
+              - name: route
+                type: data.parseJson
+                source: |
+                  {%- assign cases = steps.attached_cases.output.cases | concat: steps.file_cases.output.cases | concat: steps.unit_cases.output.cases -%}
+                  {%- assign ids = "" | split: "" -%}
+                  {%- for c in cases -%}
+                    {%- unless ids contains c.id -%}{%- assign ids = ids | push: c.id -%}{%- endunless -%}
+                  {%- endfor -%}
+                  {%- assign action = "report" -%}
+                  {%- if ids.size > 1 -%}{%- assign action = "ambiguous" -%}
+                  {%- elsif ids.size == 1 -%}{%- assign action = "update" -%}
+                  {%- elsif steps.assess.output.open -%}{%- assign action = "create" -%}{%- endif -%}
+                  {"action":{{ action | json }},"id":{{ ids | first | default: "" | json }}}
+              - name: ambiguous_case
+                type: console
+                if: 'steps.route.output.action: "ambiguous"'
+                with:
+                  message: "Several cases match {{ steps.target.output.file_tag }}; review manually. No case changes."
+              - name: open_case
+                type: if
+                condition: 'steps.route.output.action: "create"'
+                steps:
+                  - name: create_case
+                    type: cases.createCase
+                    with:
+                      title: "Linux systemd investigation: {{ steps.snapshot.output.unit }} on {{ steps.evidence.output.hostname }}"
+                      description: "{{ steps.report.output.text }}"
+                      severity: "{{ steps.assess.output.severity }}"
+                      owner: securitySolution
+                      tags: [linux, systemd, "{{ steps.target.output.file_tag }}", "{{ steps.snapshot.output.tag }}"]
+                      settings: { syncAlerts: false }
+                  - name: attach_initial
+                    type: cases.addAlerts
+                    with:
+                      case_id: "{{ steps.create_case.output.case.id }}"
+                      alerts: "${{ steps.assess.output.refs }}"
+              - name: reuse_case
+                type: if
+                condition: 'steps.route.output.action: "update"'
+                steps:
+                  - name: current_case
+                    type: cases.getCase
+                    with:
+                      case_id: "{{ steps.route.output.id }}"
+                  - name: still_open
+                    type: if
+                    condition: 'steps.current_case.output.case.status: ("open" or "in-progress")'
+                    steps:
+                      - name: attachments
+                        type: cases.getAllAttachments
+                        with:
+                          case_id: "{{ steps.route.output.id }}"
+                      - name: changes
+                        type: data.parseJson
+                        source: |
+                          {%- assign current = steps.current_case.output.case -%}
+                          {%- assign attached = "" | split: "" -%}
+                          {%- for item in steps.attachments.output.attachments -%}
+                            {%- if item.type == "alert" -%}
+                              {%- assign ids = item.alertId | join: "," | split: "," -%}
+                              {%- assign attached = attached | concat: ids -%}
+                            {%- endif -%}
+                          {%- endfor -%}
+                          {%- assign fresh = "" | split: "" -%}
+                          {%- for ref in steps.assess.output.refs -%}
+                            {%- unless attached contains ref.alertId -%}{%- assign fresh = fresh | push: ref -%}{%- endunless -%}
+                          {%- endfor -%}
+                          {%- assign levels = "low,medium,high,critical" | split: "," -%}
+                          {%- for level in levels -%}
+                            {%- if level == current.severity -%}{%- assign old = forloop.index -%}{%- endif -%}
+                            {%- if level == steps.assess.output.severity -%}{%- assign new = forloop.index -%}{%- endif -%}
+                          {%- endfor -%}
+                          {"fresh":{{ fresh | json }},"raise":{% if new > old %}true{% else %}false{% endif %},
+                           "link":{% if current.tags contains steps.target.output.file_tag %}false{% else %}true{% endif %}}
+                      - name: link_file
+                        type: cases.addTags
+                        if: 'steps.changes.output.link: true'
+                        with:
+                          case_id: "{{ steps.route.output.id }}"
+                          tags: ["{{ steps.target.output.file_tag }}", "{{ steps.snapshot.output.tag }}"]
+                      - name: increase_severity
+                        type: cases.setSeverity
+                        if: 'steps.changes.output.raise: true'
+                        with:
+                          case_id: "{{ steps.route.output.id }}"
+                          severity: "{{ steps.assess.output.severity }}"
+                      - name: append_evidence
+                        type: cases.addComment
+                        if: "${{ steps.changes.output.fresh.size > 0 or steps.changes.output.link == true or steps.changes.output.raise == true }}"
+                        with:
+                          case_id: "{{ steps.route.output.id }}"
+                          comment: "{{ steps.report.output.text }}"
+                      - name: attach_new
+                        type: cases.addAlerts
+                        if: "${{ steps.changes.output.fresh.size > 0 }}"
+                        with:
+                          case_id: "{{ steps.route.output.id }}"
+                          alerts: "${{ steps.changes.output.fresh }}"
+
+              # Collect only for a new alert on an unambiguous open case.
+              # Use paths verified on this agent, not raw alert values.
+              - name: evidence_plan
+                type: data.parseJson
+                source: |
+                  {%- assign e = steps.evidence.output -%}
+                  {%- assign s = steps.snapshot.output -%}
+                  {%- assign t = steps.target.output -%}
+                  {%- assign route = steps.route.output -%}
+                  {%- assign case_id = "" -%}
+                  {%- assign enabled = consts.collect_malicious_files | append: "" -%}
+                  {%- assign defs = consts.collect_service_definition | append: "" -%}
+                  {%- assign bins = consts.collect_service_executable | append: "" -%}
+                  {%- assign fresh = steps.changes.output.fresh | map: "alertId" -%}
+                  {%- if route.action == "create" -%}
+                    {%- assign case_id = steps.create_case.output.case.id -%}
+                  {%- elsif route.action == "update" and fresh contains t.id -%}
+                    {%- assign status = steps.current_case.output.case.status -%}
+                    {%- if status == "open" or status == "in-progress" -%}{%- assign case_id = route.id -%}{%- endif -%}
+                  {%- endif -%}
+                  {%- assign items = "" | split: "" -%}
+                  {%- assign paths = "" | split: "" -%}
+                  {%- assign reason = "" -%}
+                  {%- if enabled == "true" and case_id != blank and steps.assess.output.confidence == "High" -%}
+                    {%- assign reason = "No eligible files. Check inspection, collection options, current hashes and path ownership." -%}
+                    {%- if e.live and t.scope == "system" and e.agent != blank -%}
+                      {%- for candidate in s.eligible -%}
+                        {%- assign path = candidate.path -%}
+                        {%- if paths contains path or candidate.sha.size != 64 -%}{%- continue -%}{%- endif -%}
+                        {%- assign keep = false -%}
+                        {%- if candidate.role == "unit" and defs == "true" -%}
+                          {%- if path == t.path or path == s.manager.FragmentPath -%}{%- assign keep = true -%}{%- endif -%}
+                        {%- elsif candidate.role == "dropin" and defs == "true" -%}
+                          {%- assign keep = true -%}
+                        {%- elsif bins == "true" and steps.reputation.output.strong contains candidate.sha -%}
+                          {%- unless candidate.role == "exe" or candidate.role == "tree" -%}{%- continue -%}{%- endunless -%}
+                          {%- assign sources = steps.reputation_plan.output.sources | where: "sha", candidate.sha | map: "path" -%}
+                          {%- if sources contains path -%}{%- assign keep = true -%}{%- endif -%}
+                        {%- endif -%}
+                        {%- if keep -%}
+                          {%- assign paths = paths | push: path -%}
+                          {%- assign items = items | push: candidate -%}
+                        {%- endif -%}
+                      {%- endfor -%}
+                    {%- endif -%}
+                    {%- if items.size > 0 -%}{%- assign reason = "" -%}{%- endif -%}
+                  {%- endif -%}
+                  {"case_id":{{ case_id | default: "" | json }},"items":{{ items | slice: 0, 8 | json }},
+                   "limited":{% if items.size > 8 %}true{% else %}false{% endif %},"reason":{{ reason | json }}}
+              - name: collection_skipped
+                type: cases.addComment
+                if: "${{ steps.evidence_plan.output.reason != '' }}"
+                with:
+                  case_id: "{{ steps.evidence_plan.output.case_id }}"
+                  comment: "Evidence retrieval skipped: {{ steps.evidence_plan.output.reason }}"
+              - name: collect_evidence
+                type: if
+                condition: "${{ steps.evidence_plan.output.items.size > 0 }}"
+                steps:
+                  - name: reset_collection
+                    type: data.set
+                    with:
+                      receipts: []
+                  # One request per file also works with the regular 9.6 agent.
+                  - name: retrieve_files
+                    type: foreach
+                    foreach: "${{ steps.evidence_plan.output.items }}"
+                    steps:
+                      - name: request_file
+                        type: kibana.request
+                        on-failure: { continue: true }
+                        with:
+                          method: POST
+                          path: /api/endpoint/action/get_file
+                          headers: { kbn-xsrf: "true" }
+                          body:
+                            agent_type: endpoint
+                            endpoint_ids: ["{{ steps.evidence.output.agent }}"]
+                            case_ids: ["{{ steps.evidence_plan.output.case_id }}"]
+                            comment: "Collect {{ foreach.item.role }} evidence; expected SHA-256 {{ foreach.item.sha }}"
+                            parameters: { path: "{{ foreach.item.path }}" }
+                      - name: file_request
+                        type: data.set
+                        with:
+                          retrieval: "{% unless steps.request_file.error %}{{ steps.request_file.output.data.id | default: '' | strip }}{% endunless %}"
+                          retrieved: false
+                      - name: accepted_retrieval
+                        type: if
+                        condition: "${{ steps.file_request.output.retrieval.size > 0 }}"
+                        steps:
+                          - name: poll_retrieval
+                            type: while
+                            condition: 'not variables.retrieved: true'
+                            max-iterations: { limit: 12, on-limit: continue }
+                            steps:
+                              - name: await_file
+                                type: wait
+                                with: { duration: 5s }
+                              - name: fetch_file
+                                type: kibana.request
+                                on-failure: { continue: true }
+                                with:
+                                  method: GET
+                                  path: "/api/endpoint/action/{{ variables.retrieval | url_encode }}"
+                              - name: remember_file
+                                type: data.set
+                                with:
+                                  retrieved: "${{ steps.fetch_file.output.data.isCompleted == true }}"
+                      - name: receipt
+                        type: data.parseJson
+                        source: |
+                          {%- assign d = steps.fetch_file.output.data -%}
+                          {%- assign id = steps.file_request.output.retrieval -%}
+                          {%- assign status = "not submitted" -%}
+                          {%- if id != blank -%}
+                            {%- assign status = "unconfirmed; check action history" -%}
+                            {%- if d.id == id and d.isCompleted and d.agents contains steps.evidence.output.agent -%}
+                              {%- assign status = "failed" -%}
+                              {%- if d.wasSuccessful and d.command == "get-file" -%}{%- assign status = "retrieved" -%}{%- endif -%}
+                            {%- endif -%}
+                          {%- endif -%}
+                          {"path":{{ foreach.item.path | json }},"sha":{{ foreach.item.sha | json }},"status":{{ status | json }},"action":{{ id | default: "" | json }}}
+                      - name: remember_receipt
+                        type: data.set
+                        with:
+                          receipts: "${{ variables.receipts | push: steps.receipt.output }}"
+                  - name: document_collection
+                    type: cases.addComment
+                    with:
+                      case_id: "{{ steps.evidence_plan.output.case_id }}"
+                      comment: |
+                        ### Endpoint evidence
+                        {% assign files = steps.evidence_plan.output -%}
+                        {% assign retrieved = variables.receipts | where: "status", "retrieved" -%}
+                        **{{ retrieved.size }} of {{ files.items.size }} files retrieved.**{% if files.limited %} Only the first eight eligible files were requested.{% endif %}
+
+                        {% for r in variables.receipts %}- **{{ r.status }}** · `{{ r.path }}` · SHA-256 `{{ r.sha }}` · action `{{ r.action | default: "none" }}`
+                        {% endfor %}
+                        Check action status and download protected archives in **Security → Endpoints → Response actions history**. SHA-256 values are from inspection, before retrieval.
+        else:
+          - name: unsupported
+            type: console
+            with:
+              message: "Skipped {{ steps.target.output.id | default: 'preview' }}: {{ steps.target.output.reason }}"
