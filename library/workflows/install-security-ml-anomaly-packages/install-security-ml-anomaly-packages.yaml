@@ -1,0 +1,771 @@
+template-metadata:
+  slug: install-security-ml-anomaly-packages
+  version: "1.0.0"
+  availability: ">=9.6.0"
+  name: "Install Security ML Anomaly Packages"
+  description: >-
+    Install one security machine learning anomaly package and the assets it
+    needs to score events. A run takes one package name, beaconing, ded, lmd,
+    or pad. It installs that Fleet package when it is not already installed,
+    starts each transform from the package, and creates the package data views
+    when they are missing. For ded, lmd, and pad it creates the anomaly jobs
+    from the package module when they are absent, opens them, and starts their
+    datafeeds. Beaconing has no anomaly jobs. The run then enables the prebuilt
+    detection rules for that package. Elastic Defend, the System integration,
+    or Okta still has to be collecting the source events before the jobs can
+    score them.
+  solutions: [security]
+  categories: [integration]
+
+name: Install Security ML Anomaly Packages
+description: >-
+  Install one of beaconing, ded, lmd, or pad. Starts its transforms, creates
+  its data views, starts its anomaly jobs, and enables its detection rules.
+  One package name per run.
+enabled: true
+tags:
+  - security
+  - ml
+
+settings:
+  timeout: 30m
+  concurrency:
+    # One install of a given package at a time. A different package can run.
+    key: "{{ workflow.id }}-{{ inputs.package | default: 'none' | strip | downcase }}"
+    strategy: queue
+    max: 1
+triggers:
+  - type: manual
+    inputs:
+      - name: package
+        type: string
+        description: "One package per run: beaconing, ded, lmd, or pad."
+        required: true
+steps:
+  # One name only. A comma, space, or other separator is rejected and is not split.
+  - name: resolve_package
+    type: data.set
+    with:
+      package: >-
+        {%- assign name = inputs.package | default: "" | strip | downcase -%}
+        {{ name }}
+      valid: >-
+        {%- assign raw = inputs.package | default: "" -%}
+        {%- assign name = raw | strip | downcase -%}
+        {%- if name == "" -%}no
+        {%- elsif raw contains "," or raw contains ";" or raw contains "|" or name contains " " -%}no
+        {%- elsif name == "beaconing" or name == "ded" or name == "lmd" or name == "pad" -%}yes
+        {%- else -%}no
+        {%- endif -%}
+      reason: >-
+        {%- assign raw = inputs.package | default: "" -%}
+        {%- assign name = raw | strip | downcase -%}
+        {%- if name == "" -%}Package name is empty. Enter one of beaconing, ded, lmd, or pad.
+        {%- elsif raw contains "," or raw contains ";" or raw contains "|" or name contains " " -%}Enter one package name. A list is not installed.
+        {%- elsif name == "beaconing" or name == "ded" or name == "lmd" or name == "pad" -%}ok
+        {%- else -%}{{ name }} is not a supported package. Enter beaconing, ded, lmd, or pad.
+        {%- endif -%}
+
+  - name: get_fleet_package
+    type: kibana.request
+    if: 'steps.resolve_package.output.valid: "yes"'
+    on-failure:
+      continue: true
+    with:
+      method: GET
+      path: "/api/fleet/epm/packages/{{ steps.resolve_package.output.package }}"
+      headers:
+        kbn-xsrf: "true"
+        elastic-api-version: "2023-10-31"
+
+  # installed: leave the package. absent: install the registry version. 404: not in the registry.
+  - name: set_fleet_plan
+    type: data.set
+    with:
+      status: >-
+        {%- assign item = steps.get_fleet_package.output.item -%}
+        {%- assign msg = steps.get_fleet_package.error.message | default: "" | slice: 0, 9 -%}
+        {%- if steps.resolve_package.output.valid != "yes" -%}skipped
+        {%- elsif msg == "HTTP 404:" -%}not_in_registry
+        {%- elsif steps.get_fleet_package.error -%}fleet_error
+        {%- elsif item.status == "installed" -%}already_installed
+        {%- elsif item.status == "installing" -%}fleet_error
+        {%- else -%}install
+        {%- endif -%}
+      latest: "{{ steps.get_fleet_package.output.item.latestVersion | default: steps.get_fleet_package.output.item.version | default: '' }}"
+      error: >-
+        {%- if steps.get_fleet_package.output.item.status == "installing" -%}Package install is already in progress.
+        {%- else -%}{{ steps.get_fleet_package.error.message | default: "" }}
+        {%- endif -%}
+
+  - name: install_fleet_package
+    type: kibana.request
+    if: 'steps.set_fleet_plan.output.status: "install"'
+    on-failure:
+      continue: true
+    with:
+      method: POST
+      path: "/api/fleet/epm/packages/{{ steps.resolve_package.output.package }}/{{ steps.set_fleet_plan.output.latest }}"
+      headers:
+        kbn-xsrf: "true"
+        elastic-api-version: "2023-10-31"
+
+  - name: set_install_result
+    type: data.set
+    with:
+      status: >-
+        {%- assign planned = steps.set_fleet_plan.output.status -%}
+        {%- if planned == "install" and steps.install_fleet_package.error -%}fleet_error
+        {%- else -%}{{ planned }}
+        {%- endif -%}
+      error: >-
+        {%- if steps.install_fleet_package.error -%}{{ steps.install_fleet_package.error.message }}
+        {%- else -%}{{ steps.set_fleet_plan.output.error }}
+        {%- endif -%}
+
+  # Transform and module assets are listed on the package after a successful install.
+  - name: reread_fleet_package
+    type: kibana.request
+    if: 'steps.set_install_result.output.status: "already_installed" OR steps.set_install_result.output.status: "install"'
+    on-failure:
+      continue: true
+    with:
+      method: GET
+      path: "/api/fleet/epm/packages/{{ steps.resolve_package.output.package }}"
+      headers:
+        kbn-xsrf: "true"
+        elastic-api-version: "2023-10-31"
+
+  - name: set_profile
+    type: data.set
+    with:
+      package: "{{ steps.resolve_package.output.package }}"
+      fleet_ok: >-
+        {%- assign st = steps.set_install_result.output.status -%}
+        {%- if st == "already_installed" or st == "install" -%}
+        {%- if steps.reread_fleet_package.error -%}no{%- else -%}yes{%- endif -%}
+        {%- else -%}no
+        {%- endif -%}
+      has_jobs: >-
+        {%- assign p = steps.resolve_package.output.package -%}
+        {%- if p == "beaconing" -%}no{%- else -%}yes{%- endif -%}
+      transform_count: >-
+        {%- assign p = steps.resolve_package.output.package -%}
+        {%- if p == "pad" -%}2{%- else -%}1{%- endif -%}
+      transforms: >-
+        {%- assign item = steps.reread_fleet_package.output.item -%}
+        {%- assign info = item.installationInfo | default: item.installation_info -%}
+        {%- assign assets = info.installed_es | default: info.installed_elasticsearch -%}
+        {%- assign n = 0 -%}
+        {%- for a in assets -%}
+        {%- if a.type == "transform" -%}
+        {%- if n > 0 -%},{%- endif -%}{{ a.id }}
+        {%- assign n = n | plus: 1 -%}
+        {%- endif -%}
+        {%- endfor -%}
+      module_id: >-
+        {%- assign item = steps.reread_fleet_package.output.item -%}
+        {%- assign info = item.installationInfo | default: item.installation_info -%}
+        {%- assign module_id = "" -%}
+        {%- for a in info.installed_kibana -%}
+        {%- if a.type == "ml-module" or a.type == "ml_module" -%}{%- assign module_id = a.id -%}{%- endif -%}
+        {%- endfor -%}
+        {{ module_id }}
+      job_index_pattern: >-
+        {%- assign p = steps.resolve_package.output.package -%}
+        {%- if p == "ded" -%}logs-endpoint.events.file-*
+        {%- elsif p == "lmd" or p == "pad" -%}logs-*
+        {%- endif -%}
+      data_views: >-
+        {%- assign p = steps.resolve_package.output.package -%}
+        {%- if p == "beaconing" -%}ml_beaconing|ml_beaconing.all|@timestamp
+        {%- elsif p == "ded" -%}ml_network_ded_ea|ml_network_ded_ea.all|@timestamp,logs-endpoint-events-file|logs-endpoint.events.file-*|@timestamp
+        {%- elsif p == "lmd" -%}ml-rdp-lmd_ea|ml-rdp-lmd_ea|session.start_time,lmd-file-events|logs-*|@timestamp
+        {%- elsif p == "pad" -%}ml_okta_multiple_user_sessions_pad_ea|ml_okta_multiple_user_sessions_pad_ea.all|@timestamp,ml_windows_privilege_type_pad_ea|ml_windows_privilege_type_pad_ea.all|@timestamp,pad-source-events|logs-*|@timestamp
+        {%- endif -%}
+      rule_tag: >-
+        {%- assign p = steps.resolve_package.output.package -%}
+        {%- if p == "beaconing" -%}Use Case: C2 Beaconing Detection
+        {%- elsif p == "ded" -%}Use Case: Data Exfiltration Detection
+        {%- elsif p == "lmd" -%}Use Case: Lateral Movement Detection
+        {%- elsif p == "pad" -%}Use Case: Privileged Access Detection
+        {%- endif -%}
+
+  - name: set_transform_ids
+    type: data.parseJson
+    source: |
+      {%- assign raw = steps.set_profile.output.transforms | default: "" | split: "," -%}
+      {%- assign transform_ids = "" | split: "" | slice: 0, 0 -%}
+      {%- for t in raw -%}
+      {%- assign id = t | strip -%}
+      {%- if id != "" -%}{%- assign transform_ids = transform_ids | push: id -%}{%- endif -%}
+      {%- endfor -%}
+      {"transform_ids":{{ transform_ids | json }},"has_ids":"{% if transform_ids.size > 0 %}yes{% else %}no{% endif %}"}
+
+  - name: get_transform_stats
+    type: elasticsearch.request
+    if: 'steps.set_profile.output.fleet_ok: "yes" AND steps.set_transform_ids.output.has_ids: "yes"'
+    on-failure:
+      continue: true
+    with:
+      method: GET
+      path: "/_transform/{{ steps.set_transform_ids.output.transform_ids | join: ',' }}/_stats"
+
+  # Start only transforms that are stopped. One id per request. A failed transform stays failed.
+  - name: plan_start_transforms
+    type: data.parseJson
+    if: 'steps.get_transform_stats.output.transforms: * AND not steps.get_transform_stats.error: *'
+    source: |
+      {%- assign ids = "" | split: "" | slice: 0, 0 -%}
+      {%- assign expected = steps.set_profile.output.transform_count | plus: 0 -%}
+      {%- assign got = steps.set_transform_ids.output.transform_ids.size | plus: 0 -%}
+      {%- if got == expected -%}
+      {%- for id in steps.set_transform_ids.output.transform_ids -%}
+      {%- assign state = "" -%}
+      {%- for t in steps.get_transform_stats.output.transforms -%}
+      {%- if t.id == id -%}{%- assign state = t.state -%}{%- endif -%}
+      {%- endfor -%}
+      {%- if state == "stopped" -%}{%- assign ids = ids | push: id -%}{%- endif -%}
+      {%- endfor -%}
+      {%- endif -%}
+      {"ids":{{ ids | json }},"has_ids":"{% if ids.size > 0 %}yes{% else %}no{% endif %}"}
+
+  - name: start_transforms
+    type: foreach
+    foreach: "${{ steps.plan_start_transforms.output.ids }}"
+    if: 'steps.plan_start_transforms.output.has_ids: "yes"'
+    on-failure:
+      continue: true
+    steps:
+      - name: start_one_transform
+        type: elasticsearch.request
+        on-failure:
+          continue: true
+        with:
+          method: POST
+          path: "/_transform/{{ foreach.item }}/_start"
+
+  - name: confirm_transforms
+    type: elasticsearch.request
+    if: 'steps.get_transform_stats.output.transforms: * AND not steps.get_transform_stats.error: *'
+    on-failure:
+      continue: true
+    with:
+      method: GET
+      path: "/_transform/{{ steps.set_transform_ids.output.transform_ids | join: ',' }}/_stats"
+
+  - name: set_transform_result
+    type: data.set
+    with:
+      ok: >-
+        {%- assign expected = steps.set_profile.output.transform_count | plus: 0 -%}
+        {%- assign got = steps.set_transform_ids.output.transform_ids.size | plus: 0 -%}
+        {%- if steps.set_profile.output.fleet_ok != "yes" -%}no
+        {%- elsif got != expected or steps.get_transform_stats.error or steps.confirm_transforms.error or steps.start_transforms.error -%}no
+        {%- else -%}
+        {%- assign bad = "" -%}
+        {%- for id in steps.set_transform_ids.output.transform_ids -%}
+        {%- assign state = "" -%}
+        {%- for t in steps.confirm_transforms.output.transforms -%}
+        {%- if t.id == id -%}{%- assign state = t.state -%}{%- endif -%}
+        {%- endfor -%}
+        {%- if state != "started" and state != "indexing" -%}{%- assign bad = "yes" -%}{%- endif -%}
+        {%- endfor -%}
+        {%- if bad == "" -%}yes{%- else -%}no{%- endif -%}
+        {%- endif -%}
+      status: >-
+        {%- assign expected = steps.set_profile.output.transform_count | plus: 0 -%}
+        {%- assign got = steps.set_transform_ids.output.transform_ids.size | plus: 0 -%}
+        {%- if steps.set_profile.output.fleet_ok != "yes" -%}skipped
+        {%- elsif got != expected or steps.get_transform_stats.error -%}missing
+        {%- elsif steps.start_transforms.error or steps.confirm_transforms.error -%}not_started
+        {%- else -%}
+        {%- assign bad = "" -%}
+        {%- for id in steps.set_transform_ids.output.transform_ids -%}
+        {%- assign state = "" -%}
+        {%- for t in steps.confirm_transforms.output.transforms -%}
+        {%- if t.id == id -%}{%- assign state = t.state -%}{%- endif -%}
+        {%- endfor -%}
+        {%- if state != "started" and state != "indexing" -%}{%- assign bad = "not_started" -%}{%- endif -%}
+        {%- endfor -%}
+        {%- if bad == "" -%}started{%- else -%}{{ bad }}{%- endif -%}
+        {%- endif -%}
+
+  # Create each package data view when that id is missing. An existing view is left as it is.
+  - name: ensure_data_views
+    type: foreach
+    foreach: "${{ steps.set_profile.output.data_views | split: ',' }}"
+    if: 'steps.set_transform_result.output.ok: "yes"'
+    on-failure:
+      continue: true
+    steps:
+      - name: get_data_view
+        type: kibana.request
+        on-failure:
+          continue: true
+        with:
+          method: GET
+          path: "/api/data_views/data_view/{{ foreach.item | split: '|' | first | url_encode }}"
+          headers:
+            kbn-xsrf: "true"
+            elastic-api-version: "2023-10-31"
+
+      - name: classify_data_view
+        type: data.set
+        with:
+          state: >-
+            {%- assign msg = steps.get_data_view.error.message | default: "" | slice: 0, 9 -%}
+            {%- if steps.get_data_view.error and msg == "HTTP 404:" -%}missing
+            {%- elsif steps.get_data_view.error -%}failed
+            {%- else -%}found
+            {%- endif -%}
+
+      # A non-404 read fails this data view. The summary still runs.
+      - name: fail_data_view_lookup
+        type: data.parseJson
+        if: 'steps.classify_data_view.output.state: "failed"'
+        source: "nope"
+
+      - name: build_data_view
+        type: data.parseJson
+        if: 'steps.classify_data_view.output.state: "missing"'
+        source: |
+          {%- assign parts = foreach.item | split: "|" -%}
+          {"data_view":{"id":{{ parts[0] | json }},"name":{{ parts[0] | json }},"title":{{ parts[1] | json }},"timeFieldName":{{ parts[2] | json }},"allowHidden":true}}
+
+      - name: create_data_view
+        type: kibana.request
+        if: 'steps.classify_data_view.output.state: "missing"'
+        with:
+          method: POST
+          path: "/api/data_views/data_view"
+          headers:
+            kbn-xsrf: "true"
+            elastic-api-version: "2023-10-31"
+          body: ${{ steps.build_data_view.output }}
+
+  - name: set_view_result
+    type: data.set
+    with:
+      ok: >-
+        {%- if steps.set_transform_result.output.ok != "yes" -%}no
+        {%- elsif steps.ensure_data_views.error -%}no
+        {%- else -%}yes
+        {%- endif -%}
+      status: >-
+        {%- if steps.set_transform_result.output.ok != "yes" -%}skipped
+        {%- elsif steps.ensure_data_views.error -%}data_view_error
+        {%- else -%}present
+        {%- endif -%}
+
+  # Beaconing ships no module. The other packages list their jobs here.
+  - name: get_module
+    type: kibana.request
+    if: 'steps.set_view_result.output.ok: "yes" AND steps.set_profile.output.has_jobs: "yes" AND steps.set_profile.output.module_id: * AND not steps.set_profile.output.module_id: ""'
+    on-failure:
+      continue: true
+    with:
+      method: GET
+      path: "/api/saved_objects/ml-module/{{ steps.set_profile.output.module_id | url_encode }}"
+      headers:
+        kbn-xsrf: "true"
+        elastic-api-version: "2023-10-31"
+
+  - name: set_job_ids
+    type: data.parseJson
+    source: |
+      {%- assign attrs = steps.get_module.output.attributes | default: steps.get_module.output -%}
+      {%- assign job_ids = "" | split: "" | slice: 0, 0 -%}
+      {%- for j in attrs.jobs -%}
+      {%- assign id = j.id | default: "" | strip -%}
+      {%- if id != "" -%}{%- assign job_ids = job_ids | push: id -%}{%- endif -%}
+      {%- endfor -%}
+      {%- assign datafeed_ids = "" | split: "" | slice: 0, 0 -%}
+      {%- for d in attrs.datafeeds -%}
+      {%- assign id = d.id | default: "" | strip -%}
+      {%- if id != "" -%}{%- assign datafeed_ids = datafeed_ids | push: id -%}{%- endif -%}
+      {%- endfor -%}
+      {"job_ids":{{ job_ids | json }},"datafeed_ids":{{ datafeed_ids | json }},"has_job_ids":"{% if job_ids.size > 0 %}yes{% else %}no{% endif %}","has_datafeed_ids":"{% if datafeed_ids.size > 0 %}yes{% else %}no{% endif %}"}
+
+  # A comma-separated job id is rejected as one id. Read every job, then match ours.
+  - name: probe_jobs
+    type: elasticsearch.request
+    if: 'steps.set_view_result.output.ok: "yes" AND steps.set_profile.output.has_jobs: "yes" AND steps.set_job_ids.output.has_job_ids: "yes"'
+    on-failure:
+      continue: true
+    with:
+      method: GET
+      path: "/_ml/anomaly_detectors/_stats"
+
+  - name: set_job_plan
+    type: data.set
+    if: 'steps.set_view_result.output.ok: "yes" AND steps.set_profile.output.has_jobs: "yes"'
+    with:
+      probed: >-
+        {%- if steps.probe_jobs.error or steps.probe_jobs.output == blank -%}no{%- else -%}yes{%- endif -%}
+      setup: >-
+        {%- assign expected = steps.set_job_ids.output.job_ids.size | plus: 0 -%}
+        {%- assign found = 0 -%}
+        {%- for id in steps.set_job_ids.output.job_ids -%}
+        {%- assign seen = "" -%}
+        {%- for j in steps.probe_jobs.output.jobs -%}
+        {%- if j.job_id == id -%}{%- assign seen = "yes" -%}{%- endif -%}
+        {%- endfor -%}
+        {%- if seen == "yes" -%}{%- assign found = found | plus: 1 -%}{%- endif -%}
+        {%- endfor -%}
+        {%- if steps.probe_jobs.error or steps.probe_jobs.output == blank or expected == 0 -%}no
+        {%- elsif found == 0 -%}yes
+        {%- else -%}no
+        {%- endif -%}
+      partial: >-
+        {%- assign expected = steps.set_job_ids.output.job_ids.size | plus: 0 -%}
+        {%- assign found = 0 -%}
+        {%- for id in steps.set_job_ids.output.job_ids -%}
+        {%- assign seen = "" -%}
+        {%- for j in steps.probe_jobs.output.jobs -%}
+        {%- if j.job_id == id -%}{%- assign seen = "yes" -%}{%- endif -%}
+        {%- endfor -%}
+        {%- if seen == "yes" -%}{%- assign found = found | plus: 1 -%}{%- endif -%}
+        {%- endfor -%}
+        {%- if steps.probe_jobs.error or steps.probe_jobs.output == blank or expected == 0 -%}no
+        {%- elsif found > 0 and found < expected -%}yes
+        {%- else -%}no
+        {%- endif -%}
+      missing_ids: >-
+        {%- assign out = "" -%}
+        {%- if steps.probe_jobs.error or steps.probe_jobs.output == blank -%}
+        {%- else -%}
+        {%- for id in steps.set_job_ids.output.job_ids -%}
+        {%- assign seen = "" -%}
+        {%- for j in steps.probe_jobs.output.jobs -%}
+        {%- if j.job_id == id -%}{%- assign seen = "yes" -%}{%- endif -%}
+        {%- endfor -%}
+        {%- if seen != "yes" -%}
+        {%- if out != "" -%}{%- assign out = out | append: "," -%}{%- endif -%}
+        {%- assign out = out | append: id -%}
+        {%- endif -%}
+        {%- endfor -%}
+        {%- endif -%}
+        {{ out }}
+
+  # Setup replaces INDEX_PATTERN_NAME only. Transform indexes already on the module stay there.
+  - name: setup_module
+    type: kibana.request
+    if: 'steps.set_job_plan.output.setup: "yes"'
+    on-failure:
+      continue: true
+    with:
+      method: POST
+      path: "/internal/ml/modules/setup/{{ steps.set_profile.output.module_id | url_encode }}"
+      headers:
+        kbn-xsrf: "true"
+      body:
+        indexPatternName: "{{ steps.set_profile.output.job_index_pattern }}"
+        startDatafeed: true
+        useDedicatedIndex: false
+
+  - name: get_jobs
+    type: elasticsearch.request
+    if: 'steps.set_job_plan.output.probed: "yes" AND steps.set_job_plan.output.partial: "no" AND steps.set_job_ids.output.has_job_ids: "yes" AND steps.set_job_plan.output.setup: "no" OR steps.set_job_plan.output.setup: "yes" AND steps.setup_module.output: * AND not steps.setup_module.error: *'
+    on-failure:
+      continue: true
+    with:
+      method: GET
+      path: "/_ml/anomaly_detectors/_stats"
+
+  # One id per request. A comma-separated open is rejected as a single job id.
+  - name: plan_open_jobs
+    type: data.parseJson
+    if: 'steps.get_jobs.output.jobs: * AND not steps.get_jobs.error: *'
+    source: |
+      {%- assign ids = "" | split: "" | slice: 0, 0 -%}
+      {%- for id in steps.set_job_ids.output.job_ids -%}
+      {%- assign state = "" -%}
+      {%- for j in steps.get_jobs.output.jobs -%}
+      {%- if j.job_id == id -%}{%- assign state = j.state -%}{%- endif -%}
+      {%- endfor -%}
+      {%- if state != "opened" -%}{%- assign ids = ids | push: id -%}{%- endif -%}
+      {%- endfor -%}
+      {"ids":{{ ids | json }},"has_ids":"{% if ids.size > 0 %}yes{% else %}no{% endif %}"}
+
+  - name: open_jobs
+    type: foreach
+    foreach: "${{ steps.plan_open_jobs.output.ids }}"
+    if: 'steps.plan_open_jobs.output.has_ids: "yes"'
+    on-failure:
+      continue: true
+    steps:
+      - name: open_one_job
+        type: elasticsearch.request
+        on-failure:
+          continue: true
+        with:
+          method: POST
+          path: "/_ml/anomaly_detectors/{{ foreach.item }}/_open"
+
+  - name: get_datafeeds
+    type: elasticsearch.request
+    if: 'steps.get_jobs.output.jobs: * AND not steps.get_jobs.error: * AND steps.set_job_ids.output.has_datafeed_ids: "yes"'
+    on-failure:
+      continue: true
+    with:
+      method: GET
+      path: "/_ml/datafeeds/_stats"
+
+  - name: plan_start_datafeeds
+    type: data.parseJson
+    if: 'steps.get_datafeeds.output.datafeeds: * AND not steps.get_datafeeds.error: *'
+    source: |
+      {%- assign ids = "" | split: "" | slice: 0, 0 -%}
+      {%- for id in steps.set_job_ids.output.datafeed_ids -%}
+      {%- assign state = "" -%}
+      {%- for d in steps.get_datafeeds.output.datafeeds -%}
+      {%- if d.datafeed_id == id -%}{%- assign state = d.state -%}{%- endif -%}
+      {%- endfor -%}
+      {%- if state != "started" -%}{%- assign ids = ids | push: id -%}{%- endif -%}
+      {%- endfor -%}
+      {"ids":{{ ids | json }},"has_ids":"{% if ids.size > 0 %}yes{% else %}no{% endif %}"}
+
+  - name: start_datafeeds
+    type: foreach
+    foreach: "${{ steps.plan_start_datafeeds.output.ids }}"
+    if: 'steps.plan_start_datafeeds.output.has_ids: "yes"'
+    on-failure:
+      continue: true
+    steps:
+      - name: start_one_datafeed
+        type: elasticsearch.request
+        on-failure:
+          continue: true
+        with:
+          method: POST
+          path: "/_ml/datafeeds/{{ foreach.item }}/_start"
+
+  - name: confirm_jobs
+    type: elasticsearch.request
+    if: 'steps.get_jobs.output.jobs: * AND not steps.get_jobs.error: *'
+    on-failure:
+      continue: true
+    with:
+      method: GET
+      path: "/_ml/anomaly_detectors/_stats"
+
+  - name: confirm_datafeeds
+    type: elasticsearch.request
+    if: 'steps.get_datafeeds.output.datafeeds: * AND not steps.get_datafeeds.error: *'
+    on-failure:
+      continue: true
+    with:
+      method: GET
+      path: "/_ml/datafeeds/_stats"
+
+  - name: set_job_result
+    type: data.set
+    with:
+      ok: >-
+        {%- if steps.set_profile.output.has_jobs != "yes" -%}
+        {%- if steps.set_view_result.output.ok == "yes" -%}yes{%- else -%}no{%- endif -%}
+        {%- elsif steps.set_view_result.output.ok != "yes" -%}no
+        {%- elsif steps.set_job_plan.output.probed != "yes" or steps.set_profile.output.module_id == blank or steps.set_job_ids.output.has_job_ids != "yes" or steps.probe_jobs.error or steps.set_job_plan.output.partial == "yes" -%}no
+        {%- elsif steps.setup_module.error or steps.confirm_jobs.error or steps.confirm_datafeeds.error -%}no
+        {%- else -%}
+        {%- assign bad = "" -%}
+        {%- for id in steps.set_job_ids.output.job_ids -%}
+        {%- assign state = "" -%}
+        {%- for j in steps.confirm_jobs.output.jobs -%}
+        {%- if j.job_id == id -%}{%- assign state = j.state -%}{%- endif -%}
+        {%- endfor -%}
+        {%- if state != "opened" -%}{%- assign bad = "yes" -%}{%- endif -%}
+        {%- endfor -%}
+        {%- for id in steps.set_job_ids.output.datafeed_ids -%}
+        {%- assign state = "" -%}
+        {%- for d in steps.confirm_datafeeds.output.datafeeds -%}
+        {%- if d.datafeed_id == id -%}{%- assign state = d.state -%}{%- endif -%}
+        {%- endfor -%}
+        {%- if state != "started" -%}{%- assign bad = "yes" -%}{%- endif -%}
+        {%- endfor -%}
+        {%- if bad == "" and steps.set_job_ids.output.datafeed_ids.size > 0 -%}yes{%- else -%}no{%- endif -%}
+        {%- endif -%}
+      status: >-
+        {%- if steps.set_profile.output.has_jobs != "yes" -%}
+        {%- if steps.set_view_result.output.ok == "yes" -%}not_applicable{%- else -%}skipped{%- endif -%}
+        {%- elsif steps.set_view_result.output.ok != "yes" -%}skipped
+        {%- elsif steps.set_job_plan.output.probed != "yes" or steps.set_profile.output.module_id == blank or steps.set_job_ids.output.has_job_ids != "yes" or steps.probe_jobs.error -%}missing
+        {%- elsif steps.set_job_plan.output.partial == "yes" -%}partial
+        {%- elsif steps.setup_module.error or steps.confirm_jobs.error or steps.confirm_datafeeds.error -%}not_started
+        {%- else -%}
+        {%- assign bad = "" -%}
+        {%- for id in steps.set_job_ids.output.job_ids -%}
+        {%- assign state = "" -%}
+        {%- for j in steps.confirm_jobs.output.jobs -%}
+        {%- if j.job_id == id -%}{%- assign state = j.state -%}{%- endif -%}
+        {%- endfor -%}
+        {%- if state != "opened" -%}{%- assign bad = "not_started" -%}{%- endif -%}
+        {%- endfor -%}
+        {%- for id in steps.set_job_ids.output.datafeed_ids -%}
+        {%- assign state = "" -%}
+        {%- for d in steps.confirm_datafeeds.output.datafeeds -%}
+        {%- if d.datafeed_id == id -%}{%- assign state = d.state -%}{%- endif -%}
+        {%- endfor -%}
+        {%- if state != "started" -%}{%- assign bad = "not_started" -%}{%- endif -%}
+        {%- endfor -%}
+        {%- if steps.set_job_ids.output.datafeed_ids.size == 0 -%}missing
+        {%- elsif bad == "" -%}started
+        {%- else -%}{{ bad }}
+        {%- endif -%}
+        {%- endif -%}
+
+  # Rules stay disabled when the jobs did not start. Beaconing has no jobs to wait for.
+  - name: find_rules
+    type: kibana.request
+    if: 'steps.set_job_result.output.ok: "yes"'
+    on-failure:
+      continue: true
+    with:
+      method: GET
+      path: "/api/detection_engine/rules/_find"
+      headers:
+        kbn-xsrf: "true"
+        elastic-api-version: "2023-10-31"
+      query:
+        per_page: 100
+        filter: 'alert.attributes.tags: "{{ steps.set_profile.output.rule_tag }}"'
+
+  - name: build_enable_body
+    type: data.parseJson
+    if: 'steps.set_job_result.output.ok: "yes" AND not steps.find_rules.error: *'
+    on-failure:
+      continue: true
+    source: |
+      {%- assign rules = steps.find_rules.output.data -%}
+      {%- if rules == blank -%}
+      {%- assign n = 0 -%}
+      {%- else -%}
+      {%- assign n = rules.size -%}
+      {%- endif -%}
+      {%- assign total = steps.find_rules.output.total | default: n | plus: 0 -%}
+      {"count":{{ n }},"total":{{ total }},"has_rules":"{% if n > 0 %}yes{% else %}no{% endif %}","complete":"{% if total > n %}no{% else %}yes{% endif %}","body":{"action":"enable","ids":[
+      {%- if n > 0 -%}
+      {%- for r in rules -%}
+      {%- unless forloop.first -%},{%- endunless -%}
+      {{ r.id | json }}
+      {%- endfor -%}
+      {%- endif -%}
+      ]}}
+
+  - name: enable_rules
+    type: kibana.request
+    if: 'steps.build_enable_body.output.has_rules: "yes" AND steps.build_enable_body.output.complete: "yes"'
+    on-failure:
+      continue: true
+    with:
+      method: POST
+      path: "/api/detection_engine/rules/_bulk_action"
+      headers:
+        kbn-xsrf: "true"
+        elastic-api-version: "2023-10-31"
+      body: ${{ steps.build_enable_body.output.body }}
+
+  - name: confirm_rules
+    type: kibana.request
+    if: 'steps.build_enable_body.output.has_rules: "yes" AND steps.build_enable_body.output.complete: "yes" AND not steps.enable_rules.error: *'
+    on-failure:
+      continue: true
+    with:
+      method: GET
+      path: "/api/detection_engine/rules/_find"
+      headers:
+        kbn-xsrf: "true"
+        elastic-api-version: "2023-10-31"
+      query:
+        per_page: 100
+        filter: 'alert.attributes.tags: "{{ steps.set_profile.output.rule_tag }}"'
+
+  - name: set_rule_result
+    type: data.set
+    with:
+      ok: >-
+        {%- if steps.set_job_result.output.ok != "yes" -%}no
+        {%- elsif steps.find_rules.error or steps.build_enable_body.error -%}no
+        {%- elsif steps.build_enable_body.output.complete != "yes" -%}no
+        {%- elsif steps.build_enable_body.output.has_rules != "yes" -%}no
+        {%- elsif steps.enable_rules.error or steps.confirm_rules.error -%}no
+        {%- else -%}
+        {%- assign bad = "" -%}
+        {%- for r in steps.confirm_rules.output.data -%}
+        {%- unless r.enabled == true or r.enabled == "true" -%}{%- assign bad = "yes" -%}{%- endunless -%}
+        {%- endfor -%}
+        {%- if bad == "" and steps.confirm_rules.output.data.size > 0 -%}yes{%- else -%}no{%- endif -%}
+        {%- endif -%}
+      status: >-
+        {%- if steps.set_job_result.output.ok != "yes" -%}skipped
+        {%- elsif steps.find_rules.error or steps.build_enable_body.error -%}rules_error
+        {%- elsif steps.build_enable_body.output.complete != "yes" -%}rules_error
+        {%- elsif steps.build_enable_body.output.has_rules != "yes" -%}rules_missing
+        {%- elsif steps.enable_rules.error or steps.confirm_rules.error -%}rules_error
+        {%- else -%}
+        {%- assign bad = "" -%}
+        {%- for r in steps.confirm_rules.output.data -%}
+        {%- unless r.enabled == true or r.enabled == "true" -%}{%- assign bad = "yes" -%}{%- endunless -%}
+        {%- endfor -%}
+        {%- if bad == "" and steps.confirm_rules.output.data.size > 0 -%}enabled{%- else -%}disabled{%- endif -%}
+        {%- endif -%}
+
+  - name: set_summary
+    type: data.set
+    with:
+      ok: >-
+        {%- if steps.resolve_package.output.valid != "yes" -%}no
+        {%- elsif steps.set_install_result.output.status == "not_in_registry" or steps.set_install_result.output.status == "fleet_error" -%}no
+        {%- elsif steps.set_profile.output.fleet_ok != "yes" -%}no
+        {%- elsif steps.set_transform_result.output.ok != "yes" -%}no
+        {%- elsif steps.set_view_result.output.ok != "yes" -%}no
+        {%- elsif steps.set_job_result.output.ok != "yes" -%}no
+        {%- elsif steps.set_rule_result.output.ok != "yes" -%}no
+        {%- else -%}yes
+        {%- endif -%}
+      line: >-
+        package={{ steps.resolve_package.output.package }}
+        fleet={{ steps.set_install_result.output.status }}
+        transforms={{ steps.set_transform_result.output.status }}
+        data_views={{ steps.set_view_result.output.status }}
+        jobs={{ steps.set_job_result.output.status }}
+        rules={{ steps.set_rule_result.output.status }}
+      failure: >-
+        {%- if steps.resolve_package.output.valid != "yes" -%}{{ steps.resolve_package.output.reason }}
+        {%- elsif steps.set_install_result.output.status == "not_in_registry" -%}{{ steps.resolve_package.output.package }} is not in the Fleet package registry.
+        {%- elsif steps.set_install_result.output.status == "fleet_error" -%}Fleet install failed for {{ steps.resolve_package.output.package }}: {{ steps.set_install_result.output.error }}
+        {%- elsif steps.set_profile.output.fleet_ok != "yes" -%}Fleet package details could not be read for {{ steps.resolve_package.output.package }}.
+        {%- elsif steps.set_transform_result.output.status == "missing" -%}A transform is missing for {{ steps.resolve_package.output.package }}.
+        {%- elsif steps.set_transform_result.output.ok != "yes" -%}A transform is not started for {{ steps.resolve_package.output.package }}.
+        {%- elsif steps.set_view_result.output.ok != "yes" -%}A data view could not be created for {{ steps.resolve_package.output.package }}.
+        {%- elsif steps.probe_jobs.error -%}The anomaly job lookup failed for {{ steps.resolve_package.output.package }}.
+        {%- elsif steps.set_job_result.output.status == "missing" -%}Anomaly jobs were not created for {{ steps.resolve_package.output.package }}.
+        {%- elsif steps.set_job_result.output.status == "partial" -%}Some anomaly jobs are missing for {{ steps.resolve_package.output.package }}: {{ steps.set_job_plan.output.missing_ids }}.
+        {%- elsif steps.set_job_result.output.ok != "yes" -%}An anomaly job or its datafeed is not started for {{ steps.resolve_package.output.package }}.
+        {%- elsif steps.set_rule_result.output.status == "rules_missing" -%}No prebuilt detection rules are installed with tag "{{ steps.set_profile.output.rule_tag }}".
+        {%- elsif steps.set_rule_result.output.ok != "yes" -%}A detection rule is still disabled for {{ steps.resolve_package.output.package }}.
+        {%- endif -%}
+
+  - name: log_summary
+    type: console
+    with:
+      message: "{{ steps.set_summary.output.line }}"
+
+  - name: fail_install
+    type: workflow.fail
+    if: 'steps.set_summary.output.ok: "no"'
+    with:
+      message: "{{ steps.set_summary.output.failure }}"
+
+  - name: output_result
+    type: workflow.output
+    if: 'steps.set_summary.output.ok: "yes"'
+    with:
+      package: "{{ steps.resolve_package.output.package }}"
+      fleet: "{{ steps.set_install_result.output.status }}"
+      transforms: "{{ steps.set_transform_result.output.status }}"
+      data_views: "{{ steps.set_view_result.output.status }}"
+      jobs: "{{ steps.set_job_result.output.status }}"
+      rules: "{{ steps.set_rule_result.output.status }}"
+      summary: "{{ steps.set_summary.output.line }}"
