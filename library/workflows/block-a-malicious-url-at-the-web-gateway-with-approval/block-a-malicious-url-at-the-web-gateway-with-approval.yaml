@@ -3,7 +3,7 @@ template-metadata:
   version: "1.0.0"
   availability: ">=9.7.0"
   name: "Block a Malicious URL at the Zscaler Gateway with Approval"
-  description: "Look up a reported URL in Zscaler Internet Access, show an analyst what Zscaler says about it and, only after approval, add it to the organisation-wide denylist (an entry also covers every subdomain), activate the change and read the denylist back to confirm. If Zscaler has not reported the activation as complete after a short wait, the run ends as failed with a message that the entry is saved but not enforced, never as blocked. Right before the change the activation status is read again: if other Zscaler configuration changes are pending, the run ends as failed and changes nothing, so it never publishes another administrator's pending changes. Protected domains are never blocked, a URL that is already blocked is left alone, and a declined request changes nothing. Requires a Zscaler Internet Access connector whose API client role can look up URLs, edit the denylist and activate changes."
+  description: "Look up a reported URL in Zscaler Internet Access, show an analyst what Zscaler says about it and, only after approval, add it to the organisation-wide denylist (an entry also covers every subdomain), activate the change and read the denylist back to confirm. If Zscaler has not reported the activation as complete after a short wait, the run ends as failed with a message that the entry is saved but not enforced, never as blocked. Right before the change the activation status is read again: if other Zscaler configuration changes are pending, the run ends as failed and changes nothing, so it does not publish them. This check is best effort: another administrator can still stage a change after the last check and before the activation, and the activation then publishes it too. Protected domains are never blocked, a URL that is already blocked is left alone, and a declined request changes nothing. Requires a Zscaler Internet Access connector whose API client role can look up URLs, edit the denylist and activate changes."
   solutions: [security]
   categories: [response]
   install:
@@ -16,7 +16,7 @@ template-metadata:
         required: true
       - name: protected-domains
         label: "Domains that must never be blocked"
-        description: "Comma-separated domain names the workflow refuses to block, together with all their subdomains, for example your company domains, identity provider and SaaS tenants. A scheme, a path, a leading dot or wildcard and a trailing dot are removed (.corp.example.com, *.corp.example.com and https://corp.example.com all protect corp.example.com). An entry that is not a domain name makes every run fail until it is corrected. The Zscaler service domains are always protected."
+        description: "Comma-separated domain names the workflow refuses to block, together with all their subdomains, for example your company domains, identity provider and SaaS tenants. A scheme, a path, a leading dot or wildcard and a trailing dot are removed (.corp.example.com, *.corp.example.com and https://corp.example.com all protect corp.example.com). An entry that is not a domain name makes every run fail until it is corrected. Text is kept exactly as typed. After install, edit the protected_domains const of the workflow to change the list. The Zscaler service domains are always protected."
         inputType: text
         required: false
         default: ""
@@ -34,7 +34,7 @@ template-metadata:
 
 version: "1"
 name: "Zscaler block malicious URL with approval"
-description: "Look up a reported URL in Zscaler Internet Access, show an analyst what Zscaler says about it and, only after approval, add it to the organisation-wide denylist (an entry also covers every subdomain), activate the change and read the denylist back to confirm. If Zscaler has not reported the activation as complete after a short wait, the run ends as failed with a message that the entry is saved but not enforced, never as blocked. Right before the change the activation status is read again: if other Zscaler configuration changes are pending, the run ends as failed and changes nothing, so it never publishes another administrator's pending changes. Protected domains are never blocked, a URL that is already blocked is left alone, and a declined request changes nothing. Requires a Zscaler Internet Access connector whose API client role can look up URLs, edit the denylist and activate changes."
+description: "Look up a reported URL in Zscaler Internet Access, show an analyst what Zscaler says about it and, only after approval, add it to the organisation-wide denylist (an entry also covers every subdomain), activate the change and read the denylist back to confirm. If Zscaler has not reported the activation as complete after a short wait, the run ends as failed with a message that the entry is saved but not enforced, never as blocked. Right before the change the activation status is read again: if other Zscaler configuration changes are pending, the run ends as failed and changes nothing, so it does not publish them. This check is best effort: another administrator can still stage a change after the last check and before the activation, and the activation then publishes it too. Protected domains are never blocked, a URL that is already blocked is left alone, and a declined request changes nothing. Requires a Zscaler Internet Access connector whose API client role can look up URLs, edit the denylist and activate changes."
 tags:
   - zscaler
   - web-gateway
@@ -52,7 +52,8 @@ triggers:
         required: true
         description: "The URL or host name to block, for example malicious.example.com or malicious.example.com/path. Up to 1024 characters; no spaces, quotes, commas or other delimiters."
 consts:
-  protected_domains: __install__.protected-domains
+  protected_domains: |-
+    __install__.protected-domains
   require_security_category: __install__.require-security-alert-category
   # Zscaler control and API domains: blocking them can lock administrators out of the service.
   builtin_protected_domains: "zscaler.net,zscalerone.net,zscalertwo.net,zscalerthree.net,zscloud.net,zsapi.net,zslogin.net,zsloginbeta.net"
@@ -160,12 +161,12 @@ steps:
       protected_bad: |-
         {%- assign parts = variables.protected_list | split: ',!' -%}
         {%- if parts.size > 1 -%}{{- parts[1] | split: ',' | first -}}{%- endif -%}
-  - # A protected domain (the built-in Zscaler domains and the cleaned install
-    # list), any subdomain of one and any parent domain of one is never blocked: a
-    # denylist entry also covers its subdomains. Result yes = the host is a
-    # protected domain or a subdomain of one; parent = the host is a parent domain
-    # of a protected domain (dot boundary on both sides, so evilcorp.example.com
-    # is neither).
+  - # A protected domain (the built-in Zscaler domains and the cleaned
+    # protected_domains const), any subdomain of one and any parent domain of one
+    # is never blocked: a denylist entry also covers its subdomains. Result yes =
+    # the host is a protected domain or a subdomain of one; parent = the host is a
+    # parent domain of a protected domain (dot boundary on both sides, so
+    # evilcorp.example.com is neither).
     name: check_protected
     type: data.set
     with:
@@ -196,7 +197,7 @@ steps:
     type: workflow.fail
     if: "${{ variables.protected_bad != '' }}"
     with:
-      message: "The install setting for protected domains has an entry that is not a domain name ({{ variables.protected_bad }}). Use plain domain names such as corp.example.com, separated by commas, and install again. Nothing was changed."
+      message: "The protected_domains const of this workflow has an entry that is not a domain name ({{ variables.protected_bad }}). Edit the protected_domains const of this workflow to plain domain names such as corp.example.com, separated by commas, then run it again. Nothing was changed."
   - name: fail_on_protected_domain
     type: workflow.fail
     if: "${{ variables.protected == 'yes' }}"
@@ -279,7 +280,7 @@ steps:
         type: workflow.fail
         if: "${{ variables.category_check == 'missing' }}"
         with:
-          message: "Zscaler reports no security alert category for this URL and the install setting requires one. Nothing was changed."
+          message: "Zscaler reports no security alert category for this URL and the require_security_category const of this workflow is set to yes. Nothing was changed. To let analysts decide without a category, edit the require_security_category const of this workflow to no."
       - name: ask_approval
         type: waitForApproval
         timeout: "4h"
@@ -296,8 +297,8 @@ steps:
             {% if variables.security_alert_categories == '' %}Zscaler reports no security alert category for this URL. Check it before approving.{% endif %}
 
             If you approve, the URL is added to the organisation-wide Zscaler denylist and the pending configuration is activated. Every user behind the gateway then loses access to it, to the pages it covers and to all its subdomains, until the entry is removed.
-            Right after your approval the activation status is read again; if Zscaler reports pending changes then, the run ends as failed and nothing is added. The result is reported as blocked only when Zscaler confirms the activation (status ACTIVE). If the status is still not ACTIVE after a short wait, the run ends as failed with a message that the entry is saved but not enforced yet.
-            {% if variables.pending_changes == 'yes' %}Zscaler already has other pending configuration changes (status {{ variables.activation_before }}). This workflow never publishes them: if they are still pending when you approve, the run stops before the URL is added.{% endif %}
+            Right after your approval the activation status is read again; if Zscaler reports pending changes then, the run ends as failed and nothing is added. This check is best effort: another administrator can stage a change after that last check and before the activation, and approving then publishes it too. The result is reported as blocked only when Zscaler confirms the activation (status ACTIVE). If the status is still not ACTIVE after a short wait, the run ends as failed with a message that the entry is saved but not enforced yet.
+            {% if variables.pending_changes == 'yes' %}Zscaler already has other pending configuration changes (status {{ variables.activation_before }}). Review them first: if they are still pending when you approve, the run stops before the URL is added, but approving can publish any change staged after that last check.{% endif %}
             If you decline, nothing is changed. No further approval follows.
           approveLabel: "Block URL"
           rejectLabel: "Do not block"
