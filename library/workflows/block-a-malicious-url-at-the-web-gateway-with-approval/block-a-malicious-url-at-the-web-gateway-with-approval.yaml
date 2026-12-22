@@ -1,0 +1,503 @@
+template-metadata:
+  slug: block-a-malicious-url-at-the-web-gateway-with-approval
+  version: "1.0.0"
+  availability: ">=9.7.0"
+  name: "Block a Malicious URL at the Zscaler Gateway with Approval"
+  description: "Look up a reported URL in Zscaler Internet Access, show an analyst what Zscaler says about it and, only after approval, add it to the organisation-wide denylist (an entry also covers every subdomain), activate the change and read the denylist back to confirm. If Zscaler has not reported the activation as complete after a short wait, the run ends as failed with a message that the entry is saved but not enforced, never as blocked. Right before the change the activation status is read again: if other Zscaler configuration changes are pending, the run ends as failed and changes nothing, so it never publishes another administrator's pending changes. Protected domains are never blocked, a URL that is already blocked is left alone, and a declined request changes nothing. Requires a Zscaler Internet Access connector whose API client role can look up URLs, edit the denylist and activate changes."
+  solutions: [security]
+  categories: [response]
+  install:
+    form:
+      - name: zscaler-connector
+        label: "Zscaler Internet Access connector"
+        description: "The Zscaler Internet Access connector used to look up, block and verify the URL. Its API client needs a ZIA API role that can read URL classifications, edit the denylist and activate configuration changes."
+        inputType: connector
+        connectorType: ".zscaler"
+        required: true
+      - name: protected-domains
+        label: "Domains that must never be blocked"
+        description: "Comma-separated domain names the workflow refuses to block, together with all their subdomains, for example your company domains, identity provider and SaaS tenants. A scheme, a path, a leading dot or wildcard and a trailing dot are removed (.corp.example.com, *.corp.example.com and https://corp.example.com all protect corp.example.com). An entry that is not a domain name makes every run fail until it is corrected. The Zscaler service domains are always protected."
+        inputType: text
+        required: false
+        default: ""
+      - name: require-security-alert-category
+        label: "Require a Zscaler security alert category"
+        description: "When yes, the workflow stops before asking for approval if Zscaler reports no security alert category for the URL."
+        inputType: select
+        required: false
+        default: "no"
+        options:
+          - value: "no"
+            label: "No, the analyst decides"
+          - value: "yes"
+            label: "Yes, stop when Zscaler reports none"
+
+version: "1"
+name: "Zscaler block malicious URL with approval"
+description: "Look up a reported URL in Zscaler Internet Access, show an analyst what Zscaler says about it and, only after approval, add it to the organisation-wide denylist (an entry also covers every subdomain), activate the change and read the denylist back to confirm. If Zscaler has not reported the activation as complete after a short wait, the run ends as failed with a message that the entry is saved but not enforced, never as blocked. Right before the change the activation status is read again: if other Zscaler configuration changes are pending, the run ends as failed and changes nothing, so it never publishes another administrator's pending changes. Protected domains are never blocked, a URL that is already blocked is left alone, and a declined request changes nothing. Requires a Zscaler Internet Access connector whose API client role can look up URLs, edit the denylist and activate changes."
+tags:
+  - zscaler
+  - web-gateway
+  - denylist
+  - response
+  - hitl
+enabled: true
+settings:
+  timeout: "5h"
+triggers:
+  - type: manual
+    inputs:
+      - name: url
+        type: string
+        required: true
+        description: "The URL or host name to block, for example malicious.example.com or malicious.example.com/path. Up to 1024 characters; no spaces, quotes, commas or other delimiters."
+consts:
+  protected_domains: __install__.protected-domains
+  require_security_category: __install__.require-security-alert-category
+  # Zscaler control and API domains: blocking them can lock administrators out of the service.
+  builtin_protected_domains: "zscaler.net,zscalerone.net,zscalertwo.net,zscalerthree.net,zscloud.net,zsapi.net,zslogin.net,zsloginbeta.net"
+  # Waits before the first, second and third re-read of the activation status (total 60 s). Raise them if Zscaler is slow to activate.
+  wait_activation_1: "10s"
+  wait_activation_2: "20s"
+  wait_activation_3: "30s"
+steps:
+  - # Initialise every variable the final report reads: a run that stops early
+    # still has a defined outcome.
+    name: init_state
+    type: data.set
+    with:
+      outcome: pending
+      activation_status: not_run
+      listed_after: not_checked
+      classifications: ""
+      security_alert_categories: ""
+      message: ""
+  - name: read_input
+    type: data.set
+    with:
+      url_raw: "{{ inputs.url | default: '' | strip }}"
+  - # Drop the scheme and the fragment, lower-case the host and remove trailing
+    # root dots from it (zscaler.net. is zscaler.net). The port, path and query
+    # keep their case.
+    name: normalise_url
+    type: data.set
+    with:
+      url: |-
+        {%- assign u = variables.url_raw | split: '#' | first | strip -%}
+        {%- if u != '' -%}
+        {%- assign h8 = u | slice: 0, 8 | downcase -%}
+        {%- assign h7 = u | slice: 0, 7 | downcase -%}
+        {%- if h8 == 'https://' -%}{%- assign u = u | slice: 8, 2000 -%}{%- elsif h7 == 'http://' -%}{%- assign u = u | slice: 7, 2000 -%}{%- endif -%}
+        {%- assign hostpart = u | split: '/' | first -%}
+        {%- assign h = hostpart | split: '?' | first | split: ':' | first | default: '' -%}
+        {%- assign rest = u | remove_first: h -%}
+        {%- assign h = h | downcase -%}
+        {%- for i in (1..10) -%}
+        {%- assign last = h | slice: -1 -%}
+        {%- if last == '.' -%}{%- assign n = h | size | minus: 1 -%}{%- assign h = h | slice: 0, n -%}{%- endif -%}
+        {%- endfor -%}
+        {{- h }}{{ rest -}}
+        {%- endif -%}
+  - name: derive_host
+    type: data.set
+    with:
+      url_host: "{{- variables.url | split: '/' | first | split: '?' | first | split: ':' | first -}}"
+  - # Backslash, tab, newline and every other control character are found on the
+    # URL-encoded text (%5C, %00 to %1F, %7F), which does not depend on how a
+    # backslash is written in a Liquid string.
+    name: validate_url
+    type: data.set
+    with:
+      url_state: |-
+        {%- assign u = variables.url -%}
+        {%- assign n = u | size -%}
+        {%- assign enc = u | url_encode -%}
+        {%- assign hlast = variables.url_host | slice: -1 -%}
+        {%- assign hfirst = variables.url_host | slice: 0, 1 -%}
+        {%- if n == 0 -%}empty
+        {%- elsif n > 1024 -%}too_long
+        {%- elsif enc contains '%5C' or enc contains '%0' or enc contains '%1' or enc contains '%7F' -%}bad_characters
+        {%- elsif u contains ' ' or u contains '"' or u contains "'" or u contains '`' or u contains '<' or u contains '>' or u contains ',' or u contains ';' or u contains '|' or u contains '{' or u contains '}' or u contains '@' or u contains '..' or hlast == '.' -%}bad_characters
+        {%- elsif variables.url_host contains '%' -%}percent_in_host
+        {%- elsif hfirst == '.' or variables.url_host contains '*' -%}bad_host
+        {%- elsif variables.url_host contains '.' -%}ok
+        {%- else -%}no_dot
+        {%- endif -%}
+  - # Turn the built-in entries and the operator's entries into one clean list:
+    # lower case, scheme, path, port, leading dots and wildcards and trailing dots
+    # removed. An entry that is not a domain name keeps a ! marker and stops the
+    # run.
+    name: normalise_protected
+    type: data.set
+    with:
+      protected_list: |-
+        {%- assign out = ',' -%}
+        {%- assign raw = consts.builtin_protected_domains | append: ',' | append: consts.protected_domains | downcase | replace: ';', ',' | replace: ' ', ',' -%}
+        {%- assign items = raw | split: ',' -%}
+        {%- for item in items -%}
+        {%- assign p = item | split: '://' | last | split: '/' | first | split: '?' | first | split: ':' | first | default: '' -%}
+        {%- for j in (1..5) -%}
+        {%- assign c0 = p | slice: 0, 1 -%}
+        {%- if c0 == '*' or c0 == '.' -%}{%- assign p = p | slice: 1, 1000 -%}{%- endif -%}
+        {%- endfor -%}
+        {%- for j in (1..10) -%}
+        {%- assign c1 = p | slice: -1 -%}
+        {%- if c1 == '.' -%}{%- assign m = p | size | minus: 1 -%}{%- assign p = p | slice: 0, m -%}{%- endif -%}
+        {%- endfor -%}
+        {%- if p != '' -%}
+        {%- assign enc = p | url_encode -%}
+        {%- assign bad = 'no' -%}
+        {%- if enc != p or p contains '*' or p contains '!' or p contains '~' or p contains "'" or p contains '(' or p contains ')' or p contains '..' -%}{%- assign bad = 'yes' -%}{%- endif -%}
+        {%- unless p contains '.' -%}{%- assign bad = 'yes' -%}{%- endunless -%}
+        {%- if bad == 'yes' -%}{%- assign out = out | append: '!' -%}{%- endif -%}
+        {%- assign out = out | append: p | append: ',' -%}
+        {%- endif -%}
+        {%- endfor -%}
+        {{- out -}}
+  - name: validate_protected
+    type: data.set
+    with:
+      protected_bad: |-
+        {%- assign parts = variables.protected_list | split: ',!' -%}
+        {%- if parts.size > 1 -%}{{- parts[1] | split: ',' | first -}}{%- endif -%}
+  - # A protected domain (the built-in Zscaler domains and the cleaned install
+    # list), any subdomain of one and any parent domain of one is never blocked: a
+    # denylist entry also covers its subdomains. Result yes = the host is a
+    # protected domain or a subdomain of one; parent = the host is a parent domain
+    # of a protected domain (dot boundary on both sides, so evilcorp.example.com
+    # is neither).
+    name: check_protected
+    type: data.set
+    with:
+      protected: |-
+        {%- assign result = 'no' -%}
+        {%- assign host = variables.url_host -%}
+        {%- assign hd = '.' | append: host -%}
+        {%- assign hl = hd | size -%}
+        {%- assign items = variables.protected_list | split: ',' -%}
+        {%- for p in items -%}
+        {%- assign f = p | slice: 0, 1 -%}
+        {%- if p != '' and f != '!' -%}
+        {%- assign dotp = '.' | append: p -%}
+        {%- assign dl = dotp | size -%}
+        {%- assign start = host | size | minus: dl -%}
+        {%- if host == p -%}{%- assign result = 'yes' -%}{%- elsif start >= 0 -%}{%- assign tail = host | slice: start, dl -%}{%- if tail == dotp -%}{%- assign result = 'yes' -%}{%- endif -%}{%- endif -%}
+        {%- assign ps = p | size | minus: hl -%}
+        {%- if result == 'no' and ps >= 0 -%}{%- assign ptail = p | slice: ps, hl -%}{%- if ptail == hd -%}{%- assign result = 'parent' -%}{%- endif -%}{%- endif -%}
+        {%- endif -%}
+        {%- endfor -%}
+        {{- result -}}
+  - name: fail_on_invalid_url
+    type: workflow.fail
+    if: "${{ variables.url_state != 'ok' }}"
+    with:
+      message: "The URL was rejected ({{ variables.url_state }}): give one host name or URL without spaces, quotes, commas or other delimiters, up to 1024 characters. Percent-encoding, a leading dot and a wildcard in the host name are not accepted."
+  - name: fail_on_bad_protected_entry
+    type: workflow.fail
+    if: "${{ variables.protected_bad != '' }}"
+    with:
+      message: "The install setting for protected domains has an entry that is not a domain name ({{ variables.protected_bad }}). Use plain domain names such as corp.example.com, separated by commas, and install again. Nothing was changed."
+  - name: fail_on_protected_domain
+    type: workflow.fail
+    if: "${{ variables.protected == 'yes' }}"
+    with:
+      message: "The host is on the protected list and is never blocked by this workflow."
+  - name: fail_on_protected_parent
+    type: workflow.fail
+    if: "${{ variables.protected == 'parent' }}"
+    with:
+      message: "The host is a parent domain of a protected domain. A Zscaler denylist entry also covers every subdomain, so blocking it would block the protected domain too. This workflow never blocks it."
+  - # Spellings that count as the same denylist entry: the URL as normalised, and
+    # the same with a trailing slash added or removed. Matching ignores case.
+    name: derive_match_keys
+    type: data.set
+    with:
+      match_key_1: "{{ ',' | append: variables.url | downcase | append: ',' }}"
+      match_key_2: |-
+        {%- assign a = variables.url | downcase -%}
+        {%- assign l = a | slice: -1 -%}
+        {%- if l == '/' -%}{%- assign n = a | size | minus: 1 -%}{%- assign b = a | slice: 0, n -%}{%- else -%}{%- assign b = a | append: '/' -%}{%- endif -%}
+        {{- ',' }}{{ b }}{{ ',' -}}
+  - # Evidence before any change: what Zscaler says about the URL.
+    name: classify_url
+    type: zscaler.lookupUrlClassification
+    connector-id: __install__.zscaler-connector
+    with:
+      urls:
+        - "{{ variables.url }}"
+    on-failure:
+      retry:
+        max-attempts: 2
+        delay: "3s"
+  - name: read_denylist_before
+    type: zscaler.getDenylist
+    connector-id: __install__.zscaler-connector
+    on-failure:
+      retry:
+        max-attempts: 2
+        delay: "3s"
+  - # A status other than ACTIVE means other pending changes exist that activation
+    # will publish.
+    name: read_activation_before
+    type: zscaler.getActivationStatus
+    connector-id: __install__.zscaler-connector
+    on-failure:
+      retry:
+        max-attempts: 2
+        delay: "3s"
+  - name: summarise_before
+    type: data.set
+    with:
+      classifications: "{{ steps.classify_url.output[0].urlClassifications | join: ', ' }}"
+      security_alert_categories: "{{ steps.classify_url.output[0].urlClassificationsWithSecurityAlert | join: ', ' }}"
+      already_listed: "{% assign hay = steps.read_denylist_before.output.blacklistUrls | join: ',' | downcase | prepend: ',' | append: ',' %}{% if hay contains variables.match_key_1 or hay contains variables.match_key_2 %}yes{% else %}no{% endif %}"
+      activation_before: "{{ steps.read_activation_before.output.status | default: 'unknown' }}"
+      pending_changes: "{% if steps.read_activation_before.output.status == 'ACTIVE' %}no{% else %}yes{% endif %}"
+  - # Computed here so the later condition is one plain comparison.
+    name: derive_category_check
+    type: data.set
+    with:
+      category_check: "{% if consts.require_security_category == 'yes' and variables.security_alert_categories == '' %}missing{% else %}ok{% endif %}"
+  - name: already_listed_gate
+    type: if
+    condition: "${{ variables.already_listed == 'yes' }}"
+    steps:
+      - name: fail_if_listed_not_enforced
+        type: workflow.fail
+        if: "${{ variables.pending_changes == 'yes' }}"
+        with:
+          message: "The URL is already on the Zscaler denylist, but Zscaler reports pending configuration changes (status {{ variables.activation_before }}), so the entry may be staged and not enforced, for example after an earlier run whose activation failed. Nothing was changed. Review the pending changes in Zscaler, activate them or remove the entry, then run again."
+      - # Idempotent re-run: the URL is already denied, so nothing is asked and
+        # nothing is changed.
+        name: set_outcome_already_blocked
+        type: data.set
+        with:
+          outcome: already_blocked
+          message: "The URL is already on the Zscaler denylist and the change is active. Nothing was changed."
+    else:
+      - name: fail_if_not_flagged
+        type: workflow.fail
+        if: "${{ variables.category_check == 'missing' }}"
+        with:
+          message: "Zscaler reports no security alert category for this URL and the install setting requires one. Nothing was changed."
+      - name: ask_approval
+        type: waitForApproval
+        timeout: "4h"
+        with:
+          message: |-
+            Block this URL at the Zscaler gateway?
+
+            ~~~text
+            {{ variables.url }}
+            ~~~
+
+            Zscaler classification: {{ variables.classifications | default: 'none reported' }}
+            Security alert categories: {{ variables.security_alert_categories | default: 'none' }}
+            {% if variables.security_alert_categories == '' %}Zscaler reports no security alert category for this URL. Check it before approving.{% endif %}
+
+            If you approve, the URL is added to the organisation-wide Zscaler denylist and the pending configuration is activated. Every user behind the gateway then loses access to it, to the pages it covers and to all its subdomains, until the entry is removed.
+            Right after your approval the activation status is read again; if Zscaler reports pending changes then, the run ends as failed and nothing is added. The result is reported as blocked only when Zscaler confirms the activation (status ACTIVE). If the status is still not ACTIVE after a short wait, the run ends as failed with a message that the entry is saved but not enforced yet.
+            {% if variables.pending_changes == 'yes' %}Zscaler already has other pending configuration changes (status {{ variables.activation_before }}). This workflow never publishes them: if they are still pending when you approve, the run stops before the URL is added.{% endif %}
+            If you decline, nothing is changed. No further approval follows.
+          approveLabel: "Block URL"
+          rejectLabel: "Do not block"
+      - name: approval_given
+        type: if
+        condition: "${{ steps.ask_approval.output.response.approved == true }}"
+        steps:
+          - # Re-validate after the wait: another analyst may have blocked it meanwhile.
+            name: read_denylist_recheck
+            type: zscaler.getDenylist
+            connector-id: __install__.zscaler-connector
+            on-failure:
+              retry:
+                max-attempts: 2
+                delay: "3s"
+          - name: set_still_absent
+            type: data.set
+            with:
+              still_absent: "{% assign hay = steps.read_denylist_recheck.output.blacklistUrls | join: ',' | downcase | prepend: ',' | append: ',' %}{% if hay contains variables.match_key_1 or hay contains variables.match_key_2 %}no{% else %}yes{% endif %}"
+          - name: still_absent_gate
+            type: if
+            condition: "${{ variables.still_absent == 'yes' }}"
+            steps:
+              - # Read the activation status again after the approval wait and before any
+                # change: another administrator may have left changes pending meanwhile, and
+                # activation would publish them.
+                name: read_activation_pre_block
+                type: zscaler.getActivationStatus
+                connector-id: __install__.zscaler-connector
+                on-failure:
+                  retry:
+                    max-attempts: 2
+                    delay: "3s"
+              - name: set_pending_pre_block
+                type: data.set
+                with:
+                  pending_pre_block: "{% if steps.read_activation_pre_block.output.status == 'ACTIVE' %}no{% else %}yes{% endif %}"
+                  activation_pre_block: "{{ steps.read_activation_pre_block.output.status | default: 'unknown' }}"
+              - name: fail_if_pending_appeared
+                type: workflow.fail
+                if: "${{ variables.pending_pre_block == 'yes' }}"
+                with:
+                  message: "Zscaler reports pending configuration changes (status {{ variables.activation_pre_block }}) right before the change. Activating would publish them, so the URL was not added and nothing was changed. Review the pending changes in Zscaler, activate or discard them, then run again."
+              - # State change: no workflow retry; adding an existing entry is harmless on a
+                # manual re-run.
+                name: block_url
+                type: zscaler.blockUrl
+                connector-id: __install__.zscaler-connector
+                with:
+                  urls:
+                    - "{{ variables.url }}"
+                on-failure:
+                  continue: false
+              - # Continue on failure so the next step can report a staged but not activated
+                # change.
+                name: activate_changes
+                type: zscaler.activateChanges
+                connector-id: __install__.zscaler-connector
+                on-failure:
+                  continue: true
+              - name: set_activation_state
+                type: data.set
+                with:
+                  activation_state: "{% if steps.activate_changes.error == nil %}ok{% else %}failed{% endif %}"
+                  activation_status: "{{ steps.activate_changes.output.status | default: 'unknown' }}"
+              - name: fail_if_activation_failed
+                type: workflow.fail
+                if: "${{ variables.activation_state == 'failed' }}"
+                with:
+                  message: "The URL was added to the Zscaler denylist but activation failed ({{ steps.activate_changes.error.message | default: 'no error detail' | truncate: 300 }}), so the change is staged and not enforced. Activate the pending changes in Zscaler or remove the entry."
+              - # The status returned by activateChanges is checked: anything other than
+                # ACTIVE (PENDING, INPROGRESS or unknown) is read again, at most three times
+                # with a growing wait, before the result is decided.
+                name: reread_activation_1
+                type: if
+                condition: "${{ variables.activation_status != 'ACTIVE' }}"
+                steps:
+                  - name: wait_activation_1
+                    type: wait
+                    with:
+                      duration: "{{ consts.wait_activation_1 }}"
+                  - name: read_activation_after_1
+                    type: zscaler.getActivationStatus
+                    connector-id: __install__.zscaler-connector
+                    on-failure:
+                      retry:
+                        max-attempts: 2
+                        delay: "3s"
+                  - name: set_activation_status_1
+                    type: data.set
+                    with:
+                      activation_status: "{{ steps.read_activation_after_1.output.status | default: 'unknown' }}"
+              - name: reread_activation_2
+                type: if
+                condition: "${{ variables.activation_status != 'ACTIVE' }}"
+                steps:
+                  - name: wait_activation_2
+                    type: wait
+                    with:
+                      duration: "{{ consts.wait_activation_2 }}"
+                  - name: read_activation_after_2
+                    type: zscaler.getActivationStatus
+                    connector-id: __install__.zscaler-connector
+                    on-failure:
+                      retry:
+                        max-attempts: 2
+                        delay: "3s"
+                  - name: set_activation_status_2
+                    type: data.set
+                    with:
+                      activation_status: "{{ steps.read_activation_after_2.output.status | default: 'unknown' }}"
+              - name: reread_activation_3
+                type: if
+                condition: "${{ variables.activation_status != 'ACTIVE' }}"
+                steps:
+                  - name: wait_activation_3
+                    type: wait
+                    with:
+                      duration: "{{ consts.wait_activation_3 }}"
+                  - name: read_activation_after_3
+                    type: zscaler.getActivationStatus
+                    connector-id: __install__.zscaler-connector
+                    on-failure:
+                      retry:
+                        max-attempts: 2
+                        delay: "3s"
+                  - name: set_activation_status_3
+                    type: data.set
+                    with:
+                      activation_status: "{{ steps.read_activation_after_3.output.status | default: 'unknown' }}"
+              - # Verify by reading the denylist back.
+                name: read_denylist_after
+                type: zscaler.getDenylist
+                connector-id: __install__.zscaler-connector
+                on-failure:
+                  retry:
+                    max-attempts: 2
+                    delay: "3s"
+              - name: set_listed_after
+                type: data.set
+                with:
+                  listed_after: "{% assign hay = steps.read_denylist_after.output.blacklistUrls | join: ',' | downcase | prepend: ',' | append: ',' %}{% if hay contains variables.match_key_1 or hay contains variables.match_key_2 %}yes{% else %}no{% endif %}"
+              - name: fail_if_not_listed
+                type: workflow.fail
+                if: "${{ variables.listed_after != 'yes' }}"
+                with:
+                  message: "The URL is not on the Zscaler denylist after activation. The change was not confirmed."
+              - name: fail_if_not_enforced
+                type: workflow.fail
+                if: "${{ variables.activation_status != 'ACTIVE' }}"
+                with:
+                  message: "The URL was added to the Zscaler denylist, but Zscaler still reports activation status {{ variables.activation_status }} after re-reading it, so the change is saved and not enforced yet. This run ends as failed so it is not read as a block. Check the activation status in Zscaler: the block is enforced once it is ACTIVE; or remove the entry."
+              - # Reached only when Zscaler confirms the activation (status ACTIVE).
+                name: set_outcome_blocked
+                type: data.set
+                with:
+                  outcome: blocked
+                  message: "The URL is on the Zscaler denylist and the activation status is ACTIVE: the block is enforced."
+            else:
+              - # Another analyst added the entry during the wait: check that their change is
+                # enforced before reporting it as blocked.
+                name: read_activation_recheck
+                type: zscaler.getActivationStatus
+                connector-id: __install__.zscaler-connector
+                on-failure:
+                  retry:
+                    max-attempts: 2
+                    delay: "3s"
+              - name: set_pending_recheck
+                type: data.set
+                with:
+                  pending_recheck: "{% if steps.read_activation_recheck.output.status == 'ACTIVE' %}no{% else %}yes{% endif %}"
+                  activation_recheck: "{{ steps.read_activation_recheck.output.status | default: 'unknown' }}"
+              - name: fail_if_listed_meanwhile_not_enforced
+                type: workflow.fail
+                if: "${{ variables.pending_recheck == 'yes' }}"
+                with:
+                  message: "The URL was added to the Zscaler denylist by someone else during the approval wait, but Zscaler reports pending configuration changes (status {{ variables.activation_recheck }}), so the entry may be staged and not enforced. Nothing was changed. Review the pending changes in Zscaler, then run again."
+              - name: set_outcome_listed_meanwhile
+                type: data.set
+                with:
+                  outcome: already_blocked
+                  message: "Someone else added the URL to the Zscaler denylist during the approval wait and the change is active. Nothing was changed by this run."
+        else:
+          - name: set_outcome_declined
+            type: data.set
+            with:
+              outcome: declined
+              message: "Declined: nothing was changed in Zscaler."
+          - name: log_declined
+            type: console
+            with:
+              message: "Block declined by the analyst: no change was made in Zscaler."
+  - name: report
+    type: workflow.output
+    with:
+      outcome: "{{ variables.outcome }}"
+      url: "{{ variables.url }}"
+      classifications: "{{ variables.classifications }}"
+      security_alert_categories: "{{ variables.security_alert_categories }}"
+      activation_status: "{{ variables.activation_status }}"
+      listed_after: "{{ variables.listed_after }}"
+      message: "{{ variables.message }}"
