@@ -1,0 +1,759 @@
+template-metadata:
+  slug: sign-out-user-google-workspace-revoke-oauth
+  version: "1.0.0"
+  availability: ">=9.7.0"
+  name: "Sign a suspicious user out of Google Workspace and revoke OAuth access"
+  description: "From a security alert or a user e-mail address, read the Google Workspace user and the OAuth access they granted to applications, and save the OAuth client IDs and granted scopes as comments on the alert case (a case is created when there is none). Then ask an analyst to approve. Only after approval, sign the user out of all web and device sessions, revoke each OAuth authorization and read the list again to confirm none are left. A declined or unanswered request changes nothing in Google Workspace and keeps the recorded evidence. An application added while the request waits is not revoked; one that gains scopes is revoked with the approved ones once its new scopes are saved in the case. Either is recorded in the case and the run then ends failed. If the user or the authorizations cannot be read again after approval, only the sign-out is sent and the run ends failed. The account is not suspended or deleted, and passwords, app passwords and backup codes are not changed. Administrator accounts are refused unless the install setting allows them. Requires a Google Workspace Admin connector authorized by an administrator who can read users and manage their security settings, and permission to write Security cases."
+  solutions: [security]
+  categories: [response]
+  install:
+    form:
+      - name: google-workspace-connector
+        label: "Google Workspace Admin connector"
+        description: "Connector used to read the user, sign them out and revoke OAuth access"
+        inputType: connector
+        connectorType: ".google_workspace_admin"
+        required: true
+      - name: admin-accounts
+        label: "Administrator accounts"
+        description: "What to do when the user is a super or delegated administrator. Refusing still records the OAuth evidence."
+        inputType: select
+        required: true
+        default: refuse
+        options:
+          - label: "Refuse to act"
+            value: refuse
+          - label: "Allow with approval"
+            value: allow
+
+version: "1"
+name: "Sign a suspicious user out of Google Workspace and revoke OAuth access"
+description: "From a security alert or a user e-mail address, read the Google Workspace user and the OAuth access they granted to applications, and save the OAuth client IDs and granted scopes as comments on the alert case (a case is created when there is none). Then ask an analyst to approve. Only after approval, sign the user out of all web and device sessions, revoke each OAuth authorization and read the list again to confirm none are left. A declined or unanswered request changes nothing in Google Workspace and keeps the recorded evidence. An application added while the request waits is not revoked; one that gains scopes is revoked with the approved ones once its new scopes are saved in the case. Either is recorded in the case and the run then ends failed. If the user or the authorizations cannot be read again after approval, only the sign-out is sent and the run ends failed. The account is not suspended or deleted, and passwords, app passwords and backup codes are not changed. Administrator accounts are refused unless the install setting allows them. Requires a Google Workspace Admin connector authorized by an administrator who can read users and manage their security settings, and permission to write Security cases."
+tags:
+  - google-workspace
+  - identity
+  - oauth
+  - account-containment
+  - hitl
+enabled: true
+settings:
+  timeout: "6h"
+triggers:
+  - type: manual
+    inputs:
+      - name: user_email
+        type: string
+        required: false
+        default: ""
+        description: "E-mail address of the suspicious Google Workspace user (manual runs; an alert run uses user.email from the alerts)"
+      - name: case_id
+        type: string
+        required: false
+        default: ""
+        description: "Optional existing Security case for the evidence; empty uses the alert case or creates one"
+  - type: alert
+consts:
+  admin_accounts: __install__.admin-accounts
+  verify_wait_1: "5s"
+  verify_wait_2: "30s"
+steps:
+  - # Initialise every variable the final report reads, so a run that stops early
+    # or is declined still has a defined outcome.
+    name: init_state
+    type: data.set
+    with:
+      outcome: pending
+      case_id: ""
+      user_id: ""
+      user_email: ""
+      grant_count: 0
+      sign_out_state: not_run
+      remaining_state: not_checked
+      grants_left: ""
+      revoke_errors: ""
+      target_check: not_run
+      revoke_ids: ""
+      new_ids: ""
+      wider_ids: ""
+      narrowed_ids: ""
+      held_ids: ""
+      changed_ids: ""
+      held_note: ""
+      reread_state: not_run
+      wider_record: ok
+  - name: read_input
+    type: data.set
+    with:
+      alert_count: "{{ event.alerts | size | default: 0 }}"
+      manual_user: "{{ inputs.user_email | default: '' | strip | downcase }}"
+      case_id: "{{ inputs.case_id | default: '' | strip }}"
+      alert_id: "{{ event.alerts[0]._id | default: '' }}"
+  - # Every distinct e-mail address in user.email (or user.name) of all alerts in
+    # the batch. An alert with none adds a ! marker.
+    name: collect_alert_users
+    type: data.set
+    with:
+      alert_users: |-
+        {%- assign found = ',' -%}
+        {%- for a in event.alerts -%}
+        {%- assign usable = 'no' -%}
+        {%- assign emails = a.user.email | default: a['user.email'] | join: ',' | downcase | split: ',' -%}
+        {%- for raw in emails -%}
+        {%- assign v = raw | strip -%}
+        {%- if v contains '@' -%}
+        {%- assign usable = 'yes' -%}
+        {%- assign unit = ',' | append: v | append: ',' -%}
+        {%- unless found contains unit -%}{%- assign found = found | append: v | append: ',' -%}{%- endunless -%}
+        {%- endif -%}
+        {%- endfor -%}
+        {%- if usable == 'no' -%}
+        {%- assign names = a.user.name | default: a['user.name'] | join: ',' | downcase | split: ',' -%}
+        {%- for raw in names -%}
+        {%- assign v = raw | strip -%}
+        {%- if v contains '@' -%}
+        {%- assign usable = 'yes' -%}
+        {%- assign unit = ',' | append: v | append: ',' -%}
+        {%- unless found contains unit -%}{%- assign found = found | append: v | append: ',' -%}{%- endunless -%}
+        {%- endif -%}
+        {%- endfor -%}
+        {%- endif -%}
+        {%- if usable == 'no' -%}{%- assign found = found | append: '!,' -%}{%- endif -%}
+        {%- endfor -%}
+        {{- found -}}
+  - name: classify_user_source
+    type: data.set
+    with:
+      user_source: |-
+        {%- assign count = variables.alert_count | append: '' -%}
+        {%- assign items = variables.alert_users | split: ',' -%}
+        {%- if count == '0' -%}manual
+        {%- elsif variables.alert_users contains ',!,' -%}alert_without_user
+        {%- elsif items.size == 2 -%}from_alert
+        {%- else -%}several
+        {%- endif -%}
+  - # An alert run uses the address in the alerts, a manual run uses the input.
+    name: select_target_user
+    type: data.set
+    with:
+      target_user: |-
+        {%- if variables.user_source == 'manual' -%}{{- variables.manual_user -}}
+        {%- elsif variables.user_source == 'from_alert' -%}{%- assign items = variables.alert_users | split: ',' -%}{{- items[1] -}}
+        {%- endif -%}
+  - name: fail_on_ambiguous_alert
+    type: workflow.fail
+    if: "${{ variables.user_source == 'several' or variables.user_source == 'alert_without_user' }}"
+    with:
+      message: "The alerts do not name exactly one user address (found: {{ variables.alert_users }}; a ! means an alert without one). Nothing was changed. Run the workflow by hand with the user_email input."
+  - name: fail_on_input_mismatch
+    type: workflow.fail
+    if: "${{ variables.user_source == 'from_alert' and variables.manual_user != '' and variables.manual_user != variables.target_user }}"
+    with:
+      message: "The user_email input ({{ variables.manual_user }}) differs from the address in the alerts ({{ variables.target_user }}). Nothing was changed. Leave the input empty for an alert run, or run the workflow by hand."
+  - name: validate_user
+    type: data.set
+    with:
+      user_state: |-
+        {%- assign u = variables.target_user -%}
+        {%- assign parts = u | split: '@' -%}
+        {%- assign length = u | size -%}
+        {%- assign allowed = "abcdefghijklmnopqrstuvwxyz0123456789._+-'@" -%}
+        {%- assign state = 'ok' -%}
+        {%- if u == '' -%}{%- assign state = 'empty' -%}
+        {%- elsif length > 254 or parts.size != 2 or parts[0] == '' -%}{%- assign state = 'not_an_email' -%}
+        {%- else -%}
+        {%- assign domain = parts[1] | default: '' -%}
+        {%- unless domain contains '.' -%}{%- assign state = 'not_an_email' -%}{%- endunless -%}
+        {%- assign chars = u | split: '' -%}
+        {%- for ch in chars -%}{%- unless allowed contains ch -%}{%- assign state = 'not_an_email' -%}{%- endunless -%}{%- endfor -%}
+        {%- endif -%}
+        {{- state -}}
+  - name: fail_on_invalid_user
+    type: workflow.fail
+    if: "${{ variables.user_state != 'ok' }}"
+    with:
+      message: "No usable user e-mail address ({{ variables.user_state }}). Give one address such as jane@example.com in the user_email input, or run the workflow from an alert that has user.email. Nothing was changed."
+  - # The user record is read before any change.
+    name: read_user
+    type: google_workspace_admin.getUser
+    connector-id: __install__.google-workspace-connector
+    with:
+      userKey: "{{ variables.target_user }}"
+    on-failure:
+      retry:
+        max-attempts: 2
+        delay: "3s"
+  - name: summarise_user
+    type: data.set
+    with:
+      user_id: "{{ steps.read_user.output.id | default: '' }}"
+      user_email: "{{ steps.read_user.output.primaryEmail | default: '' }}"
+      account_admin: "{% if steps.read_user.output.isAdmin == false and steps.read_user.output.isDelegatedAdmin == false %}no{% else %}yes{% endif %}"
+      account_suspended: "{% if steps.read_user.output.suspended == true %}yes{% else %}no{% endif %}"
+  - name: fail_if_user_unresolved
+    type: workflow.fail
+    if: "${{ variables.user_id == '' }}"
+    with:
+      message: "Google Workspace returned no user ID for {{ variables.target_user }}. Nothing was changed."
+  - # The OAuth authorizations as they are before any change.
+    name: list_grants
+    type: google_workspace_admin.listUserTokens
+    connector-id: __install__.google-workspace-connector
+    with:
+      userKey: "{{ variables.user_id }}"
+    on-failure:
+      retry:
+        max-attempts: 2
+        delay: "3s"
+  - name: summarise_grants
+    type: data.set
+    with:
+      grant_count: "{{ steps.list_grants.output.items | size }}"
+      evidence_pages: |-
+        {%- assign pieces = '' -%}
+        {%- for g in steps.list_grants.output.items -%}
+        {%- assign gi = forloop.index0 -%}
+        {%- assign n = g.scopes | size -%}
+        {%- if n == 0 -%}{%- assign pieces = pieces | append: gi | append: ':0 ' -%}
+        {%- else -%}
+        {%- for sc in g.scopes -%}
+        {%- assign m = forloop.index0 | modulo: 100 -%}
+        {%- if m == 0 -%}{%- assign pieces = pieces | append: gi | append: ':' | append: forloop.index0 | append: ' ' -%}{%- endif -%}
+        {%- endfor -%}
+        {%- endif -%}
+        {%- endfor -%}
+        {%- assign list = pieces | split: ' ' -%}
+        {%- if list.size == 0 -%}none
+        {%- else -%}
+        {%- assign used = 0 -%}
+        {%- assign count = 0 -%}
+        {%- for p in list -%}
+        {%- assign part = p | split: ':' -%}
+        {%- assign gi = part[0] | plus: 0 -%}
+        {%- assign off = part[1] | plus: 0 -%}
+        {%- assign g = steps.list_grants.output.items[gi] -%}
+        {%- assign name_size = g.displayText | default: '' | truncate: 200 | json | size -%}
+        {%- assign size = g.scopes | slice: off, 100 | json | size | plus: name_size | plus: 300 -%}
+        {%- assign total = used | plus: size -%}
+        {%- assign full = 'no' -%}
+        {%- if count == 10 or total > 24000 -%}{%- assign full = 'yes' -%}{%- endif -%}
+        {%- if full == 'yes' and count > 0 -%};{%- assign used = 0 -%}{%- assign count = 0 -%}{%- endif -%}
+        {{- p }}{{ ' ' -}}
+        {%- assign used = used | plus: size -%}
+        {%- assign count = count | plus: 1 -%}
+        {%- endfor -%}
+        {%- endif -%}
+      grant_limit: "{% assign n = steps.list_grants.output.items | size %}{% if n > 100 %}exceeded{% else %}ok{% endif %}"
+  - name: fail_if_too_many_grants
+    type: workflow.fail
+    if: "${{ variables.grant_limit != 'ok' }}"
+    with:
+      message: "The user has {{ variables.grant_count }} OAuth authorizations, more than the 100 this workflow handles in one run. Nothing was changed. Handle the account in the Google Admin console."
+  - name: look_for_alert_case
+    type: if
+    condition: "${{ variables.case_id == '' and variables.alert_id != '' }}"
+    steps:
+      - name: find_alert_case
+        type: cases.getCasesByAlertId
+        with:
+          alert_id: "{{ variables.alert_id }}"
+          owner: securitySolution
+        on-failure:
+          retry:
+            max-attempts: 2
+            delay: "3s"
+      - # Evidence goes to an open or in-progress case of the alert; a closed one is
+        # not used.
+        name: set_alert_case
+        type: data.set
+        with:
+          case_id: |-
+            {%- assign picked = '' -%}
+            {%- for k in steps.find_alert_case.output.cases -%}
+            {%- if picked == '' and k.status != 'closed' -%}{%- assign picked = k.id -%}{%- endif -%}
+            {%- endfor -%}
+            {{- picked -}}
+  - name: create_case_if_none
+    type: if
+    condition: "${{ variables.case_id == '' }}"
+    steps:
+      - name: create_case
+        type: cases.createCase
+        with:
+          title: "Suspicious Google Workspace account: {{ variables.user_email | truncate: 120 }}"
+          description: "Suspicious Google Workspace account {{ variables.user_email }}. This case holds the OAuth client IDs and granted scopes that the account had before the workflow changed anything, and the result of the run.{% assign n = variables.alert_count | plus: 0 %}{% if n > 50 %} The run had {{ n }} alerts; only the first 50 are attached.{% endif %}"
+          owner: securitySolution
+          severity: high
+          tags:
+            - google-workspace
+            - oauth
+            - account-containment
+          settings:
+            syncAlerts: false
+            extractObservables: false
+      - name: set_new_case
+        type: data.set
+        with:
+          case_id: "{{ steps.create_case.output.case.id | default: '' }}"
+      - name: attach_if_alert_run
+        type: if
+        condition: "${{ variables.alert_id != '' }}"
+        steps:
+          - name: attach_alerts
+            type: foreach
+            foreach: "{{ event.alerts | slice: 0, 50 | json }}"
+            steps:
+              - # A later run on the same alert then finds this case. Alert status is not
+                # synced.
+                name: attach_alert
+                type: cases.addAlerts
+                with:
+                  case_id: "{{ variables.case_id }}"
+                  alerts:
+                    - alertId: "{{ foreach.item._id }}"
+                      index: "{{ foreach.item._index }}"
+                on-failure:
+                  continue: true
+  - name: fail_if_no_case
+    type: workflow.fail
+    if: "${{ variables.case_id == '' }}"
+    with:
+      message: "No case is available for the evidence. Nothing was changed in Google Workspace."
+  - # The client IDs and granted scopes go to the case before anything is revoked,
+    # so they stay even if the analyst declines. A failed write stops the run.
+    name: record_grants
+    type: foreach
+    foreach: "{{ variables.evidence_pages | split: ';' | json }}"
+    steps:
+      - name: record_grants_page
+        type: cases.addComment
+        with:
+          case_id: "{{ variables.case_id }}"
+          comment: |-
+            **Google Workspace OAuth authorizations before any change**
+
+            User: {{ variables.user_email }} (Google ID {{ variables.user_id }})
+            Authorizations in total: {{ variables.grant_count }}.
+            Each line is one authorization with its client ID and granted scopes; more than 100 scopes continue on further lines. No line means the user had none.
+            The result of the run is added as a later "Workflow result" comment. If there is none, check the workflow execution.
+
+            ~~~json
+            {% assign pieces = foreach.item | split: ' ' %}{% for p in pieces %}{% unless p == 'none' %}{% assign part = p | split: ':' %}{% assign gi = part[0] | plus: 0 %}{% assign off = part[1] | plus: 0 %}{% assign g = steps.list_grants.output.items[gi] %}{"clientId":{{ g.clientId | json }},"displayText":{{ g.displayText | default: '' | truncate: 200 | json }},"nativeApp":{% if g.nativeApp == true %}true{% elsif g.nativeApp == false %}false{% else %}null{% endif %},"scopes":{{ g.scopes | slice: off, 100 | json }}}
+            {% endunless %}{% endfor %}~~~
+  - name: check_account_policy
+    type: data.set
+    with:
+      admin_gate: "{% if variables.account_admin == 'yes' and consts.admin_accounts != 'allow' %}refused{% else %}ok{% endif %}"
+  - name: record_admin_refusal
+    type: if
+    condition: "${{ variables.admin_gate != 'ok' }}"
+    steps:
+      - name: record_refused_admin
+        type: cases.addComment
+        with:
+          case_id: "{{ variables.case_id }}"
+          comment: "Workflow result: refused_administrator. The install setting refuses administrator accounts. The account was not signed out and nothing was revoked."
+        on-failure:
+          continue: true
+  - name: fail_if_admin_refused
+    type: workflow.fail
+    if: "${{ variables.admin_gate != 'ok' }}"
+    with:
+      message: "{{ variables.user_email }} is an administrator account and the install setting refuses administrator accounts. Nothing was changed in Google Workspace. The authorizations are recorded in case {{ variables.case_id }}. Handle the account in the Google Admin console."
+  - # An unanswered request ends the step with an error; the run goes on only to
+    # record that and fail.
+    name: ask_approval
+    type: waitForApproval
+    timeout: "4h"
+    with:
+      message: |-
+        Sign this user out of Google Workspace and revoke their OAuth access?
+
+        - User: {{ variables.user_email }} (Google ID {{ variables.user_id }})
+        - Requested as: {{ variables.target_user }}
+        - Administrator account: {{ variables.account_admin }}
+        - Suspended: {{ variables.account_suspended }}
+        - OAuth authorizations: {{ variables.grant_count }}
+        - Evidence saved in case: {{ variables.case_id }}
+
+        ~~~json
+        {{ steps.list_grants.output.items | json: 2 }}
+        ~~~
+
+        If you approve, the user is signed out of all web and device sessions and every application listed above has its access revoked, also one that gains or loses scopes while this request waits (one that gains scopes only after its new scopes are saved in the case). Apps, scripts and integrations that use them stop working until the user grants access again. An application added while this request waits is not revoked. If an application is added or gains scopes, this is recorded in the case and the run ends failed. If the user or the authorizations cannot be read again after you approve, only the sign-out is sent, nothing is revoked and the run ends failed. If it is the user record that cannot be read, the administrator check is not repeated before that sign-out. If the user record read back is not the approved one, or the account has become an administrator, nothing is changed. Passwords, app passwords and backup codes are not changed and the account is not suspended, so the user can still sign in again. {% if variables.account_admin == 'yes' %}If this account authorized the Kibana Google Workspace connector and the connector's own application is listed above, revoking it ends the connector's access: authorizations after it in the list can stay, the run then ends failed, and you have to remove them in the Google Admin console.{% else %}If this account authorized the Kibana Google Workspace connector, revoking that application also ends the connector's access.{% endif %}
+        If you decline, or nobody answers within 4 hours, nothing is changed in Google Workspace. The evidence stays in the case.
+      approveLabel: "Sign out and revoke"
+      rejectLabel: "Do nothing"
+    on-failure:
+      continue: true
+  - name: act_if_approved
+    type: if
+    condition: "${{ steps.ask_approval.output.response.approved == true }}"
+    steps:
+      - # The approval can wait for hours: read the user and the authorizations again.
+        # A failed read does not cancel the approved sign-out.
+        name: reread_user
+        type: google_workspace_admin.getUser
+        connector-id: __install__.google-workspace-connector
+        with:
+          userKey: "{{ variables.user_id }}"
+        on-failure:
+          retry:
+            max-attempts: 2
+            delay: "3s"
+          continue: true
+      - name: reread_grants
+        type: google_workspace_admin.listUserTokens
+        connector-id: __install__.google-workspace-connector
+        with:
+          userKey: "{{ variables.user_id }}"
+        on-failure:
+          retry:
+            max-attempts: 2
+            delay: "3s"
+          continue: true
+      - # A user record that was read must be the approved one. A changed
+        # authorization list does not cancel the sign-out: only approved applications
+        # are revoked, and none when either read failed.
+        name: compare_approved
+        type: data.set
+        with:
+          target_check: |-
+            {%- if steps.reread_user.error -%}unverified
+            {%- elsif steps.reread_user.output.id != variables.user_id -%}user_changed
+            {%- elsif steps.reread_user.output.isAdmin == false and steps.reread_user.output.isDelegatedAdmin == false -%}ok
+            {%- elsif variables.account_admin == 'no' or consts.admin_accounts != 'allow' -%}now_admin
+            {%- else -%}ok
+            {%- endif -%}
+          reread_state: |-
+            {%- if steps.reread_user.error and steps.reread_grants.error -%}both_unread
+            {%- elsif steps.reread_user.error -%}user_unread
+            {%- elsif steps.reread_grants.error -%}grants_unread
+            {%- else -%}ok
+            {%- endif -%}
+          grant_states: |-
+            {%- for g in steps.reread_grants.output.items -%}
+            {%- assign state = 'new' -%}
+            {%- for a in steps.list_grants.output.items -%}
+            {%- if a.clientId == g.clientId -%}
+            {%- assign state = 'same' -%}
+            {%- if g.scopes.size < a.scopes.size -%}{%- assign state = 'narrowed' -%}{%- endif -%}
+            {%- for sc in g.scopes -%}{%- unless a.scopes contains sc -%}{%- assign state = 'wider' -%}{%- endunless -%}{%- endfor -%}
+            {%- endif -%}
+            {%- endfor -%}
+            {{- g.clientId }}|{{ state }}{{ ' ' -}}
+            {%- endfor -%}
+      - name: sort_grant_changes
+        type: data.set
+        with:
+          revoke_ids: |-
+            {%- if variables.reread_state == 'ok' -%}{%- assign all = variables.grant_states | split: ' ' -%}
+            {%- for x in all -%}
+            {%- assign p = x | split: '|' -%}
+            {%- if p[1] == 'same' or p[1] == 'narrowed' or p[1] == 'wider' -%}{{ p[0] }}{{ ' ' }}{%- endif -%}
+            {%- endfor -%}{%- endif -%}
+          new_ids: |-
+            {%- assign all = variables.grant_states | split: ' ' -%}
+            {%- for x in all -%}
+            {%- assign p = x | split: '|' -%}
+            {%- if p[1] == 'new' -%}{{ p[0] }}{{ ' ' }}{%- endif -%}
+            {%- endfor -%}
+          wider_ids: |-
+            {%- assign all = variables.grant_states | split: ' ' -%}
+            {%- for x in all -%}
+            {%- assign p = x | split: '|' -%}
+            {%- if p[1] == 'wider' -%}{{ p[0] }}{{ ' ' }}{%- endif -%}
+            {%- endfor -%}
+          narrowed_ids: |-
+            {%- assign all = variables.grant_states | split: ' ' -%}
+            {%- for x in all -%}
+            {%- assign p = x | split: '|' -%}
+            {%- if p[1] == 'narrowed' -%}{{ p[0] }}{{ ' ' }}{%- endif -%}
+            {%- endfor -%}
+          held_ids: |-
+            {%- assign all = variables.grant_states | split: ' ' -%}
+            {%- for x in all -%}
+            {%- assign p = x | split: '|' -%}
+            {%- if p[1] == 'new' -%}{{ p[0] }}{{ ' ' }}{%- endif -%}
+            {%- endfor -%}
+          changed_ids: |-
+            {%- assign all = variables.grant_states | split: ' ' -%}
+            {%- for x in all -%}
+            {%- assign p = x | split: '|' -%}
+            {%- if p[1] == 'new' or p[1] == 'narrowed' -%}{{ p[0] }}{{ ' ' }}{%- endif -%}
+            {%- endfor -%}
+      - name: record_change_refused
+        type: if
+        condition: "${{ variables.target_check != 'ok' and variables.target_check != 'unverified' }}"
+        steps:
+          - name: record_refused_change
+            type: cases.addComment
+            with:
+              case_id: "{{ variables.case_id }}"
+              comment: "Workflow result: stopped_account_changed ({{ variables.target_check }}). The account was not signed out and nothing was revoked."
+            on-failure:
+              continue: true
+      - name: fail_if_changed
+        type: workflow.fail
+        if: "${{ variables.target_check != 'ok' and variables.target_check != 'unverified' }}"
+        with:
+          message: "The account changed while the approval was waiting ({{ variables.target_check }}: {% if variables.target_check == 'now_admin' %}the account became an administrator{% else %}the user record read back is not the approved one{% endif %}). Nothing was changed in Google Workspace. Run the workflow again to record and review the current state."
+      - # State change: never retried by the workflow. A failure does not stop the
+        # revocation and fails the run at the end.
+        name: sign_out
+        type: google_workspace_admin.signOutUser
+        connector-id: __install__.google-workspace-connector
+        with:
+          userKey: "{{ variables.user_id }}"
+        on-failure:
+          continue: true
+      - name: set_sign_out_state
+        type: data.set
+        with:
+          sign_out_state: "{% if steps.sign_out.output.signedOut == true %}accepted{% else %}failed{% endif %}"
+      - # Scopes gained during the wait are saved before anything is revoked. They
+        # would be lost with the authorization.
+        name: save_widened_scopes
+        type: if
+        condition: "${{ variables.wider_ids != '' }}"
+        steps:
+          - name: page_widened_scopes
+            type: data.set
+            with:
+              wider_pages: |-
+                {%- assign wider = variables.wider_ids | split: ' ' -%}
+                {%- assign pieces = '' -%}
+                {%- for g in steps.reread_grants.output.items -%}
+                {%- assign gi = forloop.index0 -%}
+                {%- if wider contains g.clientId -%}
+                {%- assign n = g.scopes | size -%}
+                {%- if n == 0 -%}{%- assign pieces = pieces | append: gi | append: ':0 ' -%}
+                {%- else -%}
+                {%- for sc in g.scopes -%}
+                {%- assign m = forloop.index0 | modulo: 100 -%}
+                {%- if m == 0 -%}{%- assign pieces = pieces | append: gi | append: ':' | append: forloop.index0 | append: ' ' -%}{%- endif -%}
+                {%- endfor -%}
+                {%- endif -%}
+                {%- endif -%}
+                {%- endfor -%}
+                {%- assign list = pieces | split: ' ' -%}
+                {%- if list.size == 0 -%}none
+                {%- else -%}
+                {%- assign used = 0 -%}
+                {%- assign count = 0 -%}
+                {%- for p in list -%}
+                {%- assign part = p | split: ':' -%}
+                {%- assign gi = part[0] | plus: 0 -%}
+                {%- assign off = part[1] | plus: 0 -%}
+                {%- assign g = steps.reread_grants.output.items[gi] -%}
+                {%- assign name_size = g.displayText | default: '' | truncate: 200 | json | size -%}
+                {%- assign size = g.scopes | slice: off, 100 | json | size | plus: name_size | plus: 300 -%}
+                {%- assign total = used | plus: size -%}
+                {%- assign full = 'no' -%}
+                {%- if count == 10 or total > 24000 -%}{%- assign full = 'yes' -%}{%- endif -%}
+                {%- if full == 'yes' and count > 0 -%};{%- assign used = 0 -%}{%- assign count = 0 -%}{%- endif -%}
+                {{- p }}{{ ' ' -}}
+                {%- assign used = used | plus: size -%}
+                {%- assign count = count | plus: 1 -%}
+                {%- endfor -%}
+                {%- endif -%}
+          - name: record_wider
+            type: foreach
+            foreach: "{{ variables.wider_pages | split: ';' | json }}"
+            steps:
+              - name: record_wider_page
+                type: cases.addComment
+                with:
+                  case_id: "{{ variables.case_id }}"
+                  comment: |-
+                    **Current scopes of approved applications that gained scopes while the approval waited{% if variables.reread_state == 'ok' %}, saved before they are revoked{% else %}: no revocation was sent in this run{% endif %}**
+
+                    ~~~json
+                    {% assign pieces = foreach.item | split: ' ' %}{% for p in pieces %}{% unless p == 'none' %}{% assign part = p | split: ':' %}{% assign gi = part[0] | plus: 0 %}{% assign off = part[1] | plus: 0 %}{% assign g = steps.reread_grants.output.items[gi] %}{"clientId":{{ g.clientId | json }},"displayText":{{ g.displayText | default: '' | truncate: 200 | json }},"scopes":{{ g.scopes | slice: off, 100 | json }}}
+                    {% endunless %}{% endfor %}~~~
+                on-failure:
+                  continue: true
+              - name: note_wider_write
+                type: data.set
+                with:
+                  wider_record: "{% if steps.record_wider_page.output.case.id %}{{ variables.wider_record }}{% else %}failed{% endif %}"
+      - # A widened application whose current scopes could not be saved is left
+        # authorized.
+        name: apply_widened_result
+        type: data.set
+        with:
+          revoke_ids: |-
+            {%- if variables.wider_record == 'failed' -%}
+            {%- assign wider = variables.wider_ids | split: ' ' -%}
+            {%- assign all = variables.revoke_ids | split: ' ' -%}
+            {%- for c in all -%}{%- unless wider contains c -%}{{ c }}{{ ' ' }}{%- endunless -%}{%- endfor -%}
+            {%- else -%}{{ variables.revoke_ids }}
+            {%- endif -%}
+          held_ids: "{% if variables.wider_record == 'failed' %}{{ variables.new_ids }} {{ variables.wider_ids }}{% else %}{{ variables.held_ids }}{% endif %}"
+      - name: revoke_each
+        type: foreach
+        foreach: "{{ variables.revoke_ids | split: ' ' | slice: 0, 100 | json }}"
+        steps:
+          - # One failing application must not stop the others.
+            name: revoke_grant
+            type: google_workspace_admin.revokeUserToken
+            connector-id: __install__.google-workspace-connector
+            with:
+              userKey: "{{ variables.user_id }}"
+              clientId: "{{ foreach.item }}"
+            on-failure:
+              continue: true
+          - name: note_revoke_error
+            type: data.set
+            with:
+              revoke_errors: "{% if steps.revoke_grant.output.status == 'revoked' %}{{ variables.revoke_errors }}{% else %}{{ variables.revoke_errors }}{{ foreach.item }} {% endif %}"
+      - # Without a second read nothing was revoked, so there is nothing to verify.
+        name: verify_revocation
+        type: if
+        condition: "${{ variables.reread_state == 'ok' }}"
+        steps:
+          - name: wait_verify_1
+            type: wait
+            with:
+              duration: "{{ consts.verify_wait_1 }}"
+          - # Google accepts a revoke for an unknown client ID, so only a new list proves
+            # the authorizations are gone.
+            name: verify_grants_1
+            type: google_workspace_admin.listUserTokens
+            connector-id: __install__.google-workspace-connector
+            with:
+              userKey: "{{ variables.user_id }}"
+            on-failure:
+              continue: true
+          - name: set_verify_1
+            type: data.set
+            with:
+              grants_left: |-
+                {%- if steps.verify_grants_1.output.items -%}
+                {%- assign held = variables.held_ids | split: ' ' -%}
+                {%- for g in steps.verify_grants_1.output.items -%}{%- unless held contains g.clientId -%}{{ g.clientId }}{{ ' ' }}{%- endunless -%}{%- endfor -%}
+                {%- else -%}unknown
+                {%- endif -%}
+              remaining_state: |-
+                {%- if steps.verify_grants_1.output.items -%}
+                {%- assign held = variables.held_ids | split: ' ' -%}
+                {%- assign found = 'none' -%}
+                {%- for g in steps.verify_grants_1.output.items -%}{%- unless held contains g.clientId -%}{%- assign found = 'left' -%}{%- endunless -%}{%- endfor -%}
+                {{- found -}}
+                {%- else -%}unread
+                {%- endif -%}
+          - name: verify_again
+            type: if
+            condition: "${{ variables.remaining_state != 'none' }}"
+            steps:
+              - name: wait_verify_2
+                type: wait
+                with:
+                  duration: "{{ consts.verify_wait_2 }}"
+              - name: verify_grants_2
+                type: google_workspace_admin.listUserTokens
+                connector-id: __install__.google-workspace-connector
+                with:
+                  userKey: "{{ variables.user_id }}"
+                on-failure:
+                  continue: true
+              - name: set_verify_2
+                type: data.set
+                with:
+                  grants_left: |-
+                    {%- if steps.verify_grants_2.output.items -%}
+                    {%- assign held = variables.held_ids | split: ' ' -%}
+                    {%- for g in steps.verify_grants_2.output.items -%}{%- unless held contains g.clientId -%}{{ g.clientId }}{{ ' ' }}{%- endunless -%}{%- endfor -%}
+                    {%- else -%}{{ variables.grants_left }}
+                    {%- endif -%}
+                  remaining_state: |-
+                    {%- if steps.verify_grants_2.output.items -%}
+                    {%- assign held = variables.held_ids | split: ' ' -%}
+                    {%- assign found = 'none' -%}
+                    {%- for g in steps.verify_grants_2.output.items -%}{%- unless held contains g.clientId -%}{%- assign found = 'left' -%}{%- endunless -%}{%- endfor -%}
+                    {{- found -}}
+                    {%- else -%}{{ variables.remaining_state }}
+                    {%- endif -%}
+      - # Added and narrowed authorizations go to the case after the sign-out and the
+        # revocations, so these writes delay neither.
+        name: record_changed_grants
+        type: if
+        condition: "${{ variables.changed_ids != '' }}"
+        steps:
+          - name: record_each_change
+            type: foreach
+            foreach: "{{ variables.changed_ids | split: ' ' | slice: 0, 100 | json }}"
+            steps:
+              - name: record_changed_grant
+                type: cases.addComment
+                with:
+                  case_id: "{{ variables.case_id }}"
+                  comment: |-
+                    {% assign added = variables.new_ids | split: ' ' %}**Authorization {% if added contains foreach.item %}added while the approval waited: not revoked{% else %}whose scopes were narrowed while the approval waited: the application was approved, {% if variables.reread_state == 'ok' %}its revocation was sent{% else %}but no revocation was sent in this run{% endif %}{% endif %}**
+
+                    ~~~json
+                    {% for g in steps.reread_grants.output.items %}{% if g.clientId == foreach.item %}{"clientId":{{ g.clientId | json }},"displayText":{{ g.displayText | default: '' | truncate: 200 | json }},"scopeCount":{{ g.scopes | size }},"scopes":{{ g.scopes | slice: 0, 200 | json }}}
+                    {% endif %}{% endfor %}~~~
+                on-failure:
+                  continue: true
+      - name: set_outcome
+        type: data.set
+        with:
+          outcome: |-
+            {%- if variables.reread_state != 'ok' -%}
+            {%- if variables.sign_out_state == 'accepted' -%}revocation_not_done{%- else -%}sign_out_failed{%- endif -%}
+            {%- elsif variables.remaining_state == 'unread' -%}revocation_not_verified
+            {%- elsif variables.remaining_state != 'none' -%}grants_remaining
+            {%- elsif variables.sign_out_state != 'accepted' -%}sign_out_failed
+            {%- elsif variables.wider_record == 'failed' -%}widened_grants_not_revoked
+            {%- elsif variables.new_ids != '' or variables.wider_ids != '' -%}grants_changed_during_approval
+            {%- elsif variables.revoke_ids == '' -%}sign_out_accepted_no_grants_left
+            {%- else -%}sign_out_accepted_grants_revoked
+            {%- endif -%}
+      - name: note_held_grants
+        type: data.set
+        with:
+          held_note: "{% if variables.reread_state == 'user_unread' or variables.reread_state == 'both_unread' %}The user record could not be read again after the approval, so the administrator check could not be repeated: only the sign-out of the approved user ID was sent and nothing was revoked. {% elsif variables.reread_state == 'grants_unread' %}The authorizations could not be read again after the approval: only the sign-out was sent and nothing was revoked. {% endif %}{% if variables.new_ids != '' %}Added while the approval waited, not revoked: {{ variables.new_ids | strip }}. {% endif %}{% if variables.wider_ids != '' %}Gained scopes while the approval waited, {% if variables.reread_state != 'ok' %}not revoked{% elsif variables.wider_record == 'failed' %}not revoked because their current scopes could not be saved to the case{% else %}revocation sent as approved{% endif %}: {{ variables.wider_ids | strip }}. {% endif %}"
+      - name: record_outcome
+        type: cases.addComment
+        with:
+          case_id: "{{ variables.case_id }}"
+          comment: |-
+            Workflow result: {{ variables.outcome }}
+            Sign-out request: {{ variables.sign_out_state }} (Google gives no way to read it back).
+            {% if variables.reread_state == 'ok' %}Approved authorizations still listed after revoking: {{ variables.remaining_state }} {{ variables.grants_left }}
+            Revoke calls that failed: {{ variables.revoke_errors | default: 'none' }}{% else %}No revocation was sent in this run.{% endif %}
+            {{ variables.held_note }}{% if variables.narrowed_ids != '' %}Narrowed while the approval waited, {% if variables.reread_state == 'ok' %}revocation sent as approved{% else %}not revoked{% endif %}: {{ variables.narrowed_ids | strip }}{% endif %}
+        on-failure:
+          continue: true
+      - name: fail_if_not_contained
+        type: workflow.fail
+        if: "${{ variables.outcome != 'sign_out_accepted_grants_revoked' and variables.outcome != 'sign_out_accepted_no_grants_left' }}"
+        with:
+          message: "Containment is incomplete ({{ variables.outcome }}). {{ variables.held_note }}Sign-out request: {{ variables.sign_out_state }}. {% if variables.reread_state == 'ok' %}Approved authorizations still listed: {{ variables.remaining_state }} {{ variables.grants_left }}{% else %}No revocation was sent{% endif %}. Check the user in the Google Admin console; the list recorded before the change is in case {{ variables.case_id }}."
+    else:
+      - name: set_declined
+        type: data.set
+        with:
+          outcome: "{% if steps.ask_approval.error %}approval_unanswered{% else %}declined{% endif %}"
+      - name: record_declined
+        type: cases.addComment
+        with:
+          case_id: "{{ variables.case_id }}"
+          comment: "Workflow result: {{ variables.outcome }}. {% if variables.outcome == 'declined' %}The analyst declined.{% else %}The approval ended without an answer.{% endif %} Nothing was changed in Google Workspace for {{ variables.user_email }}."
+        on-failure:
+          continue: true
+      - name: fail_if_unanswered
+        type: workflow.fail
+        if: "${{ variables.outcome == 'approval_unanswered' }}"
+        with:
+          message: "The approval ended without an answer (timed out or the step failed). Nothing was changed in Google Workspace. The authorizations are recorded in case {{ variables.case_id }}."
+  - name: report
+    type: workflow.output
+    with:
+      outcome: "{{ variables.outcome }}"
+      user_email: "{{ variables.user_email }}"
+      user_id: "{{ variables.user_id }}"
+      case_id: "{{ variables.case_id }}"
+      authorizations_before: "{{ variables.grant_count }}"
+      authorizations_left: "{{ variables.remaining_state }}"
+      sign_out_request: "{{ variables.sign_out_state }}"
