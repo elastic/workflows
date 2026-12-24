@@ -21,6 +21,7 @@ Templates live at `library/workflows/<slug>/<slug>.yaml` — one directory per s
 4. Demo, promotional, or Serverless-only copy, and an `availability` range that doesn't match the features the template uses.
 5. An alert path that only reads `event.alerts[0]`, reads `inputs.*`, or reads fields that the target rule's alerts don't carry.
 6. `concurrency` without a `key`, and step timeouts that don't fit inside `settings.timeout`.
+7. An `ai.agent` that creates or changes objects through `execute_api` (rules, SLOs, indices, ML jobs) without listing those exact API ids under `approvals.auto_approved_apis`. With no user to confirm, the call is refused, and the run still shows as completed.
 
 ## Migration references
 

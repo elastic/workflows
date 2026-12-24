@@ -248,6 +248,22 @@ Reviewers flag these again and again. Schema validation and `npm run build:catal
 - **Gate `ai.agent` on a deterministic check.** Run the cheap query in the workflow and call the agent only when there is something to do. An ungated agent on a 15-minute schedule is ~96 LLM runs a day, even when nothing changed.
 - **Don't set `create-conversation: true` on scheduled runs.** Every run saves a conversation to the user's Agent Builder history.
 - **Make the agent an install input.** `agent-id` in `install.form` (default `elastic-ai-agent`), `agent_id: __install__.agent-id` in `consts`, and `agent-id: "{{ consts.agent_id }}"` on the step.
+- **Pre-approve every write API the agent calls.** An `ai.agent` step has no user to confirm anything, so Agent Builder refuses an `execute_api` call that needs confirmation unless the step lists it under `approvals.auto_approved_apis`. The run still ends as completed, and the refusal only shows up in the agent's reply. Destructive APIs always need this; with elastic/kibana#312411, every write API does, including creates (an alert rule, an SLO, an index, an ML job). Grant exact API ids, not wildcards: `alerting.*` also allows deletes. The refusal message names the id to grant. An agent that runs a workflow with write steps through `execute_workflow` needs `workflows.post-workflows-test` on `kibana`. `approvals` exists from Kibana 9.6.0, so set `availability: ">=9.6.0"` or later.
+
+  ```yaml
+  - name: sync_alert_policies
+    type: ai.agent
+    agent-id: "{{ consts.agent_id }}"
+    with:
+      approvals:
+        auto_approved_apis:
+          elasticsearch:
+            - ml.put_job
+          kibana:
+            - alerting.post-alerting-rule-id
+      message: |
+        ...
+  ```
 - **Create saved objects only when they are missing.** A full `PUT` on every run overwrites the user's edits. `GET` first and create only on a 404, as in the `get_dashboard` example under [Conditions and settings](#conditions-and-settings).
 - **Use readable, deterministic ids** with a prefix the template owns, e.g. `auto-prom-dashboard-http`. Hand-made or placeholder UUIDs (`a1b2c3d4-e5f6-7890-abcd-ef1234567890`) can collide with objects that already exist.
 - **Never delete or rewrite objects the template doesn't own.** Scope by a tag only this template sets (`auto-prom`, not `prometheus`), and don't act on a transient signal, e.g. a panel that returns `Unknown index` because there is no data yet.
