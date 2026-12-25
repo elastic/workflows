@@ -374,7 +374,7 @@ steps:
         {{ steps.list_grants.output.items | json: 2 }}
         ~~~
 
-        If you approve, the user is signed out of all web and device sessions and every application listed above has its access revoked. Apps, scripts and integrations that use them stop working until the user grants access again. An application added while this request waits is not revoked: it is then still listed after the run, which ends failed. The list is read again and saved to the case before the revocations. If the user record cannot be read again after you approve, only the sign-out is sent, nothing is revoked, the administrator check is not repeated before that sign-out and the run ends failed. If the user record read back is not the approved one, or the account has become an administrator, nothing is changed. Passwords, app passwords and backup codes are not changed and the account is not suspended, so the user can still sign in again. {% if variables.account_admin == 'yes' %}If this account authorized the Kibana Google Workspace connector and the connector's own application is listed above, revoking it ends the connector's access: authorizations after it in the list can stay, the run then ends failed, and you have to remove them in the Google Admin console.{% else %}If this account authorized the Kibana Google Workspace connector, revoking that application also ends the connector's access.{% endif %}
+        If you approve, the user is signed out of all web and device sessions and every application listed above has its access revoked. Apps, scripts and integrations that use them stop working until the user grants access again. An application added while this request waits is not revoked: it is then still listed after the run, which ends failed. The list is read again and saved to the case before the revocations; if it cannot be read or saved, the revocations still go ahead and the run ends failed. If the user record cannot be read again after you approve, only the sign-out is sent, nothing is revoked, the administrator check is not repeated before that sign-out and the run ends failed. If the user record read back is not the approved one, or the account has become an administrator, nothing is changed. Passwords, app passwords and backup codes are not changed and the account is not suspended, so the user can still sign in again. {% if variables.account_admin == 'yes' %}If this account authorized the Kibana Google Workspace connector and the connector's own application is listed above, revoking it ends the connector's access: authorizations after it in the list can stay, the run then ends failed, and you have to remove them in the Google Admin console.{% else %}If this account authorized the Kibana Google Workspace connector, revoking that application also ends the connector's access.{% endif %}
         If you decline, or nobody answers within 4 hours, nothing is changed in Google Workspace. The evidence stays in the case.
       approveLabel: "Sign out and revoke"
       rejectLabel: "Do nothing"
@@ -501,8 +501,8 @@ steps:
                 with:
                   case_id: "{{ variables.case_id }}"
                   comment: |-
-                    **Google Workspace OAuth authorizations read again after the approval, before revoking**
-                    Only the authorizations shown in the approval are revoked.
+                    **Google Workspace OAuth authorizations read again after the approval{% if variables.target_check == 'ok' %}, before revoking{% endif %}**
+                    {% if variables.target_check == 'ok' %}Only the authorizations shown in the approval are revoked.{% else %}The user record could not be read again, so nothing is revoked in this run.{% endif %}
 
                     ~~~json
                     {% assign pieces = foreach.item | split: ' ' %}{% for p in pieces %}{% unless p == 'none' %}{% assign part = p | split: ':' %}{% assign gi = part[0] | plus: 0 %}{% assign off = part[1] | plus: 0 %}{% assign g = steps.reread_grants.output.items[gi] %}{"clientId":{{ g.clientId | json }},"displayText":{{ g.displayText | default: '' | truncate: 200 | json }},"scopes":{{ g.scopes | slice: off, 100 | json }}}
@@ -616,6 +616,11 @@ steps:
         type: data.set
         with:
           reread_note: "{% if variables.target_check == 'unverified' %}The user record could not be read again after the approval, so the administrator check could not be repeated: only the sign-out of the approved user ID was sent and nothing was revoked. {% endif %}{% if steps.reread_grants.error %}The authorizations could not be read again after the approval, so no second list is in the case. {% elsif variables.reread_record == 'failed' %}The second list of authorizations could not be saved to the case. {% endif %}"
+          fail_run: |-
+            {%- if variables.outcome != 'sign_out_accepted_grants_revoked' and variables.outcome != 'sign_out_accepted_no_grants_left' -%}yes
+            {%- elsif variables.current_list != 'read' or variables.reread_record == 'failed' -%}yes
+            {%- else -%}no
+            {%- endif -%}
       - name: record_outcome
         type: cases.addComment
         with:
@@ -630,9 +635,9 @@ steps:
           continue: true
       - name: fail_if_not_contained
         type: workflow.fail
-        if: "${{ variables.outcome != 'sign_out_accepted_grants_revoked' and variables.outcome != 'sign_out_accepted_no_grants_left' }}"
+        if: "${{ variables.fail_run == 'yes' }}"
         with:
-          message: "Containment is incomplete ({{ variables.outcome }}). {{ variables.reread_note }}Sign-out request: {{ variables.sign_out_state }}. {% if variables.target_check == 'ok' %}Authorizations still listed: {{ variables.remaining_state }} {{ variables.grants_left }}{% else %}No revocation was sent{% endif %}. Check the user in the Google Admin console; the list recorded before the change is in case {{ variables.case_id }}."
+          message: "{% if variables.outcome == 'sign_out_accepted_grants_revoked' or variables.outcome == 'sign_out_accepted_no_grants_left' %}The evidence is incomplete ({{ variables.outcome }}): the case does not hold the authorizations as they were after the approval{% else %}Containment is incomplete ({{ variables.outcome }}){% endif %}. {{ variables.reread_note }}Sign-out request: {{ variables.sign_out_state }}. {% if variables.target_check == 'ok' %}Authorizations still listed: {{ variables.remaining_state }} {{ variables.grants_left }}{% else %}No revocation was sent{% endif %}. Check the user in the Google Admin console; the list recorded before the change is in case {{ variables.case_id }}."
     else:
       - name: set_declined
         type: data.set
