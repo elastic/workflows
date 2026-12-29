@@ -49,7 +49,12 @@ description: >-
   decided from the status change itself: closing an alert closes its
   incident, and reopening, acknowledging or setting in progress an alert
   that was closed reopens its incident. A change between open, acknowledged
-  and in progress sends nothing, and alerts closed as duplicate are skipped.
+  and in progress sends nothing, unless the newest ingested version of the
+  incident is closed: then the incident is reopened, because the alert is
+  still being worked on. Alerts closed as duplicate are skipped, and so is a
+  close when Cyberhaven already has the incident closed with the same reason,
+  which keeps the close note written there. That is checked by reading the
+  incident from Cyberhaven, only when its newest ingested version is closed.
   Changes made by workflows, such as the Cyberhaven resync, do not start this
   workflow, so changes never loop between the two systems. If an incident
   update still fails after its retries, the other alerts are processed and
@@ -73,6 +78,9 @@ consts:
   # 892c6292-1e72-4089-b305-358a7b581ed4, the same in every Kibana deployment and space, so don't
   # change this value. Only status changes on alerts of this rule are pushed to Cyberhaven.
   rule_id: __install__.rule-id
+  # The Cyberhaven integration's incident data streams. They hold every ingested version of each
+  # incident; the workflow checks whether the newest one (highest last_modified) is closed.
+  incidents_index: logs-cyberhaven.incident-*
 
 # Kibana starts one run for each status change an analyst makes. Closing 20 alerts in one action
 # is one run whose event lists those 20 alerts (event.alertIds), all with the same new status;
@@ -107,21 +115,7 @@ steps:
             - term:
                 kibana.alert.rule.rule_id: "{{ consts.rule_id }}"
 
-  # One row per alert that needs a push, decided from the status change in the event: the new
-  # status (event.status) and each alert's status before it (event.previousStatuses). The incident
-  # versions stored in Elasticsearch are not used, because they can lag behind a change that was
-  # just pushed: an alert that is closed and reopened before Cyberhaven's copy of the close is
-  # ingested must still reopen its incident.
-  # - A close is pushed for every closed alert, except one closed as duplicate (its incident
-  #   follows the original alert).
-  # - A reopen is pushed when the alert was closed before, or when the event does not give its
-  #   previous status. A change between open, acknowledged and in progress sends nothing, because
-  #   Cyberhaven has no such states.
-  # - An alert whose current status no longer matches the event is skipped: the event can list an
-  #   alert that another write changed first (event.versionConflicts), and a newer change starts
-  #   its own run.
-  # Columns: 0 alert _id, 1 incident ID, 2 target state, 3 Cyberhaven close reason to send,
-  # 4 link to the alert (its ID when Kibana has no public base URL).
+  # The incident IDs of the changed alerts, for the lookup of their stored versions below.
   # Incidents whose update failed are collected in push_failures. The event lists at most 10,000
   # alerts and says so when it was cut (truncated), in which case the run fails at the end.
   - name: prepare
@@ -129,12 +123,54 @@ steps:
     with:
       push_failures: ""
       event_truncated: "{% if event.truncated %}yes{% else %}no{% endif %}"
+      incident_ids_text: "{%- assign out = '' -%}{%- for h in steps.find_alerts.output.hits.hits -%}{%- assign i = h.fields['kibana.alert.original_event.id'] | first -%}{%- if i -%}{%- capture out -%}{{ out }},{{ i | json }}{%- endcapture -%}{%- endif -%}{%- endfor -%}[{{ out | remove_first: ',' }}]"
+
+  # The incidents of the changed alerts whose newest stored version (highest last_modified) is
+  # closed. Stored versions can lag behind Cyberhaven, so they only add a reopen or a check below,
+  # and never skip a push on their own.
+  - name: closed_incidents
+    type: elasticsearch.esql.query
+    if: "${{ variables.incident_ids_text != '[]' }}"
+    with:
+      query: >-
+        FROM {{ consts.incidents_index }}
+        | EVAL iid = event.id, lm = cyberhaven.incident.last_modified,
+            c_status = COALESCE(cyberhaven.incident.status, "")
+        | STATS ch_status = LAST(c_status, lm) BY iid
+        | WHERE ch_status == "closed"
+        | KEEP iid
+        | LIMIT 10000
+      filter:
+        terms:
+          event.id: "${{ variables.incident_ids_text | json_parse }}"
+
+  # One row per alert that needs a push, decided from the status change in the event: the new
+  # status (event.status) and each alert's status before it (event.previousStatuses).
+  # - A close is pushed for every closed alert, except one closed as duplicate (its incident
+  #   follows the original alert). When the stored incident is already closed, the row is a check:
+  #   the incident is read from Cyberhaven first, and the close is skipped when Cyberhaven has it
+  #   closed with the same reason, which keeps the close note written there.
+  # - A reopen is pushed when the alert was closed before, when the event does not give its
+  #   previous status, or when the stored incident is closed: an incident closed in Cyberhaven that
+  #   the resync has not mirrored yet, on an alert an analyst has just acknowledged, is reopened,
+  #   because the analyst's change is the newer one. Any other change between open, acknowledged
+  #   and in progress sends nothing, because Cyberhaven has no such states.
+  # - An alert whose current status no longer matches the event is skipped: the event can list an
+  #   alert that another write changed first (event.versionConflicts), and a newer change starts
+  #   its own run.
+  # Columns: 0 alert _id, 1 incident ID, 2 action (close, check or reopen), 3 Cyberhaven close
+  # reason to send, 4 link to the alert (its ID when Kibana has no public base URL), 5 the alert's
+  # close reason.
+  - name: decide
+    type: data.set
+    with:
       rows_text: |-
-        {%- assign closed_before = ',' -%}{%- assign known_before = ',' -%}
+        {%- assign closed_before = ',' -%}{%- assign known_before = ',' -%}{%- assign closed_stored = ',' -%}
         {%- for p in event.previousStatuses -%}
           {%- assign known_before = known_before | append: p.id | append: ',' -%}
           {%- if p.previousStatus == 'closed' -%}{%- assign closed_before = closed_before | append: p.id | append: ',' -%}{%- endif -%}
         {%- endfor -%}
+        {%- for r in steps.closed_incidents.output.values -%}{%- assign closed_stored = closed_stored | append: r[0] | append: ',' -%}{%- endfor -%}
         {%- assign out = '' -%}
         {%- for h in steps.find_alerts.output.hits.hits -%}
           {%- assign iid = h.fields['kibana.alert.original_event.id'] | first | default: '' -%}
@@ -142,6 +178,7 @@ steps:
           {%- assign reason = h.fields['kibana.alert.workflow_reason'] | first | default: '' -%}
           {%- assign link = h.fields['kibana.alert.url'] | first | default: h._id -%}
           {%- assign k = ',' | append: h._id | append: ',' -%}
+          {%- assign ik = ',' | append: iid | append: ',' -%}
           {%- if iid != '' -%}
             {%- if event.status == 'closed' -%}
               {%- if status == 'closed' and reason != 'duplicate' -%}
@@ -152,14 +189,17 @@ steps:
                   {%- when 'Destination not at risk' -%}{%- assign r = 'invalid_destination_not_risk' -%}
                   {%- else -%}{%- assign r = 'invalid_other' -%}
                 {%- endcase -%}
-                {%- capture out -%}{{ out }},[{{ h._id | json }},{{ iid | json }},"closed",{{ r | json }},{{ link | json }}]{%- endcapture -%}
+                {%- assign action = 'close' -%}
+                {%- if closed_stored contains ik -%}{%- assign action = 'check' -%}{%- endif -%}
+                {%- capture out -%}{{ out }},[{{ h._id | json }},{{ iid | json }},{{ action | json }},{{ r | json }},{{ link | json }},{{ reason | json }}]{%- endcapture -%}
               {%- endif -%}
             {%- elsif status != 'closed' -%}
               {%- assign reopen = false -%}
               {%- if closed_before contains k -%}{%- assign reopen = true -%}{%- endif -%}
               {%- unless known_before contains k -%}{%- assign reopen = true -%}{%- endunless -%}
+              {%- if closed_stored contains ik -%}{%- assign reopen = true -%}{%- endif -%}
               {%- if reopen -%}
-                {%- capture out -%}{{ out }},[{{ h._id | json }},{{ iid | json }},"open","",{{ link | json }}]{%- endcapture -%}
+                {%- capture out -%}{{ out }},[{{ h._id | json }},{{ iid | json }},"reopen","",{{ link | json }},""]{%- endcapture -%}
               {%- endif -%}
             {%- endif -%}
           {%- endif -%}
@@ -171,19 +211,41 @@ steps:
     with:
       rows: "${{ variables.rows_text | json_parse }}"
 
-  # One Cyberhaven incident update per row, one after another. A closed alert closes the incident
-  # with the mapped close reason and a close note that links to the alert; any other status
-  # reopens it. A failed update is retried with growing delays, starting at 10 seconds. If it still
-  # fails, the failure is recorded and the next rows are still pushed.
+  # One row after another. A check row first reads the incident from Cyberhaven. A closed alert
+  # closes the incident with the mapped close reason and a close note that links to the alert; a
+  # reopen row reopens it. A failed update is retried with growing delays, starting at 10 seconds.
+  # If it still fails, the failure is recorded and the next rows are still pushed.
   - name: push_each
     type: foreach
     if: "${{ variables.rows.size > 0 }}"
     foreach: "${{ variables.rows }}"
     steps:
+      - name: get_incident
+        type: cyberhaven.getIncident
+        connector-id: __install__.cyberhaven-connector
+        if: "${{ foreach.item[2] == 'check' }}"
+        with:
+          incidentId: "{{ foreach.item[1] }}"
+        on-failure:
+          retry:
+            max-attempts: 3
+            delay: 2s
+          continue: true
+
+      # What to send for this row: closed, open or none. A check is none only when the read
+      # succeeded and Cyberhaven has the incident closed with the same reason, compared as the
+      # resync compares them: no reason or reason_unspecified counts as invalid_other, and an alert
+      # closed as other matches every Cyberhaven reason without an Elastic equivalent. When the read
+      # fails, the close is sent.
+      - name: set_target
+        type: data.set
+        with:
+          target: "{%- assign t = 'closed' -%}{%- if foreach.item[2] == 'reopen' -%}{%- assign t = 'open' -%}{%- elsif foreach.item[2] == 'check' -%}{%- unless steps.get_incident.error -%}{%- assign inc = steps.get_incident.output.resources | first -%}{%- if inc.status == 'closed' -%}{%- assign cr = inc.close_reason | default: '' -%}{%- if cr == '' or cr == 'reason_unspecified' -%}{%- assign cr = 'invalid_other' -%}{%- endif -%}{%- if cr == foreach.item[3] -%}{%- assign t = 'none' -%}{%- elsif foreach.item[5] == 'other' and cr != 'valid' and cr != 'invalid_user_exempt' and cr != 'invalid_data_mislabled' -%}{%- assign t = 'none' -%}{%- endif -%}{%- endif -%}{%- endunless -%}{%- endif -%}{{ t }}"
+
       - name: close_incident
         type: cyberhaven.updateIncident
         connector-id: __install__.cyberhaven-connector
-        if: "${{ foreach.item[2] == 'closed' }}"
+        if: "${{ variables.target == 'closed' }}"
         with:
           incidentId: "{{ foreach.item[1] }}"
           status: closed
@@ -199,7 +261,7 @@ steps:
       - name: reopen_incident
         type: cyberhaven.updateIncident
         connector-id: __install__.cyberhaven-connector
-        if: "${{ foreach.item[2] == 'open' }}"
+        if: "${{ variables.target == 'open' }}"
         with:
           incidentId: "{{ foreach.item[1] }}"
           status: open
@@ -210,12 +272,12 @@ steps:
             strategy: exponential
           continue: true
 
-      # Only the step that ran for this alert is read, so an error from an
-      # earlier alert is never counted again.
+      # Only the step that ran for this row is read, so an error from an earlier row is never
+      # counted again.
       - name: record_failure
         type: data.set
         with:
-          push_failures: "{{ variables.push_failures }}{% if foreach.item[2] == 'closed' and steps.close_incident.error %} {{ foreach.item[1] }} (close): {{ steps.close_incident.error.message | truncate: 300 }};{% endif %}{% if foreach.item[2] == 'open' and steps.reopen_incident.error %} {{ foreach.item[1] }} (reopen): {{ steps.reopen_incident.error.message | truncate: 300 }};{% endif %}"
+          push_failures: "{{ variables.push_failures }}{% if variables.target == 'closed' and steps.close_incident.error %} {{ foreach.item[1] }} (close): {{ steps.close_incident.error.message | truncate: 300 }};{% endif %}{% if variables.target == 'open' and steps.reopen_incident.error %} {{ foreach.item[1] }} (reopen): {{ steps.reopen_incident.error.message | truncate: 300 }};{% endif %}"
 
   # Every alert was tried. Fail the run when an incident was not updated or
   # the event was cut, so it shows in the execution history.

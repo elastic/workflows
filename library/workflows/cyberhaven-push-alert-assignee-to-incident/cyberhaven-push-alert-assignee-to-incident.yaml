@@ -95,20 +95,27 @@ steps:
             - term:
                 kibana.alert.rule.rule_id: "{{ consts.rule_id }}"
 
-  # The two internal markers, written after the push only on the alerts whose incident was
-  # assigned: cyberhaven_assignee_pushed records when the analyst made this choice (taken here,
-  # before anything is sent; the resync ignores Cyberhaven values older than it, which are earlier
-  # versions still on their way), and cyberhaven_assignee names the Elastic user that now mirrors
-  # the Cyberhaven assignee (the resync removes only that user when Cyberhaven changes the
-  # assignee). old_markers_text holds every earlier marker of those kinds on the alerts, which the
-  # same request removes. Failures are collected as text; the event lists at most 10,000 alerts and
-  # says so when it was cut (truncated), in which case the run fails at the end.
+  # The two internal markers.
+  # - cyberhaven_assignee_pushed records when the analyst made this choice (taken here, before
+  #   anything is sent). The resync ignores Cyberhaven values older than the newest one, which are
+  #   earlier versions still on their way, so it is added to the alerts before the first update and
+  #   stays there while the updates run.
+  # - cyberhaven_assignee names the Elastic user that now mirrors the Cyberhaven assignee (the
+  #   resync removes only that user when Cyberhaven changes the assignee).
+  # After the updates, the alerts whose incident was assigned get both markers and lose every
+  # earlier marker of those kinds (old_markers_text). The alerts whose update still failed only
+  # lose the new push marker, so their markers are as they were before this run and the resync
+  # keeps following the Cyberhaven assignee on them. Failures are collected as text; the event
+  # lists at most 10,000 alerts and says so when it was cut (truncated), in which case the run
+  # fails at the end.
   - name: prepare
     type: data.set
     with:
       push_failures: ""
       pushed_ids_text: ""
+      failed_ids_text: ""
       event_truncated: "{% if event.truncated %}yes{% else %}no{% endif %}"
+      alert_ids: "${{ steps.find_alerts.output.hits.hits | map: '_id' }}"
       pushed_marker: "cyberhaven_assignee_pushed:{{ 'now' | date: '%s%L' }}"
       mirror_marker: "cyberhaven_assignee:{{ event.assigneesAdded | first }}"
       old_markers_text: "{%- assign joined = '' -%}{%- for h in steps.find_alerts.output.hits.hits -%}{%- assign tl = h.fields['kibana.alert.workflow_tags'] | join: '|' -%}{%- assign joined = joined | append: '|' | append: tl -%}{%- endfor -%}{%- assign all_tags = joined | split: '|' | uniq -%}{%- assign keep = 'cyberhaven_assignee:' | append: event.assigneesAdded[0] -%}{%- assign out = '' -%}{%- for t in all_tags -%}{%- if t contains 'cyberhaven_assignee_pushed:' or t contains 'cyberhaven_assignee:' -%}{%- if t != keep -%}{%- capture out -%}{{ out }},{{ t | json }}{%- endcapture -%}{%- endif -%}{%- endif -%}{%- endfor -%}[{{ out | remove_first: ',' }}]"
@@ -139,11 +146,30 @@ steps:
         type: if
         condition: "${{ variables.cyberhaven_user != '' }}"
         steps:
+          # The push time, on every changed alert in one request, before anything is sent. The
+          # earlier markers stay until the update of that alert succeeded.
+          - name: mark_push
+            type: kibana.request
+            with:
+              method: POST
+              path: "/s/{{ workflow.spaceId }}/api/detection_engine/signals/tags"
+              body:
+                ids: "${{ variables.alert_ids }}"
+                tags:
+                  tags_to_add:
+                    - "{{ variables.pushed_marker }}"
+                  tags_to_remove: []
+            on-failure:
+              retry:
+                max-attempts: 3
+                delay: 2s
+              continue: true
+
           # One incident update per alert, one after another; only the assignee is sent, so the
           # incident's status and close reason stay as they are. Cyberhaven stores an assigned user
           # as their 28-character user ID, also when it is given the user's email. A failed update
           # is retried with growing delays, starting at 10 seconds. If it still fails, the failure
-          # is recorded, that alert gets no marker, and the next alerts are still pushed.
+          # is recorded, and the next alerts are still pushed.
           - name: push_each
             type: foreach
             foreach: "${{ steps.find_alerts.output.hits.hits }}"
@@ -166,10 +192,10 @@ steps:
                 with:
                   push_failures: "{{ variables.push_failures }}{% if steps.assign_incident.error %} {{ foreach.item.fields['kibana.alert.original_event.id'] | first }}: {{ steps.assign_incident.error.message | truncate: 300 }};{% endif %}"
                   pushed_ids_text: "{{ variables.pushed_ids_text }}{% unless steps.assign_incident.error %},{{ foreach.item._id | json }}{% endunless %}"
+                  failed_ids_text: "{{ variables.failed_ids_text }}{% if steps.assign_incident.error %},{{ foreach.item._id | json }}{% endif %}"
 
-          # Both markers, in one request, on the alerts whose incident was assigned. An alert whose
-          # update failed keeps its earlier markers, so the resync keeps applying newer Cyberhaven
-          # assignee values to it.
+          # Both markers, in one request, on the alerts whose incident was assigned, and every
+          # earlier marker removed. The push marker is added again in case mark_push failed.
           - name: mark_assignee
             type: kibana.request
             if: "${{ variables.pushed_ids_text != '' }}"
@@ -183,6 +209,26 @@ steps:
                     - "{{ variables.pushed_marker }}"
                     - "{{ variables.mirror_marker }}"
                   tags_to_remove: "${{ variables.old_markers_text | json_parse }}"
+            on-failure:
+              retry:
+                max-attempts: 3
+                delay: 2s
+              continue: true
+
+          # The new push marker comes off the alerts whose update still failed, so the resync
+          # applies newer Cyberhaven assignees to them again instead of ignoring them.
+          - name: unmark_push
+            type: kibana.request
+            if: "${{ variables.failed_ids_text != '' }}"
+            with:
+              method: POST
+              path: "/s/{{ workflow.spaceId }}/api/detection_engine/signals/tags"
+              body:
+                ids: "${{ variables.failed_ids_text | remove_first: ',' | prepend: '[' | append: ']' | json_parse }}"
+                tags:
+                  tags_to_add: []
+                  tags_to_remove:
+                    - "{{ variables.pushed_marker }}"
             on-failure:
               retry:
                 max-attempts: 3
@@ -206,9 +252,9 @@ steps:
                   continue: true
 
   # Every alert was tried. Fail the run if any incident was not assigned, a marker was not
-  # written or the event was cut, so it shows in the execution history.
+  # written or removed, or the event was cut, so it shows in the execution history.
   - name: fail_on_push_errors
     type: workflow.fail
-    if: "${{ variables.push_failures != '' or variables.event_truncated == 'yes' or steps.mark_assignee.error }}"
+    if: "${{ variables.push_failures != '' or variables.event_truncated == 'yes' or steps.mark_push.error or steps.mark_assignee.error or steps.unmark_push.error }}"
     with:
-      message: "{% if variables.event_truncated == 'yes' %}The event listed only the first 10,000 changed alerts, so the alerts beyond that were not pushed to Cyberhaven. {% endif %}{% if variables.push_failures != '' %}These Cyberhaven incident assignments failed:{{ variables.push_failures | truncate: 3000 }} {% endif %}{% if steps.mark_assignee.error %}The markers were not written on the assigned alerts: {{ steps.mark_assignee.error.message | truncate: 300 }}{% endif %}"
+      message: "{% if variables.event_truncated == 'yes' %}The event listed only the first 10,000 changed alerts, so the alerts beyond that were not pushed to Cyberhaven. {% endif %}{% if variables.push_failures != '' %}These Cyberhaven incident assignments failed:{{ variables.push_failures | truncate: 3000 }} {% endif %}{% if steps.mark_push.error %}The push-time marker was not written: {{ steps.mark_push.error.message | truncate: 300 }} {% endif %}{% if steps.mark_assignee.error %}The markers were not written on the assigned alerts: {{ steps.mark_assignee.error.message | truncate: 300 }} {% endif %}{% if steps.unmark_push.error %}The push-time marker was not removed from the alerts whose assignment failed: {{ steps.unmark_push.error.message | truncate: 300 }}{% endif %}"
