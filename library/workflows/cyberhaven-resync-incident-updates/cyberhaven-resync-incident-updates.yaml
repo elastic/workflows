@@ -57,6 +57,13 @@ tags:
 
 settings:
   timeout: 15m
+  # One run at a time. A run that starts while another is still working (for example a manual run,
+  # or a scheduled run during a long first run) is dropped and recorded as skipped, and the next
+  # run covers its window, so two runs never apply the same changes.
+  concurrency:
+    key: "{{ workflow.id }}"
+    strategy: drop
+    max: 1
   # The planning steps are long Liquid loops over each chunk's incidents and their alerts. This
   # raises the Liquid render time limit from the default 1 second to the maximum, 2 seconds.
   liquid:
@@ -476,32 +483,44 @@ steps:
       #    more alerts than the chunk has incidents, because every extra open alert of an incident
       #    is closed as a duplicate. The assignee marker is written with one Kibana request per
       #    alert, which adds and removes in the same call; assignee changes use one user per call.
+      #    Each status change writes its note first and changes the status after it. If the note
+      #    fails, the status is not changed, so the next run retries both; if the status change
+      #    fails after the note, the next run retries it and writes the note again. A note is never
+      #    lost because the alert already matches its incident.
       - name: apply_close
         type: parallel
         foreach: "${{ variables.plan.close }}"
         concurrency: 20
         mode: settled
         steps:
+          - name: note_closed
+            type: security.createNote
+            with:
+              document_id: "{{ foreach.item.alert_id }}"
+              text: "{{ foreach.item.note }}"
           - name: close_alert
             type: security.setAlertStatus
             with:
               alert_ids: "{{ foreach.item.alert_id }}"
               status: closed
               close_reason: "{{ foreach.item.reason }}"
-          - name: note_closed
-            type: security.createNote
-            with:
-              document_id: "{{ foreach.item.alert_id }}"
-              text: "{{ foreach.item.note }}"
 
       # The status API ignores a new close reason on an alert that is already closed, so a changed
-      # Cyberhaven close reason reopens the alert and closes it again with the new reason.
+      # Cyberhaven close reason reopens the alert and closes it again with the new reason. If the
+      # close fails after the reopen, the run fails and the next run closes the alert again: the
+      # reopen was made by this workflow, which leaves kibana.alert.workflow_user empty, so it does
+      # not count as a person's change.
       - name: apply_reclose
         type: parallel
         foreach: "${{ variables.plan.reclose }}"
         concurrency: 20
         mode: settled
         steps:
+          - name: note_reclosed
+            type: security.createNote
+            with:
+              document_id: "{{ foreach.item.alert_id }}"
+              text: "{{ foreach.item.note }}"
           - name: reopen_for_reason
             type: security.setAlertStatus
             with:
@@ -513,11 +532,6 @@ steps:
               alert_ids: "{{ foreach.item.alert_id }}"
               status: closed
               close_reason: "{{ foreach.item.reason }}"
-          - name: note_reclosed
-            type: security.createNote
-            with:
-              document_id: "{{ foreach.item.alert_id }}"
-              text: "{{ foreach.item.note }}"
 
       - name: apply_reopen
         type: parallel
@@ -525,16 +539,16 @@ steps:
         concurrency: 20
         mode: settled
         steps:
-          - name: reopen_alert
-            type: security.setAlertStatus
-            with:
-              alert_ids: "{{ foreach.item.alert_id }}"
-              status: open
           - name: note_reopened
             type: security.createNote
             with:
               document_id: "{{ foreach.item.alert_id }}"
               text: "{{ foreach.item.note }}"
+          - name: reopen_alert
+            type: security.setAlertStatus
+            with:
+              alert_ids: "{{ foreach.item.alert_id }}"
+              status: open
 
       - name: apply_assignee_removals
         type: parallel
@@ -562,9 +576,22 @@ steps:
               assignees_to_add:
                 - "{{ foreach.item.user }}"
 
+      # The marker of an alert moves only when every assignee change of that alert succeeded. If
+      # adding or removing a user failed, the marker keeps naming the previous mirrored user, so the
+      # next run sees the difference again and retries the change.
+      - name: confirmed_marks
+        type: data.set
+        with:
+          marks_text: "{%- assign failed = ',' -%}{%- for res in steps.apply_assignee_removals.output.results -%}{%- if res.status != 'completed' -%}{%- assign failed = failed | append: res.key.alert_id | append: ',' -%}{%- endif -%}{%- endfor -%}{%- for res in steps.apply_assignee_additions.output.results -%}{%- if res.status != 'completed' -%}{%- assign failed = failed | append: res.key.alert_id | append: ',' -%}{%- endif -%}{%- endfor -%}{%- assign out = '' -%}{%- for m in variables.plan2.marks -%}{%- assign k = ',' | append: m.alert_id | append: ',' -%}{%- unless failed contains k -%}{%- capture out -%}{{ out }},{{ m | json }}{%- endcapture -%}{%- endunless -%}{%- endfor -%}[{{ out | remove_first: ',' }}]"
+
+      - name: parse_marks
+        type: data.set
+        with:
+          marks: "${{ variables.marks_text | json_parse }}"
+
       - name: apply_assignee_marks
         type: parallel
-        foreach: "${{ variables.plan2.marks }}"
+        foreach: "${{ variables.marks }}"
         concurrency: 20
         mode: settled
         steps:
