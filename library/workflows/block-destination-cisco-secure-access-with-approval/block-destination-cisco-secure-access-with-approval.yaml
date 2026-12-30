@@ -3,7 +3,7 @@ template-metadata:
   version: "1.0.0"
   availability: ">=9.7.0"
   name: "Block a Malicious Destination on Cisco Secure Access with Approval"
-  description: "From a security alert or a destination typed by hand, check that the configured Cisco Secure Access destination list is a block list, save its contents (up to the first 2,000 entries) to a case and ask an analyst to approve, showing the list name and whether it is global. Only after approval, read the list and its type again, add the domain, URL or public IPv4 address and read the list once more to confirm it is there. These checks are best effort: another administrator can still change the list between the last check and the add. A declined or unanswered request adds nothing, and an entry already on the list is left as it is. A port, query string, fragment or user name in a reported URL is not part of the entry, so the block can be wider than the URL; the approval then says so. Choose a block list that an access rule uses: an entry blocks nothing otherwise. A domain entry can also block its subdomains, and an IPv4 entry blocks every site served from that address. A URL on an IP address is refused. Protected domains are not submitted. One destination is handled per run, and nothing is removed. An alert run that creates a case also attaches up to 50 of its alerts to it. Requires a Cisco Secure Access connector whose API key can read destination lists and read and write destinations, and permission to use Security cases."
+  description: "From a security alert or a destination typed by hand, check that the configured Cisco Secure Access destination list is a block list, save its contents (up to the first 2,000 entries) to a case and ask an analyst to approve, showing the list name and whether it is global. Only after approval, read the list and its type again, add the domain, URL or public IPv4 address and read the list once more to confirm it is there. These checks are best effort: another administrator can still change the list between the last check and the add. A declined or unanswered request adds nothing, and an entry already on the list is left as it is. A port, query string, fragment or user name in a reported URL is not part of the entry, so the block can be wider than the URL; the approval then says so. Choose a block list that an access rule uses: an entry blocks nothing otherwise. A domain entry can also block its subdomains, and an IPv4 entry blocks every site served from that address. A URL with a path on an IP address is refused; without a path, the whole address is blocked. Protected domains are not submitted. One destination is handled per run, and nothing is removed. An alert run that creates a case also attaches up to 50 of its alerts to it. Requires a Cisco Secure Access connector whose API key can read destination lists and read and write destinations, and permission to use Security cases."
   solutions: [security]
   categories: [response]
   install:
@@ -24,11 +24,11 @@ template-metadata:
         inputType: textarea
         required: false
         default: ""
-        description: "Domain names, separated by commas or new lines, that the workflow does not submit, together with their subdomains and parent domains. Add your company, identity provider and SaaS domains. cisco.com, opendns.com and umbrella.com are always included."
+        description: "Domain names or single IPv4 addresses, separated by commas or new lines, that the workflow does not submit. For a domain this includes its subdomains and parent domains. Add your company, identity provider and SaaS domains. cisco.com, opendns.com and umbrella.com are always included."
 
 version: "1"
 name: "Cisco Secure Access block destination with approval"
-description: "From a security alert or a destination typed by hand, check that the configured Cisco Secure Access destination list is a block list, save its contents (up to the first 2,000 entries) to a case and ask an analyst to approve, showing the list name and whether it is global. Only after approval, read the list and its type again, add the domain, URL or public IPv4 address and read the list once more to confirm it is there. These checks are best effort: another administrator can still change the list between the last check and the add. A declined or unanswered request adds nothing, and an entry already on the list is left as it is. A port, query string, fragment or user name in a reported URL is not part of the entry, so the block can be wider than the URL; the approval then says so. Choose a block list that an access rule uses: an entry blocks nothing otherwise. A domain entry can also block its subdomains, and an IPv4 entry blocks every site served from that address. A URL on an IP address is refused. Protected domains are not submitted. One destination is handled per run, and nothing is removed. An alert run that creates a case also attaches up to 50 of its alerts to it. Requires a Cisco Secure Access connector whose API key can read destination lists and read and write destinations, and permission to use Security cases."
+description: "From a security alert or a destination typed by hand, check that the configured Cisco Secure Access destination list is a block list, save its contents (up to the first 2,000 entries) to a case and ask an analyst to approve, showing the list name and whether it is global. Only after approval, read the list and its type again, add the domain, URL or public IPv4 address and read the list once more to confirm it is there. These checks are best effort: another administrator can still change the list between the last check and the add. A declined or unanswered request adds nothing, and an entry already on the list is left as it is. A port, query string, fragment or user name in a reported URL is not part of the entry, so the block can be wider than the URL; the approval then says so. Choose a block list that an access rule uses: an entry blocks nothing otherwise. A domain entry can also block its subdomains, and an IPv4 entry blocks every site served from that address. A URL with a path on an IP address is refused; without a path, the whole address is blocked. Protected domains are not submitted. One destination is handled per run, and nothing is removed. An alert run that creates a case also attaches up to 50 of its alerts to it. Requires a Cisco Secure Access connector whose API key can read destination lists and read and write destinations, and permission to use Security cases."
 tags:
   - cisco-secure-access
   - network-security
@@ -126,7 +126,7 @@ steps:
         {%- if t == '' -%}{%- assign seen_field = a.destination.domain | default: a['destination.domain'] -%}{%- assign t = seen_field | join: '' -%}{%- endif -%}
         {%- if t == '' -%}{%- assign seen_field = a.dns.question.name | default: a['dns.question.name'] -%}{%- assign t = seen_field | join: '' -%}{%- endif -%}
         {%- if t == '' -%}{%- assign seen_field = a.destination.ip | default: a['destination.ip'] -%}{%- assign t = seen_field | join: '' -%}{%- endif -%}
-        {%- if t == '' -%}!{% echo ' ' %}{%- else -%}{%- assign no_values = '' | split: '' -%}{%- assign values = no_values | concat: seen_field -%}{%- for x in values -%}{{- x | replace: ' ', '%20' -}}{% echo ' ' %}{%- endfor -%}{%- endif -%}
+        {%- if t == '' -%}!{% echo ' ' %}{%- else -%}{%- assign no_values = '' | split: '' -%}{%- assign values = no_values | concat: seen_field -%}{%- for x in values -%}{%- assign x_code = x | url_encode -%}{%- if x_code contains '%C2%A0' or x_code contains '%E1%9A%80' or x_code contains '%E2%80' or x_code contains '%E2%81%9F' or x_code contains '%E3%80%80' or x_code contains '%EF%BB%BF' -%}{{- x | replace: ' ', '%20' -}}{%- else -%}{%- assign kept = x | strip | replace: ' ', '%20' -%}{%- if kept == '' -%}!{%- else -%}{{- kept -}}{%- endif -%}{%- endif -%}{% echo ' ' %}{%- endfor -%}{%- endif -%}
         {%- endfor -%}
         {%- endcapture -%}
         {%- assign items = reported | split: ' ' -%}
@@ -388,7 +388,7 @@ steps:
     type: workflow.fail
     if: "${{ variables.destination_state != 'ok' }}"
     with:
-      message: "The destination was rejected ({{ variables.destination_state }}).{% if variables.destination_state == 'ip_with_path' %} Address ranges and URLs on an IP address are not supported: enter the bare address to block it.{% endif %}{% if variables.destination_state == 'backslash' %} The address has a backslash, which browsers read as /, so it is not clear which host is meant.{% endif %}{% if variables.destination_state == 'user_info' %} The part before the @ cannot be told apart from the host name. Remove the user name and password.{% endif %}{% if variables.destination_state == 'email' %} It looks like an email address. If the whole mail domain should be blocked, enter the domain alone.{% endif %}{% if variables.destination_state == 'white_space' %} It has a space or line break inside. Give one destination per run.{% endif %}{% if variables.destination_state == 'bad_scheme' %} Only http and https URLs, or a plain domain name or address, are accepted.{% endif %}{% if variables.destination_state == 'bad_characters' %} A character is not supported, or the port is not a number from 0 to 65535. A URL path may use only letters, digits and - . _ ~ / % + = : , @ ( ), so a path with & or ; is refused: to block the whole site, enter the domain alone.{% endif %} Give one domain name, URL or public IPv4 address in plain ASCII, up to 1024 characters. International domain names must be in their xn-- form. Nothing was changed."
+      message: "The destination was rejected ({{ variables.destination_state }}).{% if variables.destination_state == 'ip_with_path' %} Address ranges and URLs with a path on an IP address are not supported: enter the bare address to block it.{% endif %}{% if variables.destination_state == 'backslash' %} The address has a backslash, which browsers read as /, so it is not clear which host is meant.{% endif %}{% if variables.destination_state == 'user_info' %} The part before the @ cannot be told apart from the host name. Remove the user name and password.{% endif %}{% if variables.destination_state == 'email' %} It looks like an email address. If the whole mail domain should be blocked, enter the domain alone.{% endif %}{% if variables.destination_state == 'white_space' %} It has a space or line break inside. Give one destination per run.{% endif %}{% if variables.destination_state == 'bad_scheme' %} Only http and https URLs, or a plain domain name or address, are accepted.{% endif %}{% if variables.destination_state == 'bad_characters' %} A character is not supported, or the port is not a number from 0 to 65535. A URL path may use only letters, digits and - . _ ~ / % + = : , @ ( ), so a path with & or ; is refused: to block the whole site, enter the domain alone.{% endif %} Give one domain name, URL or public IPv4 address in plain ASCII, up to 1024 characters. International domain names must be in their xn-- form. Nothing was changed."
   - # A protected domain, a subdomain of one and a parent domain of one are never
     # submitted: a domain entry can also cover its subdomains.
     name: check_protected
@@ -655,46 +655,39 @@ steps:
             extractObservables: false
         on-failure:
           continue: true
-      - name: set_new_case
+      - # Without a case every case comment is skipped, and the run ends failed.
+        name: set_new_case
         type: data.set
         with:
           case_id: "{{ steps.create_case.output.case.id | default: '' }}"
+          evidence_state: "{% if steps.create_case.error or steps.create_case.output.case.id == nil %}incomplete{% else %}{{ variables.evidence_state }}{% endif %}"
       - name: attach_if_alert_run
         type: if
         condition: "${{ variables.alert_id != '' and variables.case_id != '' }}"
         steps:
-          - # Only the alert id and index are passed to the loop, not the alert content.
+          - # At most max_attached_alerts alerts are attached; the destinations of all
+            # alerts were already read.
             name: list_alert_refs
             type: data.set
             with:
-              alert_refs: "{% for a in event.alerts limit: consts.max_attached_alerts %}{{ a._id }}|{{ a._index }} {% endfor %}"
-          - name: start_attach_count
+              attach_ran: "yes"
+              alert_refs: "[{% for a in event.alerts limit: consts.max_attached_alerts %}{% unless forloop.first %},{% endunless %}{\"alertId\":{{ a._id | json }},\"index\":{{ a._index | json }}}{% endfor %}]"
+          - # One call for all alerts: either all are attached or none. A later run for
+            # the same alert then finds this case. Alert status is not synced.
+            name: attach_alerts
+            type: cases.addAlerts
+            with:
+              case_id: "{{ variables.case_id }}"
+              alerts: "${{ variables.alert_refs | json_parse }}"
+            on-failure:
+              continue: true
+          - name: count_attached
             type: data.set
             with:
-              attach_ran: "yes"
-          - # At most max_attached_alerts alerts are attached; the destinations of all
-            # alerts were already read.
-            name: attach_alerts
-            type: foreach
-            foreach: "{{ variables.alert_refs | split: ' ' | json }}"
-            steps:
-              - # A later run for the same alert then finds this case. Alert status is not
-                # synced.
-                name: attach_alert
-                type: cases.addAlerts
-                with:
-                  case_id: "{{ variables.case_id }}"
-                  alerts:
-                    - alertId: "{{ foreach.item | split: '|' | first }}"
-                      index: "{{ foreach.item | split: '|' | last }}"
-                on-failure:
-                  continue: true
-              - name: count_attached
-                type: data.set
-                with:
-                  alerts_attached: "{% if steps.attach_alert.error %}{{ variables.alerts_attached }}{% else %}{{ variables.alerts_attached | plus: 1 }}{% endif %}"
+              alerts_attached: "{% if steps.attach_alerts.error %}0{% else %}{{ variables.alert_refs | json_parse | size }}{% endif %}"
   - name: record_request
     type: cases.addComment
+    if: "${{ variables.case_id != '' }}"
     with:
       case_id: "{{ variables.case_id }}"
       comment: |-
@@ -720,36 +713,41 @@ steps:
     type: data.set
     with:
       evidence_state: "{% if steps.record_request.error %}incomplete{% else %}{{ variables.evidence_state }}{% endif %}"
-  - # The contents of the list go to the case before the approval, so they stay
-    # even if the request is declined. A failed read or write is remembered and
-    # fails the run at the end.
+  - # Page 1 is the first read. The contents of the list go to the case before the
+    # approval, so they stay even if the request is declined. A failed read or
+    # write is remembered and fails the run at the end.
     name: save_list_before
     type: foreach
     foreach: "{{ variables.page_list | split: ' ' | json }}"
     steps:
-      - name: read_before_page
-        type: cisco_secure_access.listDestinations
-        connector-id: __install__.cisco-secure-access-connector
-        with:
-          destinationListId: "${{ consts.destination_list_id }}"
-          page: "${{ foreach.item | plus: 0 }}"
-          limit: 100
-        on-failure:
-          retry:
-            max-attempts: 2
-            delay: "3s"
-          continue: true
+      - name: read_before_page_if_later
+        type: if
+        condition: "${{ foreach.item != '1' }}"
+        steps:
+          - name: read_before_page
+            type: cisco_secure_access.listDestinations
+            connector-id: __install__.cisco-secure-access-connector
+            with:
+              destinationListId: "${{ consts.destination_list_id }}"
+              page: "${{ foreach.item | plus: 0 }}"
+              limit: 100
+            on-failure:
+              retry:
+                max-attempts: 2
+                delay: "3s"
+              continue: true
       - name: record_before_page
         type: cases.addComment
+        if: "${{ variables.case_id != '' }}"
         with:
           case_id: "{{ variables.case_id }}"
           comment: |-
             **Cisco Secure Access destination list {{ consts.destination_list_id }} before any change**, page {{ foreach.item }} of {{ variables.page_count }}
             Entries in the list: {{ variables.entries_before }}.{% if variables.capped == 'yes' %} Only the first {{ variables.page_cap }} pages of 100 entries are read and saved.{% endif %}
-            {% if steps.read_before_page.error %}This page could not be read.{% else %}{% assign n = steps.read_before_page.output.data | size %}{% if n == 0 %}This page has no entries.{% endif %}{% endif %}
+            {% if foreach.item == '1' %}{% assign rows = steps.read_list_first.output.data %}{% else %}{% assign rows = steps.read_before_page.output.data %}{% endif %}{% if steps.read_before_page.error %}This page could not be read.{% else %}{% assign n = rows | size %}{% if n == 0 %}This page has no entries.{% endif %}{% endif %}
 
             ~~~json
-            {% for e in steps.read_before_page.output.data %}{% assign d = e.destination | truncate: 180 | json %}{% assign n = d | size %}{"destination":{% if n > 190 %}{{ d | slice: 0, 186 }}..."{% else %}{{ d }}{% endif %},"type":{{ e.type | json | truncate: 20 }},"createdAt":{{ e.createdAt | json | truncate: 30 }}}
+            {% for e in rows %}{% assign d = e.destination | truncate: 180 | json %}{% assign n = d | size %}{% if n > 190 %}{% assign d = e.destination | truncate: 30 | json %}{% endif %}{"destination":{{ d }},"type":{{ e.type | truncate: 20 | json }},"createdAt":{{ e.createdAt | truncate: 30 | json }}}
             {% endfor %}~~~
         on-failure:
           continue: true
@@ -761,7 +759,8 @@ steps:
             {%- assign tail = target | slice: -1 -%}
             {%- if tail == '/' -%}{%- assign keep = target | size | minus: 1 -%}{%- assign target = target | slice: 0, keep -%}{%- endif -%}
             {%- assign hit = variables.listed_before -%}
-            {%- for e in steps.read_before_page.output.data -%}
+            {%- if foreach.item == '1' -%}{%- assign rows = steps.read_list_first.output.data -%}{%- else -%}{%- assign rows = steps.read_before_page.output.data -%}{%- endif -%}
+            {%- for e in rows -%}
             {%- assign d = e.destination | default: '' | strip -%}
             {%- assign head = d | slice: 0, 8 | downcase -%}
             {%- if head == 'https://' -%}{%- assign d = d | slice: 8, 4000 -%}{%- endif -%}
@@ -790,6 +789,7 @@ steps:
           outcome: already_listed
       - name: record_already_listed
         type: cases.addComment
+        if: "${{ variables.case_id != '' }}"
         with:
           case_id: "{{ variables.case_id }}"
           comment: |-
@@ -840,7 +840,75 @@ steps:
         type: if
         condition: "${{ steps.ask_approval.output.response.approved == true }}"
         steps:
-          - # The approval can wait for hours: read the list again before the change.
+          - # The approval can wait for hours: the list itself is checked again first,
+            # then its entries.
+            name: reread_target_list
+            type: cisco_secure_access.listDestinationLists
+            connector-id: __install__.cisco-secure-access-connector
+            with:
+              destinationListId: "${{ consts.destination_list_id }}"
+              page: 1
+              limit: 100
+            on-failure:
+              retry:
+                max-attempts: 2
+                delay: "3s"
+              continue: true
+          - name: check_target_again
+            type: data.set
+            with:
+              now_list_state: |-
+                {%- assign list = steps.reread_target_list.output.data | first -%}
+                {%- if steps.reread_target_list.error or list == nil -%}unreadable
+                {%- elsif list.access != 'block' -%}not_block
+                {%- else -%}ok
+                {%- endif -%}
+              now_list_access: "{% assign list = steps.reread_target_list.output.data | first %}{{ list.access | default: '' }}"
+              now_list_name: "{% assign list = steps.reread_target_list.output.data | first %}{{ list.name | default: '' }}"
+              now_list_global: "{% assign list = steps.reread_target_list.output.data | first %}{{ list.isGlobal }}"
+          - name: compare_target
+            type: data.set
+            with:
+              now_list_changed: "{% if variables.now_list_state != 'ok' or variables.now_list_name != variables.list_name or variables.now_list_global != variables.list_global %}yes{% else %}no{% endif %}"
+          - # The reason goes to the case before the run fails. If this write fails, the
+            # run goes on to the same failure.
+            name: record_target_unreadable_now
+            type: cases.addComment
+            if: "${{ variables.case_id != '' and variables.now_list_state == 'unreadable' }}"
+            with:
+              case_id: "{{ variables.case_id }}"
+              comment: |-
+                **Workflow result: failed after approval, nothing added**
+                The destination list could not be read again after the approval.
+                Destination: `{{ variables.destination }}`
+                {{ variables.list_line }}
+            on-failure:
+              continue: true
+          - name: fail_if_target_unreadable_now
+            type: workflow.fail
+            if: "${{ variables.now_list_state == 'unreadable' }}"
+            with:
+              message: "The request was approved, but destination list {{ consts.destination_list_id }} could not be read again: {{ steps.reread_target_list.error.message | default: 'no list returned' | truncate: 300 }}. Nothing was changed. Run the workflow again."
+          - # The reason goes to the case before the run fails. If this write fails, the
+            # run goes on to the same failure.
+            name: record_target_changed
+            type: cases.addComment
+            if: "${{ variables.case_id != '' and variables.now_list_changed == 'yes' }}"
+            with:
+              case_id: "{{ variables.case_id }}"
+              comment: |-
+                **Workflow result: failed after approval, nothing added**
+                The destination list changed while the request was waiting (type, name or global setting).
+                Destination: `{{ variables.destination }}`
+                {{ variables.list_line }}
+            on-failure:
+              continue: true
+          - name: fail_if_target_changed
+            type: workflow.fail
+            if: "${{ variables.now_list_changed == 'yes' }}"
+            with:
+              message: "The request was approved, but destination list {{ consts.destination_list_id }} changed while it waited (access now {{ variables.now_list_access | default: 'not reported' }}, name or global setting may differ). Nothing was changed. Run the workflow again to review the current list."
+          - # The entries are read again before the change.
             name: reread_first
             type: cisco_secure_access.listDestinations
             connector-id: __install__.cisco-secure-access-connector
@@ -861,7 +929,7 @@ steps:
             # run goes on to the same failure.
             name: record_reread_failed
             type: cases.addComment
-            if: "${{ variables.reread_state == 'failed' }}"
+            if: "${{ variables.case_id != '' and variables.reread_state == 'failed' }}"
             with:
               case_id: "{{ variables.case_id }}"
               comment: |-
@@ -896,18 +964,22 @@ steps:
             type: foreach
             foreach: "{{ variables.page_list | split: ' ' | json }}"
             steps:
-              - name: reread_page
-                type: cisco_secure_access.listDestinations
-                connector-id: __install__.cisco-secure-access-connector
-                with:
-                  destinationListId: "${{ consts.destination_list_id }}"
-                  page: "${{ foreach.item | plus: 0 }}"
-                  limit: 100
-                on-failure:
-                  retry:
-                    max-attempts: 2
-                    delay: "3s"
-                  continue: true
+              - name: reread_page_if_later
+                type: if
+                condition: "${{ foreach.item != '1' }}"
+                steps:
+                  - name: reread_page
+                    type: cisco_secure_access.listDestinations
+                    connector-id: __install__.cisco-secure-access-connector
+                    with:
+                      destinationListId: "${{ consts.destination_list_id }}"
+                      page: "${{ foreach.item | plus: 0 }}"
+                      limit: 100
+                    on-failure:
+                      retry:
+                        max-attempts: 2
+                        delay: "3s"
+                      continue: true
               - name: check_now_page
                 type: data.set
                 with:
@@ -916,7 +988,8 @@ steps:
                     {%- assign tail = target | slice: -1 -%}
                     {%- if tail == '/' -%}{%- assign keep = target | size | minus: 1 -%}{%- assign target = target | slice: 0, keep -%}{%- endif -%}
                     {%- assign hit = variables.listed_now -%}
-                    {%- for e in steps.reread_page.output.data -%}
+                    {%- if foreach.item == '1' -%}{%- assign rows = steps.reread_first.output.data -%}{%- else -%}{%- assign rows = steps.reread_page.output.data -%}{%- endif -%}
+                    {%- for e in rows -%}
                     {%- assign d = e.destination | default: '' | strip -%}
                     {%- assign head = d | slice: 0, 8 | downcase -%}
                     {%- if head == 'https://' -%}{%- assign d = d | slice: 8, 4000 -%}{%- endif -%}
@@ -938,7 +1011,7 @@ steps:
             # run goes on to the same failure.
             name: record_recheck_incomplete
             type: cases.addComment
-            if: "${{ variables.listed_now == 'no' and variables.now_gaps == 'yes' }}"
+            if: "${{ variables.case_id != '' and variables.listed_now == 'no' and variables.now_gaps == 'yes' }}"
             with:
               case_id: "{{ variables.case_id }}"
               comment: |-
@@ -957,69 +1030,6 @@ steps:
             type: if
             condition: "${{ variables.listed_now == 'no' }}"
             steps:
-              - # Checked again directly before the change: the approval can wait for hours.
-                name: reread_target_list
-                type: cisco_secure_access.listDestinationLists
-                connector-id: __install__.cisco-secure-access-connector
-                with:
-                  destinationListId: "${{ consts.destination_list_id }}"
-                  page: 1
-                  limit: 100
-                on-failure:
-                  retry:
-                    max-attempts: 2
-                    delay: "3s"
-                  continue: true
-              - name: check_target_again
-                type: data.set
-                with:
-                  now_list_state: |-
-                    {%- assign list = steps.reread_target_list.output.data | first -%}
-                    {%- if steps.reread_target_list.error or list == nil -%}unreadable
-                    {%- elsif list.access != 'block' -%}not_block
-                    {%- else -%}ok
-                    {%- endif -%}
-                  now_list_access: "{% assign list = steps.reread_target_list.output.data | first %}{{ list.access | default: '' }}"
-                  now_list_name: "{% assign list = steps.reread_target_list.output.data | first %}{{ list.name | default: '' }}"
-                  now_list_global: "{% assign list = steps.reread_target_list.output.data | first %}{{ list.isGlobal }}"
-              - # The reason goes to the case before the run fails. If this write fails, the
-                # run goes on to the same failure.
-                name: record_target_unreadable_now
-                type: cases.addComment
-                if: "${{ variables.now_list_state == 'unreadable' }}"
-                with:
-                  case_id: "{{ variables.case_id }}"
-                  comment: |-
-                    **Workflow result: failed after approval, nothing added**
-                    The destination list could not be read again directly before the add.
-                    Destination: `{{ variables.destination }}`
-                    {{ variables.list_line }}
-                on-failure:
-                  continue: true
-              - name: fail_if_target_unreadable_now
-                type: workflow.fail
-                if: "${{ variables.now_list_state == 'unreadable' }}"
-                with:
-                  message: "The request was approved, but destination list {{ consts.destination_list_id }} could not be read again: {{ steps.reread_target_list.error.message | default: 'no list returned' | truncate: 300 }}. Nothing was changed. Run the workflow again."
-              - # The reason goes to the case before the run fails. If this write fails, the
-                # run goes on to the same failure.
-                name: record_target_changed
-                type: cases.addComment
-                if: "${{ variables.now_list_state != 'ok' or variables.now_list_name != variables.list_name or variables.now_list_global != variables.list_global }}"
-                with:
-                  case_id: "{{ variables.case_id }}"
-                  comment: |-
-                    **Workflow result: failed after approval, nothing added**
-                    The destination list changed while the request was waiting (type, name or global setting).
-                    Destination: `{{ variables.destination }}`
-                    {{ variables.list_line }}
-                on-failure:
-                  continue: true
-              - name: fail_if_target_changed
-                type: workflow.fail
-                if: "${{ variables.now_list_state != 'ok' or variables.now_list_name != variables.list_name or variables.now_list_global != variables.list_global }}"
-                with:
-                  message: "The request was approved, but destination list {{ consts.destination_list_id }} changed while it waited (access now {{ variables.now_list_access | default: 'not reported' }}, name or global setting may differ). Nothing was changed. Run the workflow again to review the current list."
               - # The only change to Cisco Secure Access. It is never retried. After an error
                 # the list is still read, because the entry may have been saved.
                 name: add_destination
@@ -1083,18 +1093,22 @@ steps:
                 type: foreach
                 foreach: "{{ variables.page_list | split: ' ' | json }}"
                 steps:
-                  - name: read_after_page
-                    type: cisco_secure_access.listDestinations
-                    connector-id: __install__.cisco-secure-access-connector
-                    with:
-                      destinationListId: "${{ consts.destination_list_id }}"
-                      page: "${{ foreach.item | plus: 0 }}"
-                      limit: 100
-                    on-failure:
-                      retry:
-                        max-attempts: 2
-                        delay: "3s"
-                      continue: true
+                  - name: read_after_page_if_later
+                    type: if
+                    condition: "${{ foreach.item != '1' }}"
+                    steps:
+                      - name: read_after_page
+                        type: cisco_secure_access.listDestinations
+                        connector-id: __install__.cisco-secure-access-connector
+                        with:
+                          destinationListId: "${{ consts.destination_list_id }}"
+                          page: "${{ foreach.item | plus: 0 }}"
+                          limit: 100
+                        on-failure:
+                          retry:
+                            max-attempts: 2
+                            delay: "3s"
+                          continue: true
                   - name: check_after_page
                     type: data.set
                     with:
@@ -1103,7 +1117,8 @@ steps:
                         {%- assign tail = target | slice: -1 -%}
                         {%- if tail == '/' -%}{%- assign keep = target | size | minus: 1 -%}{%- assign target = target | slice: 0, keep -%}{%- endif -%}
                         {%- assign hit = variables.listed_after -%}
-                        {%- for e in steps.read_after_page.output.data -%}
+                        {%- if foreach.item == '1' -%}{%- assign rows = steps.read_after_first.output.data -%}{%- else -%}{%- assign rows = steps.read_after_page.output.data -%}{%- endif -%}
+                        {%- for e in rows -%}
                         {%- assign d = e.destination | default: '' | strip -%}
                         {%- assign head = d | slice: 0, 8 | downcase -%}
                         {%- if head == 'https://' -%}{%- assign d = d | slice: 8, 4000 -%}{%- endif -%}
@@ -1126,7 +1141,8 @@ steps:
                         {%- if tail == '/' -%}{%- assign keep = target | size | minus: 1 -%}{%- assign target = target | slice: 0, keep -%}{%- endif -%}
                         {%- assign target_low = target | downcase -%}
                         {%- assign hit = variables.case_variant_after -%}
-                        {%- for e in steps.read_after_page.output.data -%}
+                        {%- if foreach.item == '1' -%}{%- assign rows = steps.read_after_first.output.data -%}{%- else -%}{%- assign rows = steps.read_after_page.output.data -%}{%- endif -%}
+                        {%- for e in rows -%}
                         {%- assign d = e.destination | default: '' | strip -%}
                         {%- assign head = d | slice: 0, 8 | downcase -%}
                         {%- if head == 'https://' -%}{%- assign d = d | slice: 8, 4000 -%}{%- endif -%}
@@ -1157,6 +1173,7 @@ steps:
                     {%- endif -%}
               - name: record_result
                 type: cases.addComment
+                if: "${{ variables.case_id != '' }}"
                 with:
                   case_id: "{{ variables.case_id }}"
                   comment: |-
@@ -1177,12 +1194,12 @@ steps:
                 type: workflow.fail
                 if: "${{ variables.outcome == 'add_failed' }}"
                 with:
-                  message: "Cisco Secure Access returned an error for the add of {{ variables.destination }} and the list did not show the entry when it was read again: {{ steps.add_destination.error.message | default: 'no detail' | truncate: 300 }}. Cisco rejects some URLs of high-volume domains.{% if variables.case_id != '' %} See case {{ variables.case_id }}.{% else %} No case could be created.{% endif %}"
+                  message: "Cisco Secure Access returned an error for the add of {{ variables.destination }} and the list did not show the entry when it was read again: {{ steps.add_destination.error.message | default: 'no detail' | truncate: 300 }}. Cisco rejects some URLs of high-volume domains.{% if variables.case_id == '' %} No case could be created.{% elsif steps.record_result.error %} This result could not be written to case {{ variables.case_id }}.{% else %} See case {{ variables.case_id }}.{% endif %}"
               - name: fail_if_not_confirmed
                 type: workflow.fail
                 if: "${{ variables.outcome != 'added_to_block_list' }}"
                 with:
-                  message: "Requested, not confirmed ({{ variables.outcome }}). Add request: {{ variables.add_state }}.{% if variables.add_state == 'failed' %} Cisco Secure Access reported: {{ steps.add_destination.error.message | default: 'no detail' | truncate: 300 }}.{% endif %}{% if variables.case_variant_after == 'yes' %} The list has an entry that differs only in the letter case of the path.{% endif %} Check destination list {{ consts.destination_list_id }} in Cisco Secure Access for {{ variables.destination }} before relying on the block.{% if variables.case_id != '' %} See case {{ variables.case_id }}.{% else %} No case could be created.{% endif %}"
+                  message: "Requested, not confirmed ({{ variables.outcome }}). Add request: {{ variables.add_state }}.{% if variables.add_state == 'failed' %} Cisco Secure Access reported: {{ steps.add_destination.error.message | default: 'no detail' | truncate: 300 }}.{% endif %}{% if variables.case_variant_after == 'yes' %} The list has an entry that differs only in the letter case of the path.{% endif %} Check destination list {{ consts.destination_list_id }} in Cisco Secure Access for {{ variables.destination }} before relying on the block.{% if variables.case_id == '' %} No case could be created.{% elsif steps.record_result.error %} This result could not be written to case {{ variables.case_id }}.{% else %} See case {{ variables.case_id }}.{% endif %}"
             else:
               - name: set_listed_meanwhile
                 type: data.set
@@ -1190,6 +1207,7 @@ steps:
                   outcome: listed_during_approval
               - name: record_listed_meanwhile
                 type: cases.addComment
+                if: "${{ variables.case_id != '' }}"
                 with:
                   case_id: "{{ variables.case_id }}"
                   comment: |-
@@ -1205,6 +1223,7 @@ steps:
               outcome: "{% if steps.ask_approval.error %}approval_unanswered{% else %}declined{% endif %}"
           - name: record_declined
             type: cases.addComment
+            if: "${{ variables.case_id != '' }}"
             with:
               case_id: "{{ variables.case_id }}"
               comment: |-
@@ -1217,12 +1236,23 @@ steps:
             type: workflow.fail
             if: "${{ variables.outcome == 'approval_unanswered' }}"
             with:
-              message: "The approval ended without an answer (timed out or the step failed). Nothing was changed in Cisco Secure Access.{% if variables.case_id != '' %} See case {{ variables.case_id }}.{% else %} No case could be created.{% endif %}"
+              message: "The approval ended without an answer (timed out or the step failed). Nothing was changed in Cisco Secure Access.{% if variables.case_id == '' %} No case could be created.{% elsif steps.record_declined.error %} This result could not be written to case {{ variables.case_id }}.{% else %} See case {{ variables.case_id }}.{% endif %}"
+  - # Only one of these comments is written per run. Without it the case does not
+    # show how the run ended.
+    name: check_result_note
+    type: data.set
+    with:
+      result_note: "{% if steps.record_result.error or steps.record_listed_meanwhile.error or steps.record_declined.error or steps.record_already_listed.error %}failed{% else %}saved{% endif %}"
   - name: fail_if_evidence_incomplete
     type: workflow.fail
     if: "${{ variables.evidence_state != 'ok' }}"
     with:
-      message: "The run finished with result {{ variables.outcome }} for {{ variables.destination }} on destination list {{ consts.destination_list_id }}, but {% if variables.add_state == 'not_run' %}the saved evidence is incomplete: a list read or a case write failed. This run changed nothing.{% else %}the evidence from before the change is incomplete: a list read or a case write failed.{% endif %} Check the list in Cisco Secure Access.{% if variables.case_id != '' %} See case {{ variables.case_id }}.{% else %} No case could be created.{% endif %}"
+      message: "The run finished with result {{ variables.outcome }} for {{ variables.destination }} on destination list {{ consts.destination_list_id }}, but {% if variables.add_state == 'not_run' %}the saved evidence is incomplete: a list read or a case write failed. This run changed nothing.{% else %}the evidence from before the change is incomplete: a list read or a case write failed.{% endif %} Check the list in Cisco Secure Access.{% if variables.case_id == '' %} No case could be created.{% elsif variables.result_note == 'failed' %} This result could not be written to case {{ variables.case_id }}.{% else %} See case {{ variables.case_id }}.{% endif %}"
+  - name: fail_if_result_not_recorded
+    type: workflow.fail
+    if: "${{ variables.result_note == 'failed' }}"
+    with:
+      message: "The run finished with result {{ variables.outcome }} for {{ variables.destination }} on destination list {{ consts.destination_list_id }}, but this result could not be written to case {{ variables.case_id }}. {% if variables.add_state == 'not_run' %}This run changed nothing.{% else %}The entry was added by this run. Record it in a case by hand.{% endif %}"
   - name: report
     type: workflow.output
     with:
