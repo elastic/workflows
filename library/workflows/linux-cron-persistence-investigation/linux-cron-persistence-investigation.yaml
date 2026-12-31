@@ -1,0 +1,1958 @@
+template-metadata:
+  slug: linux-cron-persistence-investigation
+  version: "1.0.0"
+  availability: ">=9.6.0"
+  name: Linux Cron Persistence Investigation
+  description: >-
+    Investigate Linux crontab and periodic Cron script changes in Security
+    Cases. Always attempt to show the current file contents, identify referenced
+    files, enrich their metadata and hashes, and provide an evidence-based
+    verdict. Requires Elastic Defend Execute, file and process events, alert
+    access and Security Cases.
+  solutions: [security]
+  categories: [hunting, enrichment, case-management]
+  install:
+    form:
+      - name: fleet-days
+        label: Fleet history before the file event
+        inputType: select
+        default: "7"
+        options:
+          - { value: "1", label: 1 day }
+          - { value: "7", label: 7 days }
+          - { value: "30", label: 30 days }
+      - name: virustotal-enabled
+        label: Look up SHA-256 hashes in VirusTotal
+        description: Sends only SHA-256 hashes, never files or paths. Requires a connector and quota for up to 25 lookups per alert by default.
+        inputType: boolean
+        default: false
+      - name: virustotal-connector
+        label: VirusTotal connector (optional)
+        inputType: connector
+        connectorType: .virustotal
+        required: false
+name: Linux Cron Persistence Investigation
+description: >-
+  Attach to Cron Job Created or Modified, or compatible Linux file alerts
+  carrying host.id, file.path and source time. Alert runs use Elastic Defend
+  Execute to read the current Cron file and inspect supported referenced paths.
+  Common credential patterns are masked, but sensitive source may remain in
+  action results, workflow logs and cases. Commands are never executed.
+  Manual runs are indexed-data previews and do not contact endpoints,
+  VirusTotal or update cases.
+enabled: true
+tags: [security, linux, elastic-defend, cron]
+triggers:
+  - type: alert
+  - type: manual
+    inputs:
+      - name: host_id
+        type: string
+        default: ""
+        description: Linux host.id for the preview.
+      - name: file_path
+        type: string
+        default: ""
+        description: Absolute path of a crontab or periodic Cron script.
+      - name: event_time
+        type: string
+        default: ""
+        description: ISO 8601 UTC time of the file event.
+      - name: writer_entity_id
+        type: string
+        default: ""
+        description: Optional writer process.entity_id to disambiguate nearby changes.
+settings:
+  timeout: 2h
+  # Serialize lookups and writes, including batches containing the same file.
+  concurrency:
+    key: "{{ workflow.id }}"
+    strategy: queue
+    max: 1
+consts:
+  fleet_days: __install__.fleet-days
+  virustotal_enabled: __install__.virustotal-enabled
+  virustotal_connector: "__install__.virustotal-connector"
+  # Per alert: 1–25 unique hashes. The strong threshold must be at least
+  # five malicious engines and greater than the weak threshold.
+  virustotal_max_hashes: 25
+  virustotal_min_detections: 1
+  virustotal_strong_detections: 5
+  # Chunk size is divisible by three so separately encoded chunks can be
+  # concatenated before decoding. Each response remains below stdout preview
+  # limits; the complete supported file is reconstructed before reporting.
+  cron_max_bytes: 65536
+  # Redaction labels can make the safe representation larger than the source.
+  # Only this already-redacted representation leaves the endpoint.
+  cron_redacted_max_bytes: 98304
+  cron_chunk_bytes: 1536
+  window_minutes: 30
+
+steps:
+  - name: prepare_targets
+    type: data.parseJson
+    source: |
+      {%- if event.alerts -%}
+        {"manual":false,"items":{{ event.alerts | json }}}
+      {%- else -%}
+        {"manual":true,"items":[{"host":{"id":{{ inputs.host_id | json }},"os":{"type":"linux"}},
+        "file":{"path":{{ inputs.file_path | json }}},"@timestamp":{{ inputs.event_time | json }},
+        "process":{"entity_id":{{ inputs.writer_entity_id | default: "" | json }}}}]}
+      {%- endif -%}
+
+  - name: investigate_files
+    type: foreach
+    foreach: "${{ steps.prepare_targets.output.items }}"
+    steps:
+      # Limit endpoint input to a single component below known scheduler roots.
+      - name: check_path
+        type: data.regexReplace
+        source: "{{ foreach.item.file.path | default: foreach.item['file.path'] | default: '' }}"
+        with:
+          pattern: '^/(?:etc/crontab|(?:etc/cron\.(?:d|hourly|daily|weekly|monthly|yearly)|var/spool/cron(?:/crontabs)?)/[a-zA-Z0-9_.-][a-zA-Z0-9_.@+-]*)$'
+          replacement: "VALID"
+      - name: target
+        type: data.parseJson
+        source: |
+          {%- assign a = foreach.item -%}
+          {%- assign manual = steps.prepare_targets.output.manual -%}
+          {%- assign path = a.file.path | default: a['file.path'] | default: "" | append: "" -%}
+          {%- assign host = a.host.id | default: a['host.id'] | default: "" | append: "" -%}
+          {%- assign os = a.host.os.type | default: a['host.os.type'] -%}
+          {%- assign anchor = a.kibana.alert.original_time | default: a['kibana.alert.original_time'] | default: a['@timestamp'] | default: "" -%}
+          {%- assign id = a._id | default: a.kibana.alert.uuid | default: a['kibana.alert.uuid'] | default: "" -%}
+          {%- assign actions = a.event.action | default: a['event.action'] | join: "," | split: "," -%}
+          {%- assign file = path | split: "/" | last -%}
+          {%- assign kind = "User crontab" -%}
+          {%- if path == "/etc/crontab" or path contains "/etc/cron.d/" -%}{%- assign kind = "System crontab" -%}
+          {%- elsif path contains "/etc/cron." -%}{%- assign kind = "Periodic script" -%}
+          {%- endif -%}
+          {%- assign reason = "" -%}
+          {%- if os != "linux" or host == "" or anchor == "" -%}
+            {%- assign reason = "Need a Linux host ID and source event time" -%}
+          {%- elsif steps.check_path.output != "VALID" or path == "VALID" or path contains ".." or file == "." or path.size > 280 or path == "/var/spool/cron/crontabs" -%}
+            {%- assign reason = "Unsupported Cron file path" -%}
+          {%- elsif a.container.id or a['container.id'] or a.orchestrator.resource.id -%}
+            {%- assign reason = "Container context; cannot attribute a host schedule" -%}
+          {%- elsif manual == false -%}
+            {%- unless actions.size == 0 or actions contains "creation" or actions contains "rename" or actions contains "modification" or actions contains "change" -%}
+              {%- assign reason = "Expected a file creation, modification or rename" -%}
+            {%- endunless -%}
+            {%- if id == "" or a._index == blank -%}{%- assign reason = "Missing alert ID or index" -%}{%- endif -%}
+          {%- endif -%}
+          {"host":{{ host | json }},"path":{{ path | json }},"kind":{{ kind | json }},"inspect_path":{{ path | json }},
+           "writer":{{ a.process.entity_id | default: a['process.entity_id'] | default: "" | json }},
+           "agent":{{ a.agent.id | default: a['agent.id'] | default: "" | json }},
+           "source":{{ a.event.id | default: a['event.id'] | default: "" | json }},
+           "anchor":{{ anchor | json }},"reason":{{ reason | json }},"id":{{ id | json }}}
+      - name: supported_target
+        type: if
+        condition: "${{ steps.target.output.reason == '' }}"
+        steps:
+          # Verify the source, never an arbitrary nearby write on this host.
+          - name: source_filters
+            type: data.parseJson
+            source: |
+              {%- assign t = steps.target.output -%}
+              [{"term":{"host.id":{{ t.host | json }}}},{"term":{"host.os.type":"linux"}},
+               {"term":{"file.path":{{ t.path | json }}}},{"terms":{"event.action":["creation","rename","modification","change"]}},
+               {"range":{"@timestamp":{"gte":{{ t.anchor | append: "||-2m" | json }},"lte":{{ t.anchor | append: "||+2m" | json }}}}}
+               {% if t.agent != blank %},{"term":{"agent.id":{{ t.agent | json }}}}{% endif %}
+               {% if t.writer != blank %},{"term":{"process.entity_id":{{ t.writer | json }}}}{% endif %}
+               {% if t.source != blank %},{"term":{"event.id":{{ t.source | json }}}}{% endif %}]
+          - name: source_event
+            type: elasticsearch.search
+            with:
+              index: logs-endpoint.events.file-*
+              allow_partial_search_results: false
+              size: 2
+              _source: ["@timestamp", event.id, event.action, agent.id, elastic.agent.id, host.name, container.id, orchestrator.resource.id, user.name, user.id,
+                file.path, file.Ext.original.path, file.size, file.hash.sha256, file.created, file.mode, file.uid,
+                process.entity_id, process.pid, process.executable, process.hash.sha256, process.entry_leader.entity_id,
+                process.entry_leader.pid, process.entry_leader.entry_meta.type,
+                process.parent.entity_id, process.parent.pid, process.parent.executable]
+              query:
+                bool:
+                  filter: "${{ steps.source_filters.output }}"
+          - name: evidence
+            type: data.parseJson
+            source: |
+              {%- assign t = steps.target.output -%}
+              {%- assign a = foreach.item -%}
+              {%- assign verified = false -%}
+              {%- assign state = "No unique source event; no case or endpoint action" -%}
+              {%- if steps.source_event.output.hits.hits.size == 1 -%}
+                {%- assign raw = steps.source_event.output.hits.hits[0]._source -%}
+                {%- unless raw.container.id or raw.orchestrator.resource.id -%}
+                  {%- assign verified = true -%}
+                  {%- assign state = "Matched one file event" -%}
+                {%- endunless -%}
+              {%- endif -%}
+              {%- assign skip = "" -%}
+              {%- if steps.prepare_targets.output.manual -%}{%- assign skip = "Manual preview uses indexed data only" -%}
+              {%- elsif verified == false or t.agent == blank or raw.agent.id != t.agent or t.writer == blank or raw.process.entity_id != t.writer -%}
+                {%- assign skip = "Endpoint or writer could not be verified" -%}
+              {%- endif -%}
+              {%- assign at = raw['@timestamp'] | default: t.anchor -%}
+              {%- assign writer = raw.process.entity_id | default: t.writer -%}
+              {%- assign parent = raw.process.parent.entity_id | default: a.process.parent.entity_id | default: "" -%}
+              {%- assign identity = raw.event.id | default: t.id -%}
+              {"at":{{ at | json }},"state":{{ state | json }},"agent":{{ raw.agent.id | default: "" | json }},
+               "fleet_agent":{{ raw.elastic.agent.id | default: raw.agent.id | default: "" | json }},
+               "verified":{{ verified }},"skip":{{ skip | json }},
+               "tag":{{ "cron-change:" | append: t.host | append: ":" | append: identity | json }},
+               "action":{{ raw.event.action | join: ", " | default: "unknown" | json }},
+               "sha":{{ raw.file.hash.sha256 | default: "" | json }},
+               "writer":{{ writer | json }},"parent":{{ parent | json }},
+               "writer_pid":{{ raw.process.pid | default: a.process.pid | default: "" | json }},
+               "writer_hash":{{ raw.process.hash.sha256 | default: a.process.hash.sha256 | default: "" | json }},
+               "parent_pid":{{ raw.process.parent.pid | default: a.process.parent.pid | default: "" | json }},
+               "parent_exe":{{ raw.process.parent.executable | default: a.process.parent.executable | default: "" | json }},
+               "event_id":{{ raw.event.id | default: a.event.id | default: "" | json }},
+               "file_leader":{{ raw.process.entry_leader | default: "" | json }},
+               "hostname":{{ raw.host.name | default: a.host.name | default: t.host | json }},
+               "user":{{ raw.user.name | default: a.user.name | default: "" | json }},
+               "uid":{{ raw.user.id | default: a.user.id | default: "" | json }},
+               "exe":{{ raw.process.executable | default: a.process.executable | default: "unknown" | json }},
+               "start":{{ at | append: "||-" | append: consts.window_minutes | append: "m" | json }},
+               "end":{{ at | append: "||+" | append: consts.window_minutes | append: "m" | json }}}
+
+          # Exact destination path, strictly before this write. A shared
+          # path does not establish identical content.
+          - name: prior_writes
+            type: elasticsearch.search
+            with:
+              index: logs-endpoint.events.file-*
+              size: 0
+              track_total_hits: true
+              allow_partial_search_results: false
+              query:
+                bool:
+                  filter:
+                    - term: { host.os.type: linux }
+                    - exists: { field: host.id }
+                    - term: { file.path: "{{ steps.target.output.path }}" }
+                    - terms: { event.action: [creation, rename, modification, change] }
+                    - range:
+                        "@timestamp":
+                          gte: "{{ steps.evidence.output.at }}||-{{ consts.fleet_days }}d"
+                          lt: "{{ steps.evidence.output.at }}"
+                  must_not:
+                    - exists: { field: container.id }
+              aggregations:
+                first_seen: { min: { field: "@timestamp" } }
+                local:
+                  filter: { term: { host.id: "{{ steps.target.output.host }}" } }
+                peers:
+                  filter:
+                    bool:
+                      must_not:
+                        - term: { host.id: "{{ steps.target.output.host }}" }
+                  aggregations:
+                    hosts: { cardinality: { field: host.id } }
+
+          - name: writer_branch
+            type: elasticsearch.search
+            if: "${{ steps.evidence.output.writer != '' or steps.evidence.output.parent != '' }}"
+            with:
+              index: logs-endpoint.events.process-*
+              size: 50
+              track_total_hits: true
+              allow_partial_search_results: false
+              sort: [_score, { "@timestamp": asc }]
+              _source: [process.entity_id, process.pid, process.executable, process.hash.sha256,
+                process.parent.entity_id, process.parent.pid, process.parent.executable, process.parent.hash.sha256, process.Ext.ancestry, process.entry_leader.entity_id,
+                process.entry_leader.pid, process.entry_leader.user.name, process.entry_leader.entry_meta.type, process.entry_leader.entry_meta.source.ip,
+                user.name, user.id]
+              query:
+                bool:
+                  filter:
+                    - term: { host.id: "{{ steps.target.output.host }}" }
+                    - term: { event.type: start }
+                    - term: { event.action: exec }
+                    - range: { "@timestamp": { gte: "{{ steps.evidence.output.at }}||-1d", lte: "{{ steps.evidence.output.end }}" } }
+                  minimum_should_match: 1
+                  should:
+                    - constant_score:
+                        filter:
+                          terms:
+                            process.entity_id:
+                              - "{{ steps.evidence.output.writer | default: 'unavailable' }}"
+                              - "{{ steps.evidence.output.parent | default: 'unavailable' }}"
+                        boost: 10
+                    - bool:
+                        filter:
+                          - range: { "@timestamp": { gte: "{{ steps.evidence.output.start }}" } }
+                        minimum_should_match: 1
+                        should:
+                          - term: { process.parent.entity_id: "{{ steps.evidence.output.writer | default: 'unavailable' }}" }
+                          - term: { process.Ext.ancestry: "{{ steps.evidence.output.writer | default: 'unavailable' }}" }
+
+          # Only score a scoped login or terminal session. Services can share
+          # an init leader; its ID alone cannot link unrelated activity.
+          - name: branch_ids
+            type: data.parseJson
+            source: |
+              {%- assign e = steps.evidence.output -%}
+              {%- assign ids = "" | split: "" -%}
+              {%- assign parents = "" | split: "" -%}
+              {%- assign children = "" | split: "" -%}
+              {%- if e.writer != "" -%}{%- assign ids = ids | push: e.writer -%}{%- endif -%}
+              {%- if e.parent != "" -%}{%- assign parents = parents | push: e.parent -%}{%- endif -%}
+              {%- for hit in steps.writer_branch.output.hits.hits -%}
+                {%- assign p = hit._source.process -%}
+                {%- if p.entity_id == e.writer -%}
+                  {%- assign origin = p.entry_leader -%}
+                  {%- assign writer = p -%}
+                  {%- for id in p.Ext.ancestry limit: 4 -%}
+                    {%- unless parents contains id -%}{%- assign parents = parents | push: id -%}{%- endunless -%}
+                  {%- endfor -%}
+                {%- elsif p.entity_id == e.parent -%}
+                  {%- assign parent = p -%}
+                  {%- assign parent_user = hit._source.user.name | default: hit._source.user.id -%}
+                {%- elsif p.entity_id != blank -%}
+                  {%- unless ids contains p.entity_id -%}
+                    {%- assign ids = ids | push: p.entity_id -%}
+                    {%- assign children = children | push: hit._source -%}
+                  {%- endunless -%}
+                {%- endif -%}
+              {%- endfor -%}
+              {"direct":{{ ids | json }},"all":{{ ids | concat: parents | json }},"origin":{{ origin | default: "" | json }},
+               "children":{{ children | json }},"parent_user":{{ parent_user | default: "" | json }},
+               "writer":{{ writer | default: "" | json }},"parent":{{ parent | default: "" | json }}}
+
+          # Mask secrets on the endpoint, then collect only that safe
+          # representation in bounded base64 chunks. Each action result is
+          # checked for truncation, and every chunk must report the same raw
+          # file identity. Never evaluate Cron commands.
+          - name: inspect_schedule
+            type: if
+            condition: "${{ steps.evidence.output.skip == '' }}"
+            steps:
+              - name: reset_inspection
+                type: data.set
+                with:
+                  schedule_collection_failed: false
+                  schedule_collection_complete: false
+                  schedule_chunk_offset: 0
+                  schedule_base64: ""
+                  schedule_sha256: ""
+                  schedule_bytes: 0
+                  schedule_redacted_bytes: 0
+                  schedule_uid: 0
+                  schedule_mode: ""
+                  schedule_stamp: ""
+                  schedule_error: ""
+              - name: read_complete_schedule
+                type: while
+                condition: "not variables.schedule_collection_failed: true and not variables.schedule_collection_complete: true"
+                max-iterations: { limit: 65, on-limit: continue }
+                steps:
+                  - name: reset_chunk_action
+                    type: data.set
+                    with:
+                      schedule_action_id: ""
+                      schedule_action_done: false
+                  - name: submit_inspection
+                    type: kibana.request
+                    on-failure: { continue: true }
+                    with:
+                      method: POST
+                      path: /api/endpoint/action/execute
+                      headers: { kbn-xsrf: "true" }
+                      body:
+                        agent_type: endpoint
+                        endpoint_ids: ["{{ steps.evidence.output.agent }}"]
+                        comment: "Read current scheduler file {{ steps.target.output.inspect_path }} for {{ steps.target.output.path }}"
+                        parameters:
+                          timeout: 30
+                          command: |
+                            export PATH=/usr/bin:/bin LC_ALL=C
+                            set -f
+                            file='{{ steps.target.output.inspect_path }}'
+                            offset={{ variables.schedule_chunk_offset }}
+                            block={{ consts.cron_chunk_bytes }}
+                            case "$file" in /etc/crontab|/etc/cron.d/*|/etc/cron.hourly/*|/etc/cron.daily/*|/etc/cron.weekly/*|/etc/cron.monthly/*|/etc/cron.yearly/*|/var/spool/cron/*|/var/spool/cron/crontabs/*) ;; *) exit 42;; esac
+                            case "$file" in *..*|*//*|*/) exit 42;; esac
+                            [ "$offset" -ge 0 ] && [ $((offset % block)) -eq 0 ] || exit 42
+                            fmt='%h %s %u %a %d:%i:%s:%Y:%Z'
+                            [ -d /proc/self/fd ] && [ -f "$file" ] && [ ! -L "$file" ] || exit 43
+                            exec 3<"$file" || exit 43
+                            [ -f /proc/self/fd/3 ] && [ "$(readlink /proc/self/fd/3)" = "$file" ] || exit 43
+                            before=$(stat -L -c "$fmt" /proc/self/fd/3) || exit 43
+                            set -- $before
+                            [ "$1" = 1 ] || exit 43
+                            bytes=$2 owner=$3 mode=$4 stamp=$5
+                            [ "$bytes" -le {{ consts.cron_max_bytes }} ] || exit 44
+                            [ "$(stat -c "$fmt" "$file")" = "$before" ] || exit 45
+                            sum=$(sha256sum /proc/self/fd/3 2>/dev/null) || exit 47
+                            sha=${sum%% *}
+                            [ "${#sha}" -eq 64 ] || exit 47
+                            umask 077
+                            tmp=$(mktemp "${TMPDIR:-/tmp}/elastic-cron-redacted.XXXXXX") || exit 48
+                            trap 'rm -f "$tmp"' 0 HUP INT TERM
+                            controls=$(printf '\001-\010\013-\037\177')
+                            cr=$(printf '\r')
+                            consumed=0 private=no hide=no
+                            while :; do
+                              line= terminated=no
+                              if IFS= read -r line; then
+                                terminated=yes
+                                consumed=$((consumed+1))
+                              elif [ -z "$line" ]; then
+                                break
+                              fi
+                              consumed=$((consumed+${#line}))
+                              [ "$consumed" -le "$bytes" ] || exit 46
+                              line=${line%"$cr"}
+                              case "$line" in *[$controls]*) exit 46;; esac
+                              lower=$(printf '%s' "$line" | tr '[:upper:]' '[:lower:]') || exit 48
+                              case "$lower" in *'-----begin '*'private key-----'*) private=yes;; esac
+                              if [ "$private" = yes ]; then
+                                safe='[redacted private key]'
+                                case "$lower" in *'-----end '*'private key-----'*) private=no;; esac
+                              else
+                                case "$lower" in *password*|*secret*|*token*|*api_key*|*api-key*|*://*:*@*) hide=yes;; esac
+                                if [ "$hide" = yes ]; then
+                                  safe='[redacted sensitive line]'
+                                  case "$line" in *\\) ;; *) hide=no;; esac
+                                else
+                                  safe=$line
+                                fi
+                              fi
+                              if [ "$terminated" = yes ]; then
+                                printf '%s\n' "$safe" || exit 48
+                              else
+                                printf '%s' "$safe" || exit 48
+                              fi
+                            done <&3 >"$tmp"
+                            [ "$consumed" -eq "$bytes" ] || exit 46
+                            redacted_bytes=$(stat -c %s "$tmp") || exit 48
+                            [ "$redacted_bytes" -le {{ consts.cron_redacted_max_bytes }} ] && [ "$offset" -le "$redacted_bytes" ] || exit 49
+                            chunk=$(dd if="$tmp" bs="$block" skip=$((offset / block)) count=1 2>/dev/null | base64 | tr -d '\r\n') || exit 48
+                            [ "$(stat -L -c "$fmt" /proc/self/fd/3)" = "$before" ] && [ "$(stat -c "$fmt" "$file")" = "$before" ] || exit 45
+                            printf '%s|%s|%s|%s|0%s|%s|%s\n' "$sha" "$bytes" "$redacted_bytes" "$owner" "$mode" "$stamp" "$chunk"
+                  - name: remember_chunk_action
+                    type: data.set
+                    with:
+                      schedule_action_id: "{{ steps.submit_inspection.output.data.id | default: '' }}"
+                  - name: poll_inspection
+                    type: while
+                    condition: 'variables.schedule_action_id: * and not variables.schedule_action_id: "" and not variables.schedule_action_done: true'
+                    max-iterations: { limit: 12, on-limit: continue }
+                    steps:
+                      - name: wait_inspection
+                        type: wait
+                        with: { duration: 5s }
+                      - name: fetch_inspection
+                        type: kibana.request
+                        on-failure: { continue: true }
+                        with:
+                          method: GET
+                          path: "/api/endpoint/action/{{ variables.schedule_action_id | url_encode }}"
+                      - name: remember_inspection
+                        type: data.set
+                        with:
+                          schedule_action_done: "{% if steps.fetch_inspection.output.data.id == variables.schedule_action_id and steps.fetch_inspection.output.data.isCompleted %}true{% else %}false{% endif %}"
+                  - name: chunk_result
+                    type: data.parseJson
+                    source: |
+                      {%- assign e = steps.evidence.output -%}
+                      {%- assign d = steps.fetch_inspection.output.data -%}
+                      {%- assign c = d.outputs[e.agent].content -%}
+                      {%- assign newline = "%0A" | url_decode -%}
+                      {%- assign reply = "" -%}
+                      {%- assign status = "" -%}
+                      {%- assign shell_code = c.shell_code | append: "" -%}
+                      {%- if steps.submit_inspection.error -%}
+                        {%- assign detail = steps.submit_inspection.error.message | default: "request rejected" | strip_newlines | truncate: 240 -%}
+                        {%- capture status -%}Inspection submission failed: {{ detail }}{%- endcapture -%}
+                      {%- elsif variables.schedule_action_id == blank -%}{%- assign status = "Inspection submission returned no action ID" -%}
+                      {%- elsif d.id != variables.schedule_action_id or d.isCompleted != true -%}{%- assign status = "Inspection timed out" -%}
+                      {%- elsif d.wasSuccessful != true -%}{%- assign status = "Endpoint inspection action failed" -%}
+                      {%- elsif shell_code == "43" -%}{%- assign status = "Cron file is missing, unreadable, linked or not a regular single-link file" -%}
+                      {%- elsif shell_code == "44" -%}{%- assign status = "Cron file exceeds the 64 KiB inspection limit" -%}
+                      {%- elsif shell_code == "45" -%}{%- assign status = "Cron file changed while it was being collected" -%}
+                      {%- elsif shell_code == "46" -%}{%- assign status = "Cron file contains unsupported control characters" -%}
+                      {%- elsif shell_code == "47" -%}{%- assign status = "SHA-256 collection is unavailable on the endpoint" -%}
+                      {%- elsif shell_code == "48" -%}{%- assign status = "Required redaction or chunk collection tools are unavailable on the endpoint" -%}
+                      {%- elsif shell_code == "49" -%}{%- assign status = "Redacted Cron content exceeds the 96 KiB inspection limit" -%}
+                      {%- elsif shell_code != "0" -%}{%- assign status = "Endpoint could not read a stable supported Cron file" -%}
+                      {%- elsif c.stdout_truncated != false -%}{%- assign status = "Inspection chunk was truncated by Endpoint" -%}
+                      {%- else -%}{%- assign reply = c.stdout | join: newline | strip -%}
+                      {%- endif -%}
+                      {%- assign parts = reply | split: "|" -%}
+                      {"status":{{ status | json }},"parts":{{ parts | json }}}
+                  - name: validate_chunk
+                    type: data.parseJson
+                    source: |
+                      {%- assign p = steps.chunk_result.output.parts -%}
+                      {%- assign status = steps.chunk_result.output.status -%}
+                      {%- assign sha = p[0] | default: "" -%}
+                      {%- assign bytes = p[1] | default: -1 | plus: 0 -%}
+                      {%- assign redacted_bytes = p[2] | default: -1 | plus: 0 -%}
+                      {%- assign uid = p[3] | default: 0 | plus: 0 -%}
+                      {%- assign mode = p[4] | default: "" -%}
+                      {%- assign stamp = p[5] | default: "" -%}
+                      {%- assign chunk = p[6] | default: "" -%}
+                      {%- assign offset = variables.schedule_chunk_offset | plus: 0 -%}
+                      {%- assign left = redacted_bytes | minus: offset -%}
+                      {%- assign wanted = consts.cron_chunk_bytes | at_most: left -%}
+                      {%- assign encoded = wanted | plus: 2 | divided_by: 3 | floor | times: 4 -%}
+                      {%- assign prior_bytes = variables.schedule_bytes | plus: 0 -%}
+                      {%- assign prior_redacted_bytes = variables.schedule_redacted_bytes | plus: 0 -%}
+                      {%- assign prior_uid = variables.schedule_uid | plus: 0 -%}
+                      {%- assign failed = false -%}
+                      {%- if status != "" or p.size != 7 or sha.size != 64 or bytes < 0 or bytes > consts.cron_max_bytes or redacted_bytes < 0 or redacted_bytes > consts.cron_redacted_max_bytes or left < 0 or chunk.size != encoded -%}
+                        {%- assign failed = true -%}
+                      {%- elsif offset == 0 and redacted_bytes > 0 and wanted <= 0 -%}{%- assign failed = true -%}
+                      {%- elsif offset > 0 and sha != variables.schedule_sha256 -%}{%- assign failed = true -%}
+                      {%- elsif offset > 0 and bytes != prior_bytes -%}{%- assign failed = true -%}
+                      {%- elsif offset > 0 and redacted_bytes != prior_redacted_bytes -%}{%- assign failed = true -%}
+                      {%- elsif offset > 0 and uid != prior_uid -%}{%- assign failed = true -%}
+                      {%- elsif offset > 0 and mode != variables.schedule_mode -%}{%- assign failed = true -%}
+                      {%- elsif offset > 0 and stamp != variables.schedule_stamp -%}{%- assign failed = true -%}
+                      {%- endif -%}
+                      {"failed":{{ failed }},"status":{{ status | default: "File identity or chunk validation failed" | json }},
+                       "sha":{{ sha | json }},"bytes":{{ bytes }},"redacted_bytes":{{ redacted_bytes }},"uid":{{ uid }},"mode":{{ mode | json }},
+                       "stamp":{{ stamp | json }},"chunk":{{ chunk | json }},
+                       "next_offset":{{ offset | plus: consts.cron_chunk_bytes }}}
+                  - name: accept_chunk
+                    type: data.set
+                    with:
+                      schedule_collection_failed: ${{ steps.validate_chunk.output.failed }}
+                      schedule_error: "{% if steps.validate_chunk.output.failed %}{{ steps.validate_chunk.output.status }}{% endif %}"
+                      schedule_sha256: "{{ steps.validate_chunk.output.sha }}"
+                      schedule_bytes: ${{ steps.validate_chunk.output.bytes }}
+                      schedule_redacted_bytes: ${{ steps.validate_chunk.output.redacted_bytes }}
+                      schedule_uid: ${{ steps.validate_chunk.output.uid }}
+                      schedule_mode: "{{ steps.validate_chunk.output.mode }}"
+                      schedule_stamp: "{{ steps.validate_chunk.output.stamp }}"
+                      schedule_base64: "{{ variables.schedule_base64 }}{{ steps.validate_chunk.output.chunk }}"
+                      schedule_chunk_offset: ${{ steps.validate_chunk.output.next_offset }}
+                  - name: completion_state
+                    type: data.parseJson
+                    source: |
+                      {%- assign failed = variables.schedule_collection_failed | append: "" -%}
+                      {%- assign offset = variables.schedule_chunk_offset | plus: 0 -%}
+                      {%- assign total = variables.schedule_redacted_bytes | plus: 0 -%}
+                      {"complete":{% if failed == "false" and offset >= total %}true{% else %}false{% endif %}}
+                  - name: mark_schedule_complete
+                    type: data.set
+                    with:
+                      schedule_collection_complete: ${{ steps.completion_state.output.complete }}
+
+          # Re-mask defensively and derive a conservative job inventory after
+          # the complete safe representation has been reconstructed.
+          - name: inspection
+            type: data.parseJson
+            source: |
+              {%- assign status = steps.evidence.output.skip -%}
+              {%- assign contents = "" -%}
+              {%- assign jobs = "" | split: "" -%}
+              {%- assign inventory_complete = true -%}
+              {%- assign collection_failed = variables.schedule_collection_failed | append: "" -%}
+              {%- assign collection_complete = variables.schedule_collection_complete | append: "" -%}
+              {%- if status == "" -%}
+                {%- if collection_failed == "true" -%}{%- assign status = variables.schedule_error | default: "Cron file collection failed" -%}
+                {%- elsif collection_complete != "true" -%}{%- assign status = "Cron file collection did not complete" -%}
+                {%- else -%}
+                  {%- assign raw = variables.schedule_base64 | base64_decode -%}
+                  {%- assign newline = "%0A" | url_decode -%}
+                  {%- assign tab = "%09" | url_decode -%}
+                  {%- assign backslash = "%5C" | url_decode -%}
+                  {%- assign lines = raw | split: newline -%}
+                  {%- assign masked = "" | split: "" -%}
+                  {%- assign private = false -%}
+                  {%- assign hide = false -%}
+                  {%- assign interpreters = "sh,bash,dash,zsh,ksh,perl,ruby" | split: "," -%}
+                  {%- assign path_chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./+-" | split: "" -%}
+                  {%- assign version_chars = "0123456789." | split: "" -%}
+                  {%- for source_line in lines -%}
+                    {%- assign lower = source_line | downcase -%}
+                    {%- if source_line == "[redacted sensitive line]" or source_line == "[redacted private key]" -%}
+                      {%- assign inventory_complete = false -%}
+                    {%- endif -%}
+                    {%- if lower contains "-----begin " and lower contains "private key-----" -%}{%- assign private = true -%}{%- endif -%}
+                    {%- if private -%}
+                      {%- assign inventory_complete = false -%}
+                      {%- assign masked = masked | push: "[redacted private key]" -%}
+                      {%- if lower contains "-----end " and lower contains "private key-----" -%}{%- assign private = false -%}{%- endif -%}
+                    {%- else -%}
+                      {%- if lower contains "password" or lower contains "secret" or lower contains "token" or lower contains "api_key" or lower contains "api-key" -%}{%- assign hide = true -%}
+                      {%- elsif lower contains "://" and lower contains ":" and lower contains "@" -%}{%- assign hide = true -%}
+                      {%- endif -%}
+                      {%- if hide -%}
+                        {%- assign inventory_complete = false -%}
+                        {%- assign masked = masked | push: "[redacted sensitive line]" -%}
+                        {%- assign last = source_line | slice: -1, 1 -%}
+                        {%- unless last == backslash -%}{%- assign hide = false -%}{%- endunless -%}
+                      {%- else -%}{%- assign masked = masked | push: source_line -%}
+                      {%- endif -%}
+                    {%- endif -%}
+                    {%- unless steps.target.output.kind == "Periodic script" -%}
+                      {%- assign line = source_line | strip -%}
+                      {%- assign first_char = line | slice: 0, 1 -%}
+                      {%- if line == "" or first_char == "#" -%}{%- continue -%}{%- endif -%}
+                      {%- assign raw_tokens = line | replace: tab, " " | split: " " -%}
+                      {%- assign tokens = "" | split: "" -%}
+                      {%- for token in raw_tokens -%}{%- if token != "" -%}{%- assign tokens = tokens | push: token -%}{%- endif -%}{%- endfor -%}
+                      {%- assign first = tokens | first | default: "" -%}
+                      {%- if first == "" or first contains "=" -%}{%- continue -%}{%- endif -%}
+                      {%- assign cursor = 0 -%}
+                      {%- assign schedule = "unparsed" -%}
+                      {%- if first_char == "@" -%}
+                        {%- assign schedule = first -%}{%- assign cursor = 1 -%}
+                      {%- elsif tokens.size >= 6 -%}
+                        {%- assign schedule = tokens | slice: 0, 5 | join: " " -%}{%- assign cursor = 5 -%}
+                      {%- else -%}{%- continue -%}
+                      {%- endif -%}
+                      {%- if schedule.size > 90 -%}{%- assign schedule = "unparsed" -%}{%- endif -%}
+                      {%- assign account = steps.target.output.path | split: "/" | last -%}
+                      {%- if steps.target.output.kind == "System crontab" -%}
+                        {%- assign account = tokens[cursor] | default: "?" -%}{%- assign cursor = cursor | plus: 1 -%}
+                      {%- endif -%}
+                      {%- if account == "" or account.size > 64 -%}{%- assign account = "?" -%}{%- endif -%}
+                      {%- assign candidate = tokens[cursor] | default: "" -%}
+                      {%- assign cursor = cursor | plus: 1 -%}
+                      {%- assign program = "hidden" -%}
+                      {%- assign candidate_prefix = candidate | slice: 0, 1 -%}
+                      {%- assign candidate_residue = candidate -%}
+                      {%- for path_char in path_chars -%}{%- assign candidate_residue = candidate_residue | remove: path_char -%}{%- endfor -%}
+                      {%- if candidate_prefix == "/" and candidate.size <= 200 and candidate_residue == "" -%}
+                        {%- unless candidate contains ".." or candidate contains "//" -%}{%- assign program = candidate -%}{%- endunless -%}
+                      {%- endif -%}
+                      {%- assign interpreter = false -%}
+                      {%- assign base = program | split: "/" | last -%}
+                      {%- if interpreters contains base -%}{%- assign interpreter = true -%}{%- endif -%}
+                      {%- assign python_prefix = base | slice: 0, 6 -%}
+                      {%- if python_prefix == "python" -%}
+                        {%- assign version = base | remove_first: "python" -%}
+                        {%- assign version_residue = version -%}
+                        {%- for version_char in version_chars -%}{%- assign version_residue = version_residue | remove: version_char -%}{%- endfor -%}
+                        {%- assign version_first = version | slice: 0, 1 -%}
+                        {%- if version == "" or version_residue == "" and "0123456789" contains version_first -%}{%- assign interpreter = true -%}{%- endif -%}
+                      {%- endif -%}
+                      {%- assign script = nil -%}
+                      {%- if interpreter -%}
+                        {%- assign candidate_script = tokens[cursor] | default: "" -%}
+                        {%- assign script_prefix = candidate_script | slice: 0, 1 -%}
+                        {%- assign script_residue = candidate_script -%}
+                        {%- for path_char in path_chars -%}{%- assign script_residue = script_residue | remove: path_char -%}{%- endfor -%}
+                        {%- if script_prefix == "/" and candidate_script.size <= 200 and script_residue == "" -%}
+                          {%- unless candidate_script contains ".." or candidate_script contains "//" -%}
+                            {%- assign script = candidate_script -%}{%- assign cursor = cursor | plus: 1 -%}
+                          {%- endunless -%}
+                        {%- endif -%}
+                      {%- endif -%}
+                      {%- assign more = false -%}
+                      {%- if tokens.size > cursor -%}{%- assign more = true -%}{%- endif -%}
+                      {%- capture job -%}{"line":{{ forloop.index }},"schedule":{{ schedule | json }},"cadence":"","zone":"host",
+                       "user":{{ account | json }},"program":{{ program | json }},"script":{% if script %}{{ script | json }}{% else %}null{% endif %},
+                       "interpreter":{{ interpreter }},"more":{{ more }}}{%- endcapture -%}
+                      {%- assign jobs = jobs | push: job -%}
+                    {%- endunless -%}
+                  {%- endfor -%}
+                  {%- assign contents = masked | join: newline -%}
+                {%- endif -%}
+              {%- endif -%}
+              {"status":{{ status | json }},"contents":{{ contents | json }},
+               "file":{"sha":{{ variables.schedule_sha256 | default: "" | json }},
+               "key":{{ variables.schedule_sha256 | default: variables.schedule_stamp | default: "" | json }},
+               "bytes":{{ variables.schedule_bytes | default: 0 }},"mode":{{ variables.schedule_mode | default: "" | json }},
+               "uid":{{ variables.schedule_uid | default: 0 }}},"inventory_complete":{{ inventory_complete }},
+               "jobs":[{{ jobs | join: "," }}]}
+
+          # Bound execution evidence to the affected revision's possible lifetime.
+          - name: next_change
+            type: elasticsearch.search
+            if: "${{ steps.evidence.output.verified == true }}"
+            with:
+              index: logs-endpoint.events.file-*
+              size: 1
+              allow_partial_search_results: false
+              sort: [{ "@timestamp": asc }]
+              _source: ["@timestamp", event.action]
+              query:
+                bool:
+                  filter:
+                    - term: { host.id: "{{ steps.target.output.host }}" }
+                    - term: { agent.id: "{{ steps.evidence.output.agent }}" }
+                    - terms: { event.action: [creation, rename, modification, change, deletion] }
+                    - range: { "@timestamp": { gt: "{{ steps.evidence.output.at }}", lte: now } }
+                  minimum_should_match: 1
+                  should:
+                    - term: { file.path: "{{ steps.target.output.path }}" }
+                    - term: { file.Ext.original.path: "{{ steps.target.output.path }}" }
+
+          # Correlate only exact paths, interpreter/script pairs or an exact
+          # scheduler shell command. Never execute or expand source text.
+          - name: run_filters
+            type: data.parseJson
+            source: |
+              {%- assign t = steps.target.output -%}
+              {%- assign e = steps.evidence.output -%}
+              {%- assign s = steps.inspection.output -%}
+              {%- assign later = steps.next_change.output.hits.hits[0]._source['@timestamp'] -%}
+              {%- assign since = e.at -%}
+              {%- assign until = e.at | append: "||+24h" -%}
+              {%- if later -%}
+                {%- assign cutoff = e.at | date: "%s", 0 | plus: 86400 -%}
+                {%- assign changed = later | date: "%s", 0 | plus: 0 -%}
+                {%- if changed < cutoff -%}{%- assign until = later -%}{%- endif -%}
+              {%- endif -%}
+              {%- assign reason = "" -%}
+              {%- assign clauses = "" | split: "" -%}
+              {%- if e.verified == false or e.agent == blank -%}{%- assign reason = "No verified source agent" -%}
+              {%- elsif t.kind == "Periodic script" -%}
+                {%- capture script -%}{"term":{"process.executable":{"value":{{ t.path | json }},"_name":"script"}}}{%- endcapture -%}
+                {%- capture arg -%}{"bool":{"_name":"script argument","filter":[{"term":{"process.args":{{ t.path | json }}}},{"terms":{"process.name":["sh","bash","dash","ksh","zsh","perl","ruby","python","python3"]}}]}}{%- endcapture -%}
+                {%- assign clauses = clauses | push: script | push: arg -%}
+              {%- elsif s.status != blank -%}{%- assign reason = "Current schedule unavailable" -%}
+              {%- elsif later -%}
+                {%- assign reason = "Current entries may belong to a later revision" -%}
+              {%- elsif e.sha != blank and s.file.sha != blank and e.sha != s.file.sha -%}
+                {%- assign reason = "File hash differs from the original write" -%}
+              {%- else -%}
+                {%- assign newline = "%0A" | url_decode -%}
+                {%- assign source_lines = s.contents | split: newline -%}
+                {%- for job in s.jobs limit: 128 -%}
+                  {%- assign prefix = job.program | slice: 0, 1 -%}
+                  {%- if job.user == "?" or job.schedule == "unparsed" or job.check == "invalid schedule" or job.check == "unsupported macro" -%}{%- continue -%}{%- endif -%}
+                  {%- assign command = "" -%}
+                  {%- if job.script == blank -%}
+                    {%- if job.interpreter or prefix != "/" -%}
+                      {%- comment -%}Anchor complex jobs to a scheduler shell's exact
+                        command argument, not to all starts of that shell. Only
+                        remove an exact schedule prefix; never reconstruct quoting.{%- endcomment -%}
+                      {%- assign index = job.line | minus: 1 -%}
+                      {%- assign line = source_lines[index] | strip -%}
+                      {%- assign header = job.schedule | append: " " -%}
+                      {%- if t.kind == "System crontab" -%}{%- assign header = header | append: job.user | append: " " -%}{%- endif -%}
+                      {%- assign head = line | slice: 0, header.size -%}
+                      {%- if head != header or line.size > 1024 or line contains "[redacted" -%}{%- continue -%}{%- endif -%}
+                      {%- assign command = line | remove_first: header | strip -%}
+                      {%- if command == blank or command contains "%" -%}{%- continue -%}{%- endif -%}
+                    {%- endif -%}
+                  {%- endif -%}
+                  {%- assign executable_paths = "" | split: "" | push: job.program -%}
+                  {%- assign p5 = job.program | slice: 0, 5 -%}
+                  {%- assign p6 = job.program | slice: 0, 6 -%}
+                  {%- if p5 == "/bin/" or p5 == "/lib/" or p6 == "/sbin/" -%}
+                    {%- assign merged_path = "/usr" | append: job.program -%}
+                    {%- assign executable_paths = executable_paths | push: merged_path -%}
+                  {%- endif -%}
+                  {%- capture filter -%}
+                    {"bool":{"_name":"line {{ job.line }}","filter":[
+                    {"term":{"user.name":{{ job.user | json }}}},
+                    {% if command != "" %}
+                      {"terms":{"process.name":["sh","bash","dash","ksh","zsh"]}},
+                      {"term":{"process.args":"-c"}},{"term":{"process.args":{{ command | json }}}},
+                      {"terms":{"process.parent.name":["cron","crond"]}}
+                    {% elsif job.script %}
+                      {"term":{"process.args":{{ job.script | json }}}},
+                      {"term":{"process.name":{{ job.program | split: "/" | last | json }}}}
+                    {% else %}{"terms":{"process.executable":{{ executable_paths | json }}}}{% endif %}]}}
+                  {%- endcapture -%}
+                  {%- assign clauses = clauses | push: filter -%}
+                {%- endfor -%}
+                {%- if clauses.size == 0 -%}{%- assign reason = "No usable program, script or exact shell command to correlate" -%}{%- endif -%}
+              {%- endif -%}
+              {"clauses":[{{ clauses | join: "," }}],"reason":{{ reason | json }},"since":{{ since | json }},"until":{{ until | json }},
+               "parents":["cron","crond"]}
+
+          # Exact program/account or interpreter/script pairs. Count all starts,
+          # not just those with a scheduler as the immediate parent.
+          - name: program_filters
+            type: data.parseJson
+            source: |
+              {%- assign t = steps.target.output -%}
+              {%- assign filters = "" | split: "" -%}
+              {%- if t.kind == "Periodic script" -%}
+                {%- capture filter -%}"script":{"bool":{"should":{{ steps.run_filters.output.clauses | json }},"minimum_should_match":1}}{%- endcapture -%}
+                {%- assign filters = filters | push: filter -%}
+              {%- else -%}
+                {%- for query in steps.run_filters.output.clauses -%}
+                  {%- assign label = query.bool._name | replace: "line ", "L" -%}
+                  {%- capture filter -%}{{ label | json }}:{"bool":{"filter":{{ query.bool.filter | json }}}}{%- endcapture -%}
+                  {%- assign filters = filters | push: filter -%}
+                {%- endfor -%}
+              {%- endif -%}
+              { {{ filters | join: "," }} }
+          - name: program_history
+            type: elasticsearch.search
+            if: "${{ steps.run_filters.output.clauses.size > 0 }}"
+            on-failure: { continue: true }
+            with:
+              index: logs-endpoint.events.process-*
+              size: 0
+              allow_partial_search_results: false
+              query:
+                bool:
+                  filter:
+                    - term: { host.os.type: linux }
+                    - term: { event.action: exec }
+                    - term: { event.type: start }
+                    - exists: { field: host.id }
+                    - range: { "@timestamp": { gte: "{{ steps.evidence.output.at }}||-{{ consts.fleet_days }}d", lt: "{{ steps.evidence.output.at }}" } }
+                  must_not:
+                    - exists: { field: container.id }
+                  minimum_should_match: 1
+                  should: "${{ steps.run_filters.output.clauses }}"
+              aggregations:
+                programs:
+                  filters:
+                    filters: "${{ steps.program_filters.output }}"
+                  aggregations:
+                    local:
+                      filter: { term: { host.id: "{{ steps.target.output.host }}" } }
+                    peers:
+                      filter:
+                        bool:
+                          must_not:
+                            - term: { host.id: "{{ steps.target.output.host }}" }
+                      aggregations:
+                        hosts: { cardinality: { field: host.id } }
+
+          - name: scheduler_starts
+            type: elasticsearch.search
+            if: "${{ steps.run_filters.output.clauses.size > 0 }}"
+            with:
+              index: logs-endpoint.events.process-*
+              allow_partial_search_results: false
+              track_total_hits: true
+              size: 500
+              sort: [{ "@timestamp": asc }]
+              _source: [process.entity_id, process.pid, process.name, process.parent.name, process.parent.pid]
+              query:
+                bool:
+                  filter:
+                    - term: { host.id: "{{ steps.target.output.host }}" }
+                    - term: { agent.id: "{{ steps.evidence.output.agent }}" }
+                    - term: { event.type: start }
+                    - term: { event.action: exec }
+                    - terms: { process.parent.name: [cron, crond] }
+                    - exists: { field: process.entity_id }
+                    - range: { "@timestamp": { gt: "{{ steps.evidence.output.at }}", lt: "{{ steps.run_filters.output.until }}" } }
+                    - range: { "@timestamp": { lte: now } }
+                  must_not:
+                    - exists: { field: container.id }
+          - name: scheduler_ids
+            type: data.parseJson
+            source: |
+              {%- assign ids = "" | split: "" -%}
+              {%- if steps.run_filters.output.clauses.size > 0 -%}
+                {%- assign roots = steps.scheduler_starts.output.hits.hits -%}
+                {%- for hit in roots -%}
+                  {%- assign ids = ids | push: hit._source.process.entity_id -%}
+                {%- endfor -%}
+              {%- endif -%}
+              {{ ids | uniq | json }}
+          - name: matching_runs
+            type: elasticsearch.search
+            if: "${{ steps.scheduler_ids.output.size > 0 }}"
+            with:
+              index: logs-endpoint.events.process-*
+              allow_partial_search_results: false
+              size: 50
+              track_total_hits: true
+              sort: [{ "@timestamp": asc }]
+              _source: ["@timestamp", process.entity_id, process.executable, process.pid, process.Ext.ancestry,
+                process.parent.entity_id, process.hash.sha256, user.name, user.id]
+              query:
+                bool:
+                  filter:
+                    - term: { host.id: "{{ steps.target.output.host }}" }
+                    - term: { agent.id: "{{ steps.evidence.output.agent }}" }
+                    - term: { event.type: start }
+                    - term: { event.action: exec }
+                    - range: { "@timestamp": { gt: "{{ steps.run_filters.output.since }}", lt: "{{ steps.run_filters.output.until }}" } }
+                    - range: { "@timestamp": { lte: now } }
+                    - bool:
+                        minimum_should_match: 1
+                        should:
+                          - terms: { process.entity_id: "${{ steps.scheduler_ids.output }}" }
+                          - terms: { process.parent.entity_id: "${{ steps.scheduler_ids.output }}" }
+                          - terms: { process.Ext.ancestry: "${{ steps.scheduler_ids.output }}" }
+                  must_not:
+                    - exists: { field: container.id }
+                  minimum_should_match: 1
+                  should: "${{ steps.run_filters.output.clauses }}"
+
+          # Never score an unrelated job in a shared file. Only a direct
+          # execution of the actual periodic script can add a workload vote.
+          - name: runs
+            type: data.parseJson
+            source: |
+              {%- assign workload = "" | split: "" -%}
+              {%- assign matched = "" | split: "" -%}
+              {%- assign rows = "" | split: "" -%}
+              {%- if steps.scheduler_ids.output.size > 0 -%}
+                {%- for hit in steps.matching_runs.output.hits.hits -%}
+                  {%- assign p = hit._source.process -%}
+                  {%- if p.entity_id != blank -%}{%- assign matched = matched | push: p.entity_id -%}{%- endif -%}
+                  {%- if steps.target.output.kind == "Periodic script" and p.executable == steps.target.output.path and p.entity_id != blank -%}
+                    {%- assign workload = workload | push: p.entity_id -%}
+                  {%- endif -%}
+                  {%- if forloop.index > 5 -%}{%- continue -%}{%- endif -%}
+                  {%- assign ancestors = "" | split: "" | push: p.entity_id | push: p.parent.entity_id | concat: p.Ext.ancestry -%}
+                  {%- assign root = "" -%}
+                  {%- for ancestor in ancestors -%}
+                    {%- if steps.scheduler_ids.output contains ancestor -%}
+                      {%- assign roots = steps.scheduler_starts.output.hits.hits -%}
+                      {%- assign root = roots | where: "_source.process.entity_id", ancestor | first -%}
+                      {%- break -%}
+                    {%- endif -%}
+                  {%- endfor -%}
+                  {%- capture row -%}
+                    {"event":{{ hit._source | json }},"root":{{ root._source.process | default: "" | json }},
+                     "labels":{{ hit.matched_queries | join: ", " | default: "candidate" | json }}}
+                  {%- endcapture -%}
+                  {%- assign rows = rows | push: row -%}
+                {%- endfor -%}
+              {%- endif -%}
+              {"workload":{{ workload | uniq | json }},"matched":{{ matched | uniq | json }},"rows":[{{ rows | join: "," }}]}
+
+          # Follow matched processes, never the scheduler as a whole. This
+          # captures commands inside scripts without interpreting their source.
+          - name: payload_children
+            type: elasticsearch.search
+            if: "${{ steps.runs.output.matched.size > 0 }}"
+            on-failure: { continue: true }
+            with:
+              index: logs-endpoint.events.process-*
+              size: 32
+              sort: [{ "@timestamp": asc }]
+              _source: [process.executable, process.hash.sha256, process.entity_id]
+              query:
+                bool:
+                  filter:
+                    - term: { host.id: "{{ steps.target.output.host }}" }
+                    - term: { agent.id: "{{ steps.evidence.output.agent }}" }
+                    - term: { event.type: start }
+                    - term: { event.action: exec }
+                    - range: { "@timestamp": { gt: "{{ steps.evidence.output.at }}", lt: "{{ steps.run_filters.output.until }}" } }
+                    - range: { "@timestamp": { lte: now } }
+                  must_not:
+                    - exists: { field: container.id }
+                  minimum_should_match: 1
+                  should:
+                    - terms: { process.parent.entity_id: "${{ steps.runs.output.matched }}" }
+                    - terms: { process.Ext.ancestry: "${{ steps.runs.output.matched }}" }
+
+          # Direct entities can influence the verdict. Ancestors are displayed
+          # as context but cannot vote by themselves.
+          - name: investigation_ids
+            type: data.parseJson
+            source: |
+              {%- assign direct = steps.branch_ids.output.direct -%}
+              {%- assign all = steps.branch_ids.output.all -%}
+              {%- assign workload = steps.runs.output.workload -%}
+              {%- assign direct = direct | concat: workload | uniq -%}
+              {%- assign all = all | concat: workload | uniq -%}
+              {"workload":{{ workload | json }},"direct":{{ direct | json }},"all":{{ all | json }},
+               "matches":[
+                 {"constant_score":{"filter":{"terms":{"process.entity_id":{{ direct | json }}}},"boost":5}},
+                 {"constant_score":{"filter":{"terms":{"process.entity_id":{{ all | json }}}},"boost":1}}
+               ]}
+
+          # Keep the executable image and script separate. Only a process
+          # executable can supply an execution hash, never a script argument.
+          - name: payload_candidates
+            type: data.parseJson
+            source: |
+              {%- assign t = steps.target.output -%}
+              {%- assign scripts = "" | split: "" -%}
+              {%- assign programs = "" | split: "" -%}
+              {%- assign interpreters = "" | split: "" -%}
+              {%- assign observed = "" | split: "" -%}
+              {%- assign unresolved = 0 -%}
+              {%- if t.kind == "Periodic script" -%}{%- assign scripts = scripts | push: t.path -%}{%- endif -%}
+              {%- for j in steps.inspection.output.jobs limit: 128 -%}
+                {%- if j.script != blank -%}{%- assign scripts = scripts | push: j.script -%}{%- endif -%}
+                {%- assign prefix = j.program | slice: 0, 1 -%}
+                {%- if prefix == "/" and j.interpreter -%}
+                  {%- assign interpreters = interpreters | push: j.program -%}
+                {%- elsif prefix == "/" -%}
+                  {%- assign programs = programs | push: j.program -%}
+                {%- endif -%}
+                {%- if j.script == blank -%}
+                  {%- if prefix != "/" or j.interpreter -%}{%- assign unresolved = unresolved | plus: 1 -%}{%- endif -%}
+                {%- endif -%}
+              {%- endfor -%}
+              {%- assign starts = "" | split: "" -%}
+              {%- if steps.runs.output.matched.size > 0 -%}
+                {%- assign starts = steps.matching_runs.output.hits.hits -%}
+                {%- if steps.payload_children.output.hits.hits -%}
+                  {%- assign starts = starts | concat: steps.payload_children.output.hits.hits -%}
+                {%- endif -%}
+                {%- for hit in starts -%}
+                  {%- assign path = hit._source.process.executable | append: "" -%}
+                  {%- if path != "" -%}{%- assign observed = observed | push: path -%}{%- endif -%}
+                {%- endfor -%}
+              {%- endif -%}
+              {%- assign paths = scripts | concat: observed | concat: programs | concat: interpreters | uniq -%}
+              {"paths":{{ paths | slice: 0, 24 | json }},"total":{{ paths.size }},"unresolved":{{ unresolved }},
+               "starts":{{ starts | map: "_source.process" | json }}}
+          - name: reset_paths
+            type: data.set
+            with:
+              payload_paths: []
+          # Revalidate even Endpoint-supplied paths before they can reach a
+          # shell or SQL literal. No expansion, quoting syntax or dot segments.
+          - name: validate_paths
+            type: foreach
+            foreach: "${{ steps.payload_candidates.output.paths }}"
+            steps:
+              - name: check_payload
+                type: data.regexReplace
+                source: "{{ foreach.item }}"
+                with:
+                  pattern: '^/(?:s?bin|lib|usr/(?:s?bin|lib|libexec|local/(?:s?bin|lib|libexec))|opt|tmp|var/tmp|dev/shm|home/[a-zA-Z0-9_-]+|root|etc/cron\.(?:hourly|daily|weekly|monthly))/(?:[a-zA-Z0-9_+-][a-zA-Z0-9_.+-]*/)*[a-zA-Z0-9_+-][a-zA-Z0-9_.+-]*$'
+                  replacement: "VALID"
+              - name: keep_path
+                type: data.set
+                if: "${{ steps.check_payload.output == 'VALID' and foreach.item != 'VALID' and foreach.item.size <= 240 and variables.payload_paths.size < 12 }}"
+                with:
+                  payload_paths: "${{ variables.payload_paths | push: foreach.item }}"
+          - name: payload_paths
+            type: data.parseJson
+            source: |
+              {%- assign t = steps.target.output -%}
+              {%- assign paths = variables.payload_paths -%}
+              {%- if t.kind == "Periodic script" -%}
+                {%- assign paths = "" | split: "" | push: t.path | concat: paths | uniq | slice: 0, 12 -%}
+              {%- endif -%}
+              {%- assign refs = steps.inspection.output.jobs | map: "script" -%}
+              {%- if t.kind == "Periodic script" -%}{%- assign refs = refs | push: t.path -%}{%- endif -%}
+              {%- assign scripts = "" | split: "" -%}
+              {%- for path in paths -%}
+                {%- if refs contains path -%}{%- assign scripts = scripts | push: path -%}{%- endif -%}
+              {%- endfor -%}
+              {"files":{{ paths | json }},"scripts":{{ scripts | json }},"indexed":{{ paths | push: t.path | uniq | json }}}
+
+          # Inspect referenced files without executing any Cron command.
+          - name: inspect_payloads
+            type: if
+            condition: "${{ steps.evidence.output.skip == '' and steps.payload_paths.output.files.size > 0 }}"
+            steps:
+              - name: submit_payloads
+                type: kibana.request
+                on-failure: { continue: true }
+                with:
+                  method: POST
+                  path: /api/endpoint/action/execute
+                  headers: { kbn-xsrf: "true" }
+                  body:
+                    agent_type: endpoint
+                    endpoint_ids: ["{{ steps.evidence.output.agent }}"]
+                    comment: "Check scheduled payload metadata and hashes for {{ steps.target.output.path }}"
+                    parameters:
+                      timeout: 30
+                      command: |
+                        export PATH=/usr/bin:/bin LC_ALL=C
+                        set -f
+                        describe_file() {
+                          [ -f /proc/self/fd/3 ] && [ "$(readlink /proc/self/fd/3)" = "$real" ] || return
+                          fmt='%h %s %u %g %a %Y %i %y %z'
+                          meta=$(stat -L -c "$fmt" /proc/self/fd/3) || return
+                          set -- $meta
+                          [ "$1" = 1 ] || return
+                          sha=
+                          # Only hash executable images, explicit interpreter
+                          # scripts and the periodic file under investigation.
+                          hashable=no
+                          case "$path" in
+                            {% for path in steps.payload_paths.output.scripts %}'{{ path }}') hashable=yes ;;{% endfor %}
+                            *) [ ! -x /proc/self/fd/3 ] || hashable=yes ;;
+                          esac
+                          if [ "$hashable" = yes ] && [ "$2" -gt 0 ] && [ "$2" -le 104857600 ] && command -v sha256sum >/dev/null; then
+                            sum=$(sha256sum /proc/self/fd/3 2>/dev/null) || sum=
+                            sha=${sum%% *}
+                            case "$sha" in *[!0-9a-f]*) sha= ;; esac
+                            [ "${#sha}" -eq 64 ] || sha=
+                          fi
+                          [ "$(stat -c "$fmt" "$real")" = "$meta" ] || return
+                          [ "$(readlink -f "$path")" = "$real" ] || return
+                          printf '%s{"path":"%s","size":%s,"uid":%s,"gid":%s,"mode":"0%s","mtime":%s,"inode":%s,"sha256":"%s"}' \
+                            "$sep" "$path" "$2" "$3" "$4" "$5" "$6" "$7" "$sha"
+                          sep=,
+                        }
+                        sep=
+                        printf '['
+                        for path in {% for path in steps.payload_paths.output.files %}'{{ path }}' {% endfor %}; do
+                          [ -f "$path" ] && [ ! -L "$path" ] || continue
+                          real=$(readlink -f "$path" 2>/dev/null) || continue
+                          if [ "$real" != "$path" ]; then
+                            case "$path" in /bin/*|/sbin/*|/lib/*) [ "$real" = "/usr$path" ] || continue ;; *) continue ;; esac
+                          fi
+                          describe_file 3<"$real" 2>/dev/null || :
+                        done
+                        printf ']\nPayloads complete\n'
+              - name: payload_status
+                type: data.set
+                with:
+                  payload_id: "{{ steps.submit_payloads.output.data.id | default: '' }}"
+                  payload_done: false
+              - name: poll_payloads
+                type: while
+                condition: 'variables.payload_id: * and not variables.payload_id: "" and not variables.payload_done: true'
+                max-iterations: { limit: 8, on-limit: continue }
+                steps:
+                  - name: wait_payloads
+                    type: wait
+                    with: { duration: 5s }
+                  - name: fetch_payloads
+                    type: kibana.request
+                    on-failure: { continue: true }
+                    with:
+                      method: GET
+                      path: "/api/endpoint/action/{{ variables.payload_id | url_encode }}"
+                  - name: remember_payloads
+                    type: data.set
+                    with:
+                      payload_done: "${{ steps.fetch_payloads.output.data.id == variables.payload_id and steps.fetch_payloads.output.data.isCompleted == true }}"
+          - name: disk_payloads
+            type: data.parseJson
+            source: |
+              {%- assign e = steps.evidence.output -%}
+              {%- assign d = steps.fetch_payloads.output.data -%}
+              {%- assign c = d.outputs[e.agent].content -%}
+              {%- assign code = c.shell_code | append: "" -%}
+              {%- assign newline = "%0A" | url_decode -%}
+              {%- assign lines = c.stdout | join: newline | strip | split: newline -%}
+              {%- assign items = "" | split: "" -%}
+              {%- assign state = "Skipped" -%}
+              {%- if e.skip == "" and steps.payload_paths.output.files.size > 0 -%}
+                {%- assign state = "Unavailable; check Execute privileges, endpoint status and file access" -%}
+                {%- if variables.payload_id != blank and d.id == variables.payload_id and d.isCompleted and d.wasSuccessful and code == "0" and lines.size == 2 and lines[1] == "Payloads complete" -%}
+                  {%- assign items = lines[0] | json_parse -%}
+                  {%- assign state = "Completed" -%}
+                {%- endif -%}
+              {%- endif -%}
+              {"items":{{ items | json }},"state":{{ state | json }}}
+
+          - name: payloads
+            type: data.parseJson
+            source: |
+              {%- assign e = steps.evidence.output -%}
+              {%- assign t = steps.target.output -%}
+              {%- assign s = steps.inspection.output -%}
+              {%- assign starts = steps.payload_candidates.output.starts -%}
+              {%- assign rows = "" | split: "" -%}
+              {%- for path in steps.payload_paths.output.files -%}
+                {%- assign disk = steps.disk_payloads.output.items | where: "path", path | first -%}
+                {%- assign sha = disk.sha256 | default: "" | downcase -%}
+                {%- assign images = starts | where: "executable", path -%}
+                {%- assign hashes = images | map: "hash.sha256" | compact | uniq -%}
+                {%- assign scripts = s.jobs | where: "script", path -%}
+                {%- assign programs = s.jobs | where: "program", path -%}
+                {%- assign lines = scripts | concat: programs | map: "line" | uniq -%}
+                {%- assign role = "process" -%}
+                {%- if t.kind == "Periodic script" and path == t.path -%}{%- assign role = "periodic script" -%}
+                {%- elsif scripts.size > 0 -%}{%- assign role = "script" -%}
+                {%- elsif programs[0].interpreter -%}{%- assign role = "interpreter" -%}
+                {%- elsif programs.size > 0 -%}{%- assign role = "program" -%}{%- endif -%}
+                {%- assign conflict = false -%}
+                {%- if hashes.size > 1 -%}{%- assign conflict = true -%}
+                {%- elsif hashes.size == 1 and sha != "" and hashes[0] != sha -%}{%- assign conflict = true -%}{%- endif -%}
+                {%- assign matched_image = false -%}
+                {%- assign attributed = false -%}
+                {%- if role == "periodic script" and s.file.sha != blank and sha != "" and s.file.sha != sha -%}{%- assign conflict = true -%}{%- endif -%}
+                {%- if hashes.size == 1 and hashes[0] == sha -%}{%- assign matched_image = true -%}{%- endif -%}
+                {%- unless conflict or sha == blank or steps.next_change.output.hits.hits[0] or s.status != "" -%}
+                  {%- if role == "periodic script" and sha == s.file.sha -%}
+                    {%- if e.sha == blank or e.sha == sha -%}{%- assign attributed = true -%}{%- endif -%}
+                  {%- elsif s.inventory_complete and s.jobs.size == 1 and e.sha != blank and e.sha == s.file.sha -%}
+                    {%- if role == "program" or role == "script" -%}{%- assign attributed = true -%}{%- endif -%}
+                  {%- endif -%}
+                {%- endunless -%}
+                {%- capture entry -%}
+                  {"path":{{ path | json }},"role":{{ role | json }},"lines":{{ lines | json }},
+                   "observed":{{ images.size }},"hashes":{{ hashes | json }},"conflict":{{ conflict }},
+                   "sha":{{ sha | json }},"matched_image":{{ matched_image }},"attributed":{{ attributed }},
+                   "meta":{{ disk | default: nil | json }}}
+                {%- endcapture -%}
+                {%- assign rows = rows | push: entry -%}
+              {%- endfor -%}
+              {"items":[{{ rows | join: "," }}]}
+
+          - name: payload_history
+            type: elasticsearch.search
+            if: "${{ steps.payload_paths.output.files.size > 0 }}"
+            on-failure: { continue: true }
+            with:
+              index: logs-endpoint.events.process-*
+              size: 0
+              query:
+                bool:
+                  filter:
+                    - term: { host.os.type: linux }
+                    - term: { event.action: exec }
+                    - term: { event.type: start }
+                    - terms: { process.executable: "${{ steps.payload_paths.output.files }}" }
+                    - range: { "@timestamp": { gte: "{{ steps.evidence.output.at }}||-{{ consts.fleet_days }}d", lt: "{{ steps.evidence.output.at }}" } }
+                  must_not:
+                    - exists: { field: container.id }
+              aggregations:
+                paths:
+                  terms: { field: process.executable, size: 12 }
+                  aggregations:
+                    local:
+                      filter: { term: { host.id: "{{ steps.target.output.host }}" } }
+                    peers:
+                      filter:
+                        bool:
+                          must_not:
+                            - term: { host.id: "{{ steps.target.output.host }}" }
+                      aggregations:
+                        hosts: { cardinality: { field: host.id } }
+          - name: hash_sources
+            type: data.parseJson
+            source: |
+              {%- assign e = steps.evidence.output -%}
+              {%- assign t = steps.target.output -%}
+              [
+                {% if t.inspect_path == t.path %}
+                  ["current file",{{ t.path | json }},{{ steps.inspection.output.file.sha | default: "" | json }}],
+                {% endif %}
+                ["file event",{{ t.path | json }},{{ e.sha | json }}],
+                ["writer",{{ e.exe | json }},{{ e.writer_hash | default: steps.branch_ids.output.writer.hash.sha256 | default: "" | json }}]
+                {% for file in steps.payloads.output.items %}
+                  ,[{% if file.matched_image %}"matched image"{% elsif file.attributed %}"attributed payload"{% else %}"payload"{% endif %},{{ file.path | json }},{{ file.sha | json }}]
+                  {% for digest in file.hashes limit: 2 %}
+                    ,["observed image",{{ file.path | json }},{{ digest | json }}]
+                  {% endfor %}
+                {% endfor %}
+                {% for run in steps.runs.output.rows %}
+                  {% assign p = run.event.process %}
+                  {% if steps.runs.output.workload contains p.entity_id %}
+                    ,["script execution",{{ p.executable | json }},{{ p.hash.sha256 | default: "" | json }}]
+                  {% endif %}
+                {% endfor %}
+                {% for hit in steps.writer_branch.output.hits.hits %}
+                  {% assign p = hit._source.process %}
+                  ,["tree",{{ p.executable | default: "" | json }},{{ p.hash.sha256 | default: "" | json }}]
+                  ,["tree",{{ p.parent.executable | default: "" | json }},{{ p.parent.hash.sha256 | default: "" | json }}]
+                {% endfor %}
+              ]
+          - name: reputation_plan
+            type: data.parseJson
+            source: |
+              {%- assign enabled = consts.virustotal_enabled | append: "" -%}
+              {%- assign connector = consts.virustotal_connector | default: "" | strip -%}
+              {%- assign limit = consts.virustotal_max_hashes | default: 25 | plus: 0 | floor -%}
+              {%- assign weak = consts.virustotal_min_detections | default: 1 | plus: 0 | floor -%}
+              {%- assign strong = consts.virustotal_strong_detections | default: 5 | plus: 0 | floor -%}
+              {%- assign reason = "" -%}
+              {%- if enabled != "true" -%}{%- assign reason = "Disabled" -%}
+              {%- elsif steps.prepare_targets.output.manual -%}{%- assign reason = "Skipped in preview" -%}
+              {%- elsif steps.evidence.output.verified == false -%}{%- assign reason = "Unverified source event" -%}
+              {%- elsif connector == blank -%}{%- assign reason = "No connector configured" -%}
+              {%- elsif limit < 1 or limit > 25 or weak < 1 or strong < 5 or weak >= strong -%}
+                {%- assign reason = "Invalid lookup limit or detection thresholds" -%}
+              {%- endif -%}
+              {%- assign hashes = "" | split: "" -%}
+              {%- assign sources = "" | split: "" -%}
+              {%- assign omitted = 0 -%}
+              {%- if reason == "" -%}
+                {%- assign hex = "0123456789abcdef" | split: "" -%}
+                {%- for row in steps.hash_sources.output -%}
+                  {%- assign sha = row[2] | downcase -%}
+                  {%- if sha.size != 64 -%}{%- continue -%}{%- endif -%}
+                  {%- assign residue = sha -%}
+                  {%- for digit in hex -%}{%- assign residue = residue | remove: digit -%}{%- endfor -%}
+                  {%- if residue != "" -%}{%- continue -%}{%- endif -%}
+                  {%- unless hashes contains sha -%}{%- assign hashes = hashes | push: sha -%}{%- endunless -%}
+                  {%- capture src -%}{"role":{{ row[0] | json }},"path":{{ row[1] | json }},"sha":{{ sha | json }}}{%- endcapture -%}
+                  {%- unless sources contains src -%}{%- assign sources = sources | push: src -%}{%- endunless -%}
+                {%- endfor -%}
+                {%- if hashes.size > limit -%}{%- assign omitted = hashes.size | minus: limit -%}{%- endif -%}
+                {%- if hashes.size == 0 -%}{%- assign reason = "No valid SHA-256 available" -%}{%- endif -%}
+              {%- endif -%}
+              {"hashes":{{ hashes | slice: 0, limit | json }},"sources":[{{ sources | join: "," }}],
+               "weak":{{ weak }},"strong":{{ strong }},"reason":{{ reason | json }},"omitted":{{ omitted }}}
+          - name: reset_reputation
+            type: data.set
+            with:
+              vt_results: []
+          - name: lookup_hashes
+            type: foreach
+            foreach: "${{ steps.reputation_plan.output.hashes }}"
+            steps:
+              - name: lookup_hash
+                type: virustotal.scanFileHash
+                connector-id: "__install__.virustotal-connector"
+                timeout: 10s
+                on-failure: { continue: true }
+                with:
+                  hash: "{{ foreach.item }}"
+              - name: normalize_hash
+                type: data.parseJson
+                source: |
+                  {%- assign out = steps.lookup_hash.output -%}
+                  {%- assign digest = out.id | default: "" | downcase -%}
+                  {%- assign stats = out.stats | default: out.attributes.last_analysis_stats -%}
+                  {%- assign count = stats.malicious | default: 0 | plus: 0 -%}
+                  {%- assign total = count -%}
+                  {%- assign categories = "undetected,harmless,suspicious" | split: "," -%}
+                  {%- for category in categories -%}
+                    {%- assign value = stats[category] | default: 0 | plus: 0 -%}
+                    {%- assign total = total | plus: value -%}
+                  {%- endfor -%}
+                  {%- assign tier = "no detections" -%}
+                  {%- if steps.lookup_hash.error or out.error or digest != foreach.item or stats.malicious == nil or total <= 0 -%}
+                    {%- assign tier = "unknown" -%}
+                  {%- elsif count >= steps.reputation_plan.output.strong -%}{%- assign tier = "strong" -%}
+                  {%- elsif count >= steps.reputation_plan.output.weak -%}{%- assign tier = "weak" -%}
+                  {%- elsif count > 0 -%}{%- assign tier = "below threshold" -%}{%- endif -%}
+                  {"sha":{{ foreach.item | json }},"tier":{{ tier | json }},"count":{{ count }},"total":{{ total }}}
+              - name: save_hash
+                type: data.set
+                with:
+                  vt_results: "${{ variables.vt_results | push: steps.normalize_hash.output }}"
+          - name: reputation
+            type: data.parseJson
+            source: |
+              {%- assign plan = steps.reputation_plan.output -%}
+              {%- assign flagged = false -%}
+              {%- assign strong = "" | split: "" -%}
+              {%- assign direct = false -%}
+              {%- assign results = variables.vt_results | sort: "count" | reverse -%}
+              {%- assign unknown = results | where: "tier", "unknown" | size -%}
+              {%- assign negative = results | where: "tier", "no detections" | size -%}
+              {%- assign all_negative = false -%}
+              {%- if results.size > 0 and results.size == plan.hashes.size -%}{%- assign all_negative = true -%}{%- endif -%}
+              {%- if unknown > 0 or negative != results.size -%}{%- assign all_negative = false -%}{%- endif -%}
+              {%- capture lines -%}
+              {% for result in results -%}
+                {%- if result.tier == "unknown" or result.tier == "no detections" -%}{%- continue -%}{%- endif -%}
+                {%- assign matches = plan.sources | where: "sha", result.sha -%}
+                {%- if result.tier == "weak" or result.tier == "strong" -%}
+                  {%- for src in matches -%}
+                    {%- unless src.role == "payload" or src.role == "observed image" -%}{%- assign flagged = true -%}{%- endunless -%}
+                  {%- endfor -%}
+                {%- endif -%}
+                {%- if result.tier == "strong" -%}
+                  {%- assign strong = strong | push: result.sha -%}
+                  {%- for src in matches -%}
+                    {%- if src.role == "file event" or src.role == "writer" or src.role == "script execution" or src.role == "matched image" or src.role == "attributed payload" -%}
+                      {%- assign direct = true -%}
+                    {%- endif -%}
+                  {%- endfor -%}
+                {%- endif -%}
+                {%- assign first = matches | first -%}
+                - **{{ result.count }}/{{ result.total }} malicious** · {{ result.tier }} · {{ first.role }} `{{ first.path | strip_newlines | replace: "`", "'" | truncate: 120 }}` · [{{ result.sha }}](https://www.virustotal.com/gui/file/{{ result.sha }})
+              {% endfor -%}
+              {% if plan.reason != blank %}{{ plan.reason }}
+              {% else %}Hashes checked: {{ results.size }} · No malicious detections: {{ negative }} · Unknown or unavailable: {{ unknown }}
+              {% endif -%}
+              {%- endcapture -%}
+              {"strong":{{ strong | json }},"direct":{{ direct }},"flagged":{{ flagged }},
+               "checked":{{ results.size }},"unknown":{{ unknown }},"negative":{{ negative }},
+               "all_negative":{{ all_negative }},"text":{{ lines | strip | json }}}
+
+          - name: related_alerts
+            type: elasticsearch.search
+            if: "${{ steps.investigation_ids.output.all.size > 0 }}"
+            with:
+              index: ".alerts-security.alerts-{{ workflow.spaceId | default: 'default' }}"
+              ignore_unavailable: true
+              allow_partial_search_results: false
+              track_total_hits: true
+              size: 50
+              sort: [_score, { kibana.alert.original_time: desc }]
+              _source: false
+              fields:
+                - { field: kibana.alert.rule.name }
+                - { field: kibana.alert.rule.uuid }
+                - { field: kibana.alert.rule.rule_id }
+                - { field: rule.id }
+                - { field: rule.name }
+                - { field: kibana.alert.severity }
+                - { field: kibana.alert.original_time }
+                - { field: event.id }
+                - { field: process.entity_id }
+                - { field: process.entry_leader.entity_id }
+                - { field: file.path }
+              query:
+                bool:
+                  filter:
+                    - term: { host.id: "{{ steps.target.output.host }}" }
+                    - range: { kibana.alert.original_time: { gte: "{{ steps.evidence.output.start }}", lte: "{{ steps.evidence.output.end }}" } }
+                  minimum_should_match: 1
+                  should: "${{ steps.investigation_ids.output.matches }}"
+                  must_not:
+                    - ids: { values: ["{{ steps.target.output.id | default: 'manual' }}"] }
+                    - exists: { field: kibana.alert.building_block_type }
+
+          # One vote and attachment per source event. Prefer direct evidence,
+          # then session-only evidence, and the strongest alert within each.
+          # Keep the verdict tied to the changed file, its writer and
+          # matched executions. Mere references in shared crontabs are context.
+          - name: assess
+            type: data.parseJson
+            source: |
+              {%- assign a = foreach.item -%}
+              {%- assign t = steps.target.output -%}
+              {%- assign e = steps.evidence.output -%}
+              {%- assign ids = steps.investigation_ids.output -%}
+              {%- assign refs = "" | split: "" -%}
+              {%- assign seen = "" | split: "" -%}
+              {%- assign rules = "" | split: "" -%}
+              {%- assign direct_high = 0 -%}
+              {%- assign writer_high = 0 -%}
+              {%- assign workload_high = 0 -%}
+              {%- if steps.prepare_targets.output.manual == false -%}
+                {%- capture trigger -%}{"alertId":{{ t.id | json }},"index":{{ a._index | json }},"rule":{"id":{{ a.kibana.alert.rule.uuid | default: a.rule.id | default: "" | json }},"name":{{ a.kibana.alert.rule.name | default: "Cron file alert" | json }}}}{%- endcapture -%}
+                {%- assign ref = trigger | json_parse -%}
+                {%- assign refs = refs | push: ref -%}
+              {%- endif -%}
+              {%- capture links -%}
+              {% for hit in steps.related_alerts.output.hits.hits -%}
+                {%- assign f = hit.fields -%}
+                {%- assign entity = f['process.entity_id'] | first -%}
+                {%- assign source = f['event.id'] | first | default: "" -%}
+                {%- assign severity = f['kibana.alert.severity'] | first | default: "unknown" -%}
+                {%- assign rule = f['rule.id'] | first | default: f['kibana.alert.rule.rule_id'][0] | default: f['kibana.alert.rule.uuid'][0] -%}
+                {%- assign label = f['rule.name'] | first | default: f['kibana.alert.rule.name'][0] | default: "Unnamed rule" -%}
+                {%- assign branch = "ancestor context" -%}
+                {%- if ids.workload contains entity -%}{%- assign branch = "matched Cron execution" -%}
+                {%- elsif ids.direct contains entity -%}{%- assign branch = "writer branch" -%}{%- endif -%}
+                {%- assign distinct = false -%}
+                {%- if branch != "ancestor context" and source != blank and f['event.id'].size == 1 and source != e.event_id and f['process.entity_id'].size == 1 -%}
+                  {%- unless f['file.path'] contains t.path or seen contains source -%}
+                    {%- assign distinct = true -%}
+                    {%- assign seen = seen | push: source -%}
+                    {%- capture support -%}{"alertId":{{ hit._id | json }},"index":{{ hit._index | json }},"rule":{"id":{{ f['kibana.alert.rule.uuid'] | first | default: "" | json }},"name":{{ label | json }}}}{%- endcapture -%}
+                    {%- assign ref = support | json_parse -%}
+                    {%- assign refs = refs | push: ref -%}
+                    {%- if severity == "high" or severity == "critical" -%}
+                      {%- assign direct_high = direct_high | plus: 1 -%}
+                      {%- if branch == "matched Cron execution" -%}{%- assign workload_high = workload_high | plus: 1 -%}
+                      {%- else -%}{%- assign writer_high = writer_high | plus: 1 -%}{%- endif -%}
+                      {%- unless rule == blank or rules contains rule -%}{%- assign rules = rules | push: rule -%}{%- endunless -%}
+                    {%- endif -%}
+                  {%- endunless -%}
+                {%- endif -%}
+                {% if forloop.index <= 10 %}- `{{ severity }}` · `{{ label | strip_newlines | replace: "`", "'" | truncate: 150 }}` · {{ branch }}{% if distinct %}, distinct event{% else %}, context only{% endif %}
+                {% endif -%}
+              {%- endfor -%}
+              {%- endcapture -%}
+              {%- assign vt = steps.reputation.output -%}
+              {%- assign conflict = steps.payloads.output.items | where: "conflict", true | size -%}
+              {%- assign package_writer = false -%}
+              {%- assign writer_name = e.exe | split: "/" | last -%}
+              {%- assign package_tools = "apt,apt-get,dpkg,rpm,yum,dnf,pacman,puppet,chef-client" | split: "," -%}
+              {%- if package_tools contains writer_name -%}{%- assign package_writer = true -%}{%- endif -%}
+              {%- assign verdict = "Inconclusive" -%}
+              {%- assign confidence = "Low" -%}
+              {%- assign severity = "medium" -%}
+              {%- assign why = "The Cron change is verified, but available evidence does not establish intent." -%}
+              {%- assign both_branches = false -%}
+              {%- if writer_high > 0 and workload_high > 0 -%}{%- assign both_branches = true -%}{%- endif -%}
+              {%- assign two_rules = false -%}
+              {%- if direct_high >= 2 and rules.size >= 2 -%}{%- assign two_rules = true -%}{%- endif -%}
+              {%- if vt.direct or both_branches or two_rules -%}
+                {%- assign verdict = "Likely malicious" -%}{%- assign confidence = "High" -%}{%- assign severity = "high" -%}
+                {%- if vt.direct -%}{%- assign why = "Multiple VirusTotal engines flagged the changed file, writer or a hash from a matched Cron execution." -%}
+                {%- elsif both_branches -%}{%- assign why = "Distinct high-severity alerts implicate both the writer and a matched Cron execution." -%}
+                {%- else -%}{%- assign why = "Two independent high-severity detection rules implicate the writer or matched Cron execution." -%}{%- endif -%}
+              {%- elsif direct_high > 0 or vt.flagged or conflict > 0 -%}
+                {%- assign verdict = "Suspicious" -%}{%- assign confidence = "Medium" -%}{%- assign severity = "medium" -%}
+                {%- if direct_high > 0 -%}{%- assign why = "A distinct high-severity alert implicates the writer or a matched Cron execution." -%}
+                {%- elsif conflict > 0 -%}{%- assign why = "An observed execution hash differs from the current referenced file." -%}
+                {%- else -%}{%- assign why = "VirusTotal flagged related evidence, but attribution to this Cron change is incomplete." -%}{%- endif -%}
+              {%- elsif package_writer and steps.inspection.output.status == "" and steps.inspection.output.inventory_complete and steps.reputation_plan.output.reason == "" and vt.all_negative -%}
+                {%- assign verdict = "Likely benign" -%}{%- assign confidence = "Medium" -%}{%- assign severity = "low" -%}
+                {%- assign why = "A package-management tool wrote the Cron file; current hashes returned no configured VirusTotal detections and no distinct alert implicates the writer or execution." -%}
+              {%- elsif steps.inspection.output.status != "" -%}
+                {%- assign confidence = "Insufficient evidence" -%}
+                {%- assign why = "The current Cron file could not be collected, so its content and referenced files could not be assessed." -%}
+              {%- endif -%}
+              {"severity":{{ severity | json }},"open":{{ e.verified }},"refs":{{ refs | json }},
+               "links":{{ links | strip | json }},"independent":{{ seen.size }},
+               "verdict":{{ verdict | json }},"confidence":{{ confidence | json }},"why":{{ why | json }}}
+
+          # Depth-first walk of recorded parent links. Ancestry alone is
+          # insufficient to place a node when its immediate parent is missing.
+          - name: process_rows
+            type: data.parseJson
+            source: |
+              {%- assign b = steps.branch_ids.output -%}
+              {%- assign e = steps.evidence.output -%}
+              {%- assign grand = b.parent.parent -%}
+              {%- assign indent = "" -%}
+              {%- assign edge = "" -%}
+              {%- assign stack = "" | split: "" -%}
+              {%- assign shown = 0 -%}
+              {"rows":[
+              {% if grand.executable or grand.pid %}
+                {"pid":{{ grand.pid | default: "?" | json }},"exe":{{ grand.executable | default: "unknown" | json }}},
+                {% assign edge = "└─ " %}{% assign indent = "   " %}
+              {% endif %}
+              {% if e.parent != "" or e.parent_exe != "" or e.parent_pid != "" or b.writer.parent.executable %}
+                {"pid":{{ b.parent.pid | default: e.parent_pid | default: b.writer.parent.pid | default: "?" | json }},
+                 "exe":{{ b.parent.executable | default: e.parent_exe | default: b.writer.parent.executable | default: "unknown parent" | json }},
+                 "user":{{ b.parent_user | json }},"edge":{{ edge | json }}},
+                {% assign edge = indent | append: "└─ " %}{% assign indent = indent | append: "   " %}
+              {% endif %}
+              {"pid":{{ e.writer_pid | default: b.writer.pid | default: "?" | json }},
+               "user":{{ e.user | default: e.uid | default: "?" | json }},"exe":{{ e.exe | json }},"edge":{{ edge | json }},"role":"writer"}
+              {% assign id = e.writer %}
+              {% for i in (1..20) %}
+                {% if id == blank %}{% break %}{% endif %}
+                {% assign children = b.children | where: "process.parent.entity_id", id %}
+                {% for child in children reversed %}
+                  {% capture entry %}
+                    {"node":{{ child | json }},"indent":{{ indent | json }},"last":{{ forloop.first }}}
+                  {% endcapture %}
+                  {% assign item = entry | json_parse %}
+                  {% assign stack = stack | push: item %}
+                {% endfor %}
+                {% if stack.size == 0 %}{% break %}{% endif %}
+                {% assign item = stack | last %}
+                {% assign remaining = stack.size | minus: 1 %}
+                {% assign stack = stack | slice: 0, remaining %}
+                {% assign node = item.node %}
+                {% assign id = node.process.entity_id %}
+                {% if item.last %}
+                  {% assign edge = item.indent | append: "└─ " %}{% assign indent = item.indent | append: "   " %}
+                {% else %}
+                  {% assign edge = item.indent | append: "├─ " %}{% assign indent = item.indent | append: "│  " %}
+                {% endif %}
+                {% assign shown = shown | plus: 1 %}
+                ,{"pid":{{ node.process.pid | default: "?" | json }},"user":{{ node.user.name | default: node.user.id | default: "?" | json }},
+                  "exe":{{ node.process.executable | default: "unknown" | json }},"edge":{{ edge | json }}}
+              {% endfor %}
+              ],"hidden":{{ b.children.size | minus: shown }}}
+
+          # Keep file text separate from job parsing. Use a fence longer than
+          # any backtick run in the text, including in untrusted comments.
+          - name: file_text
+            type: data.parseJson
+            source: |
+              {%- assign s = steps.inspection.output -%}
+              {%- assign pages = "" | split: "" -%}
+              {%- assign fence = "```" -%}
+              {%- if s.status == "" and s.file.bytes > 0 -%}
+                {%- for i in (1..12) -%}
+                  {%- unless s.contents contains fence -%}{%- break -%}{%- endunless -%}
+                  {%- assign fence = fence | append: fence -%}
+                {%- endfor -%}
+                {%- assign newline = "%0A" | url_decode -%}
+                {%- assign offset = 0 -%}
+                {%- comment -%}At least 3000 characters per non-final part; allow for expanded redaction labels.{%- endcomment -%}
+                {%- for i in (1..5000) -%}
+                  {%- assign page = s.contents | slice: offset, 6000 -%}
+                  {%- assign end = offset | plus: 6000 -%}
+                  {%- if end < s.contents.size and page contains newline -%}
+                    {%- assign tail = page | append: "." | split: newline | last -%}
+                    {%- assign cut = 6001 | minus: tail.size -%}
+                    {%- if cut >= 3000 -%}{%- assign page = page | slice: 0, cut -%}{%- endif -%}
+                  {%- endif -%}
+                  {%- assign pages = pages | push: page -%}
+                  {%- assign offset = offset | plus: page.size -%}
+                  {%- if offset >= s.contents.size -%}{%- break -%}{%- endif -%}
+                {%- endfor -%}
+              {%- endif -%}
+              {"first":{{ pages | first | default: "" | json }},"count":{{ pages.size }},
+               "fence":{{ fence | json }},"remaining":{{ pages | slice: 1, pages.size | json }}}
+
+          # Preserve file order and duplicates. Page the inventory by rendered
+          # length, independently of execution and alert sampling.
+          - name: inventory
+            type: data.parseJson
+            source: |
+              {%- assign pages = "" | split: "" -%}
+              {%- assign page = "" -%}
+              {%- assign newline = "%0A" | url_decode -%}
+              {%- for j in steps.inspection.output.jobs -%}
+                {%- assign label = "L" | append: j.line -%}
+                {%- assign counts = steps.program_history.output.aggregations.programs.buckets[label] -%}
+                {%- capture row -%}
+                  L{{ j.line }}  {{ j.schedule }}{% if j.cadence != blank %} ({{ j.cadence }}){% endif %}{% if j.zone != "host" %} ({{ j.zone }}){% endif %}  ·  {{ j.user }}  ·  {{ j.program }}{% if j.script %} {{ j.script }}{% endif %}{% if j.more %} …{% endif %}
+                  {%- if j.check != blank %} · {{ j.check }}{% endif %}{% if counts %} · prior: {{ counts.local.doc_count }} local / ~{{ counts.peers.hosts.value }} peers{% endif %}
+                {%- endcapture -%}
+                {%- assign length = page.size | plus: row.size -%}
+                {%- if length > 8000 -%}
+                  {%- assign pages = pages | push: page -%}
+                  {%- assign page = "" -%}
+                {%- endif -%}
+                {%- assign page = page | append: row | append: newline -%}
+              {%- endfor -%}
+              {%- if page != "" -%}{%- assign pages = pages | push: page -%}{%- endif -%}
+              {"first":{{ pages | first | default: "" | json }},"count":{{ pages.size }},
+               "remaining":{{ pages | slice: 1, pages.size | json }}}
+
+          - name: report
+            type: data.set
+            with:
+              text: |
+                {%- assign t = steps.target.output -%}
+                {%- assign e = steps.evidence.output -%}
+                {%- assign s = steps.inspection.output -%}
+                {%- assign source = steps.file_text.output -%}
+                {%- assign inventory = steps.inventory.output -%}
+                {%- assign plan = steps.assess.output -%}
+                {%- assign tree = steps.process_rows.output -%}
+                {%- assign fleet = steps.prior_writes.output.aggregations -%}
+                {%- assign runs = steps.runs.output.rows -%}
+                {%- assign filters = steps.run_filters.output -%}
+                {%- assign origin = steps.branch_ids.output.origin -%}
+                {%- assign vt_enabled = consts.virustotal_enabled | append: "" -%}
+                ## {{ t.kind }} · `{{ t.path }}`
+
+                **{{ plan.verdict }}** · {{ plan.confidence }} confidence · Suggested severity: **{{ plan.severity | capitalize }}**
+
+                {{ plan.why }}
+
+                - **Host:** `{{ e.hostname | strip_newlines | replace: "`", "'" | truncate: 150 }}` · `{{ t.host | strip_newlines | replace: "`", "'" }}`
+                - **Change:** {{ e.action }} at `{{ e.at | strip_newlines | replace: "`", "'" }}`{% unless e.verified %} · **{{ e.state }}**{% endunless %}
+                - **Writer:** `{{ e.exe | strip_newlines | replace: "`", "'" | truncate: 200 }}` (PID {{ e.writer_pid | default: "?" }}) as `{{ e.user | default: e.uid | default: "unknown" | strip_newlines | replace: "`", "'" }}`
+                {% if origin.entry_meta.type %}- **Session:** `{{ origin.entry_meta.type | strip_newlines | replace: "`", "'" }}`{% if origin.user.name %} as `{{ origin.user.name | strip_newlines | replace: "`", "'" }}`{% endif %}{% if origin.entry_meta.source.ip %} from `{{ origin.entry_meta.source.ip | strip_newlines | replace: "`", "'" }}`{% endif %}
+                {% endif %}
+                ### Current file contents · `{{ t.inspect_path }}`
+
+                {% if s.status != "" %}**Contents unavailable:** {{ s.status }}.
+                {% elsif s.file.bytes == 0 %}The file is empty.
+                {% else -%}
+                {% if source.count > 1 %}Part 1 of {{ source.count }}. The rest of the file follows in case comments.
+                {% endif %}
+                {{ source.fence }}text
+                {{ source.first }}
+                {{ source.fence }}
+
+                Read at inspection time. Common credential patterns are masked; the file may have changed since the alert.
+                {% endif %}
+                {% if s.status == "" and t.kind != "Periodic script" -%}
+                ### Current jobs in this file · {{ s.jobs.size }} parsed{% unless s.inventory_complete %} · incomplete{% endunless %}
+
+                {% if s.jobs.size == 0 %}No job lines found. This summary excludes comments, blank lines and environment settings.
+                {% endif -%}
+                {% unless s.inventory_complete %}One or more source lines were masked before collection. Job accounting and payload attribution are incomplete; no single-job attribution or benign verdict relies on this inventory.
+
+                {% endunless -%}
+                {% if inventory.count > 0 -%}
+                Includes unrelated entries. {% if t.kind == "User crontab" %}Run-as account inferred from the spool filename. {% endif %}`…` omits arguments in this summary. File checks use the agent’s permissions, not the job account’s.
+
+                {% if steps.program_history.error %}Program history unavailable.
+                {% elsif filters.clauses.size > 0 %}Prior {{ consts.fleet_days }} days: local starts / other hosts for this account and program or script. Includes non-Cron starts.
+                {% endif %}
+
+                {% if inventory.count > 1 %}**Page 1 of {{ inventory.count }}** · Remaining jobs follow in case comments.
+
+                {% endif -%}
+                ```text
+                LINE  SCHEDULE  ·  RUN AS  ·  PROGRAM / SCRIPT
+                {{ inventory.first | strip }}
+                ```
+                {% endif %}
+                {% elsif t.kind == "Periodic script" -%}
+                **Nominal cadence:** {{ t.path | split: "/" | slice: 2, 1 | first | split: "." | last }}. Directory membership alone does not establish a schedule or execution.
+                {% assign prior = steps.program_history.output.aggregations.programs.buckets.script -%}
+                {% if prior %}Prior script matches ({{ consts.fleet_days }} days): {{ prior.local.doc_count }} local starts · ~{{ prior.peers.hosts.value }} other hosts. Not necessarily scheduled.
+                {% elsif steps.program_history.error %}Program history unavailable.
+                {% endif -%}
+                {% endif -%}
+                {% if s.file.key != "" %}Current `{{ t.inspect_path }}`: {{ s.file.bytes }} bytes · mode {{ s.file.mode }} · UID {{ s.file.uid }} · {% if s.file.sha != "" %}SHA-256 `{{ s.file.sha }}`{% else %}SHA-256 unavailable · metadata stamp `{{ s.file.key }}`{% endif %}
+                {% assign mode = s.file.mode | slice: -3, 3 -%}
+                {% assign writable = "2367" -%}{% assign executable = "1357" -%}
+                {% if t.kind == "System crontab" and s.file.uid != 0 %}**Check ownership:** system crontabs normally require root ownership.
+                {% endif -%}
+                {% if writable contains mode[1] or writable contains mode[2] %}**Check permissions:** group or other users can write this file.
+                {% endif -%}
+                {% if t.kind == "Periodic script" -%}
+                {% unless executable contains mode[0] or executable contains mode[1] or executable contains mode[2] %}**Not executable:** no execute permission bits set.
+                {% endunless -%}
+                {% endif -%}
+                {% endif -%}
+                {% if e.sha != "" %}File event SHA-256: `{{ e.sha }}`
+                {% endif -%}
+                ### Scheduled payloads
+
+                {% assign paths = steps.payload_paths.output.files -%}
+                {% assign candidates = steps.payload_candidates.output -%}
+                {% if paths.size > 0 -%}
+                References are from the current file. Observed images are from candidate scheduler runs, not proof of which entry ran. Prior starts count executable paths over {{ consts.fleet_days }} days.
+
+                {% for file in steps.payloads.output.items -%}
+                {% assign m = file.meta -%}
+                {% assign history = steps.payload_history.output.aggregations.paths.buckets | where: "key", file.path | first -%}
+                {% assign vt = variables.vt_results | where: "sha", file.sha | first -%}
+                - **`{{ file.path }}`** · {{ file.role }}{% if file.lines.size > 0 %} · referenced L{{ file.lines | slice: 0, 8 | join: ", L" }}{% if file.lines.size > 8 %}, …{% endif %}{% endif %}{% if file.observed > 0 %} · observed {{ file.observed }}×{% endif %}{% if vt and vt.tier != "unknown" %} · **VT {{ vt.count }}/{{ vt.total }} malicious**{% elsif vt_enabled == "true" %} · VT {% if vt %}unknown{% else %}not checked{% endif %}{% endif %}
+                  - {% if m %}Current disk: {{ m.size }} bytes · mode `{{ m.mode | strip_newlines | replace: "`", "'" }}` · UID:GID `{{ m.uid }}:{{ m.gid }}` · inode `{{ m.inode }}`{% if m.mtime %} · modified {{ m.mtime | plus: 0 | date: "%Y-%m-%d %H:%M:%S UTC", 0 }}{% endif %}{% else %}Current metadata unavailable (missing, linked, outside supported paths or unreadable){% endif %}
+                  - Current SHA-256: `{{ file.sha | default: "unavailable" | strip_newlines | replace: "`", "'" }}`{% if file.conflict %} · **Hash mismatch**{% elsif file.hashes.size == 1 and file.sha != "" %} · matches execution{% endif %}
+                {% if file.hashes.size > 0 -%}
+                {% if file.hashes[0] != file.sha or file.conflict %}  - Execution SHA-256: `{{ file.hashes | slice: 0, 2 | join: ", " | strip_newlines | replace: "`", "'" }}`
+                {% endif -%}
+                {% endif -%}
+                {% if steps.payload_history.output.aggregations.paths %}  - Prior starts: {{ history.local.doc_count | default: 0 }} local · ~{{ history.peers.hosts.value | default: 0 }} other hosts
+                {% endif -%}
+                {% endfor %}
+                Metadata collection: {{ steps.disk_payloads.output.state }}.{% if steps.payload_history.error %} Payload history unavailable.{% endif %}
+                {% else -%}
+                No supported absolute path or attributable process image found.
+                {% endif -%}
+                {% if candidates.unresolved > 0 %}Unresolved commands: {{ candidates.unresolved }}. Relative paths and shell expressions are not expanded.
+                {% endif -%}
+                {% if candidates.total > paths.size %}Checked {{ paths.size }} of {{ candidates.total }} unique paths. Unsupported paths and paths beyond the inspection limit were skipped.
+                {% endif -%}
+                {% if steps.payload_children.error %}Descendant search unavailable.
+                {% endif -%}
+                ### Scheduler execution
+
+                {% if filters.reason != blank -%}
+                Not assessed: {{ filters.reason }}.
+                {% else -%}
+                {% if runs.size == 0 -%}
+                No matching start observed. A later run is still possible.
+                {% else -%}
+                **Candidate starts: {{ steps.matching_runs.output.hits.total.value }}**{% if steps.matching_runs.output.hits.total.value > runs.size %} · first {{ runs.size }} shown{% endif %}. A matching process does not prove which entry or revision ran.
+
+                ```text
+                {% for row in runs -%}
+                {% assign p = row.event.process -%}
+                {{ row.event['@timestamp'] }} · {{ row.labels }} · {{ row.event.user.name | default: row.event.user.id | default: "?" | strip_newlines | replace: "`", "'" }}
+                {{ row.root.parent.name | default: "scheduler" }} ({{ row.root.parent.pid | default: "?" }})
+                {% if row.root.entity_id != p.entity_id -%}
+                └─ {{ row.root.name | default: "unknown" | strip_newlines | replace: "`", "'" }} ({{ row.root.pid | default: "?" }})
+                   {% if row.root.entity_id != p.parent.entity_id %}… {% endif %}{% endif -%}
+                └─ {{ p.executable | strip_newlines | replace: "`", "'" | truncate: 200 }} ({{ p.pid }})
+                {% endfor -%}
+                ```
+                {% endif %}
+                Search window: up to 24 hours after the write, using data available as of `{{ execution.startedAt | date: "%Y-%m-%d %H:%M:%S UTC", 0 }}`. {% if steps.scheduler_starts.output.hits.total.value > 500 %}Only the first 500 scheduler starts were checked. {% endif %}{% if t.kind contains "crontab" %}Checked {{ filters.clauses.size }} of {{ s.jobs.size }} entries by program, script or exact shell command{% if s.jobs.size > 128 %} (first 128 entries only){% endif %}. Shared-file matches are context only.{% endif %}
+                {% endif %}
+                ### Writer process tree
+
+                ```text
+                PID      USER          EXECUTABLE
+                {% for row in tree.rows -%}
+                {{ row.pid | default: "?" | strip_newlines | replace: "`", "'" | append: "        " | slice: 0, 8 }} {{ row.user | default: "?" | strip_newlines | replace: "`", "'" | truncate: 13, "…" | append: "             " | slice: 0, 13 }} {{ row.edge }}{{ row.exe | default: "unknown" | strip_newlines | replace: "`", "'" | truncate: 150 }}{% if row.role %}  [{{ row.role }}]{% endif %}
+                {% endfor -%}
+                ```
+                {% if tree.hidden > 0 or steps.writer_branch.output.hits.total.value > 50 %}
+                Partial tree: only recorded parent links are shown (up to 20 descendants from at most 50 starts).
+                {% endif %}
+
+                ### Related alerts · ±{{ consts.window_minutes }} minutes
+
+                {{ plan.links | default: "No attributable alerts found." }}
+
+                {{ plan.independent }} distinct supporting events · up to 50 alerts assessed, 10 shown.
+
+                **Fleet history · previous {{ consts.fleet_days }} days:** {{ fleet.local.doc_count | default: 0 }} local writes and {{ fleet.peers.doc_count | default: 0 }} writes on ~{{ fleet.peers.hosts.value | default: 0 }} other hosts at this path.{% if fleet.first_seen.value_as_string %} First seen: `{{ fleet.first_seen.value_as_string }}`.{% endif %} Same path does not imply identical content.
+
+                {% if vt_enabled == "true" -%}
+                ### VirusTotal · SHA-256
+
+                {{ steps.reputation.output.text }}
+                {% if steps.reputation_plan.output.omitted > 0 %}{{ steps.reputation_plan.output.omitted }} additional hashes skipped at the lookup limit.
+                {% endif %}
+                {% endif -%}
+                **Next step:** {% if t.kind == "Periodic script" %}Verify the script owner, expected cadence and approved hash.{% else %}Confirm the schedule, run-as accounts and referenced files against the approved configuration.{% endif %}
+
+          - name: manual_report
+            type: workflow.output
+            if: 'steps.prepare_targets.output.manual: true'
+            with:
+              report: "{{ steps.report.output.text }}"
+              would_open_case: "${{ steps.assess.output.open }}"
+          - name: preview
+            type: console
+            with:
+              message: "{{ steps.report.output.text }}"
+
+          # Reuse a case even if the alert was attached outside this template.
+          # A failed lookup must stop the run rather than create a duplicate.
+          - name: deliver
+            type: if
+            condition: "${{ steps.prepare_targets.output.manual == false and steps.evidence.output.verified == true }}"
+            steps:
+              - name: attached_cases
+                type: cases.getCasesByAlertId
+                with:
+                  alert_id: "{{ steps.target.output.id }}"
+                  owner: securitySolution
+              - name: file_cases
+                type: cases.findCases
+                with:
+                  owner: [securitySolution]
+                  status: [open, in-progress]
+                  tags: ["{{ steps.evidence.output.tag }}"]
+                  perPage: 2
+              - name: route
+                type: data.parseJson
+                source: |
+                  {%- assign cases = steps.attached_cases.output.cases | concat: steps.file_cases.output.cases -%}
+                  {%- assign ids = "" | split: "" -%}
+                  {%- for c in cases -%}
+                    {%- unless ids contains c.id -%}{%- assign ids = ids | push: c.id -%}{%- endunless -%}
+                  {%- endfor -%}
+                  {%- assign action = "report" -%}
+                  {%- if ids.size > 1 -%}{%- assign action = "ambiguous" -%}
+                  {%- elsif ids.size == 1 -%}{%- assign action = "update" -%}
+                  {%- elsif steps.assess.output.open -%}{%- assign action = "create" -%}{%- endif -%}
+                  {"action":{{ action | json }},"id":{{ ids | first | default: "" | json }}}
+              - name: ambiguous_case
+                type: console
+                if: 'steps.route.output.action: "ambiguous"'
+                with:
+                  message: "Several cases match {{ steps.evidence.output.tag }}; review manually. No case changes."
+              - name: open_case
+                type: if
+                condition: 'steps.route.output.action: "create"'
+                steps:
+                  - name: create_case
+                    type: cases.createCase
+                    with:
+                      title: "{{ steps.target.output.kind }}: {{ steps.target.output.path | truncate: 120 }} on {{ steps.evidence.output.hostname | truncate: 80 }}"
+                      description: "{{ steps.report.output.text }}"
+                      severity: "{{ steps.assess.output.severity }}"
+                      owner: securitySolution
+                      tags: [linux, cron, "{{ steps.evidence.output.tag }}"]
+                      settings: { syncAlerts: false }
+                  - name: attach_initial
+                    type: cases.addAlerts
+                    with:
+                      case_id: "{{ steps.create_case.output.case.id }}"
+                      alerts: "${{ steps.assess.output.refs }}"
+              - name: reuse_case
+                type: if
+                condition: 'steps.route.output.action: "update"'
+                steps:
+                  - name: current_case
+                    type: cases.getCase
+                    with:
+                      case_id: "{{ steps.route.output.id }}"
+                  - name: still_open
+                    type: if
+                    condition: 'steps.current_case.output.case.status: ("open" or "in-progress")'
+                    steps:
+                      - name: attachments
+                        type: cases.getAllAttachments
+                        with:
+                          case_id: "{{ steps.route.output.id }}"
+                      - name: changes
+                        type: data.parseJson
+                        source: |
+                          {%- assign current = steps.current_case.output.case -%}
+                          {%- assign attached = "" | split: "" -%}
+                          {%- capture marker -%}Current `{{ steps.target.output.inspect_path }}`:{%- endcapture -%}
+                          {%- assign has_inventory = false -%}
+                          {%- if current.description contains marker -%}{%- assign has_inventory = true -%}{%- endif -%}
+                          {%- for item in steps.attachments.output.attachments -%}
+                            {%- if item.type == "alert" -%}
+                              {%- assign ids = item.alertId | join: "," | split: "," -%}
+                              {%- assign attached = attached | concat: ids -%}
+                            {%- elsif item.comment contains marker -%}
+                              {%- assign has_inventory = true -%}
+                            {%- endif -%}
+                          {%- endfor -%}
+                          {%- assign fresh = "" | split: "" -%}
+                          {%- for ref in steps.assess.output.refs -%}
+                            {%- unless attached contains ref.alertId -%}{%- assign fresh = fresh | push: ref -%}{%- endunless -%}
+                          {%- endfor -%}
+                          {%- assign levels = "low,medium,high,critical" | split: "," -%}
+                          {%- for level in levels -%}
+                            {%- if level == current.severity -%}{%- assign old = forloop.index -%}{%- endif -%}
+                            {%- if level == steps.assess.output.severity -%}{%- assign new = forloop.index -%}{%- endif -%}
+                          {%- endfor -%}
+                          {"fresh":{{ fresh | json }},"raise":{% if new > old %}true{% else %}false{% endif %},
+                           "inventory":{% if has_inventory == false and steps.inspection.output.status == "" and steps.inspection.output.file.key != blank %}true{% else %}false{% endif %},
+                           "link":{% if current.tags contains steps.evidence.output.tag %}false{% else %}true{% endif %}}
+                      - name: link_file
+                        type: cases.addTags
+                        if: 'steps.changes.output.link: true'
+                        with:
+                          case_id: "{{ steps.route.output.id }}"
+                          tags: ["{{ steps.evidence.output.tag }}"]
+                      - name: increase_severity
+                        type: cases.setSeverity
+                        if: 'steps.changes.output.raise: true'
+                        with:
+                          case_id: "{{ steps.route.output.id }}"
+                          severity: "{{ steps.assess.output.severity }}"
+                      - name: append_evidence
+                        type: cases.addComment
+                        if: "${{ steps.changes.output.fresh.size > 0 or steps.changes.output.link == true or steps.changes.output.raise == true or steps.changes.output.inventory == true }}"
+                        with:
+                          case_id: "{{ steps.route.output.id }}"
+                          comment: "{{ steps.report.output.text }}"
+                      - name: attach_new
+                        type: cases.addAlerts
+                        if: "${{ steps.changes.output.fresh.size > 0 }}"
+                        with:
+                          case_id: "{{ steps.route.output.id }}"
+                          alerts: "${{ steps.changes.output.fresh }}"
+
+              # Retry missing pages independently of alert attachment. Never
+              # attach a later file revision to a replay of the original alert.
+              - name: extra_pages
+                type: data.parseJson
+                source: |
+                  {%- assign id = "" -%}
+                  {%- assign action = steps.route.output.action -%}
+                  {%- assign pages = "" | split: "" -%}
+                  {%- assign inventory = steps.inventory.output -%}
+                  {%- assign source = steps.file_text.output -%}
+                  {%- assign page_key = steps.inspection.output.file.key -%}
+                  {%- if action == "create" -%}
+                    {%- assign id = steps.create_case.output.case.id -%}
+                  {%- elsif action == "update" -%}
+                    {%- assign current = steps.current_case.output.case -%}
+                    {%- if current.status == "open" or current.status == "in-progress" -%}
+                      {%- assign notes = steps.attachments.output.attachments | map: "comment" -%}
+                      {%- assign existing = notes | push: current.description | join: " " -%}
+                      {%- if steps.changes.output.fresh.size > 0 or steps.changes.output.link or steps.changes.output.raise or steps.changes.output.inventory or existing contains page_key -%}
+                        {%- assign id = current.id -%}
+                      {%- endif -%}
+                    {%- endif -%}
+                  {%- endif -%}
+                  {%- if id != blank and page_key != blank -%}
+                    {%- for page in source.remaining -%}
+                      {%- capture title -%}### `{{ steps.target.output.inspect_path }}` · Contents {{ forloop.index | plus: 1 }}/{{ source.count }} · `{{ page_key }}`{%- endcapture -%}
+                      {%- unless existing contains title -%}
+                        {%- capture note -%}
+                  {{ title }}
+
+                  {{ source.fence }}text
+                  {{ page }}
+                  {{ source.fence }}
+                        {%- endcapture -%}
+                        {%- assign pages = pages | push: note -%}
+                      {%- endunless -%}
+                    {%- endfor -%}
+                    {%- for page in inventory.remaining -%}
+                      {%- capture title -%}### {{ steps.target.output.path }} · Jobs {{ forloop.index | plus: 1 }}/{{ inventory.count }} · `{{ page_key }}`{%- endcapture -%}
+                      {%- unless existing contains title -%}
+                        {%- capture note -%}
+                  {{ title }}
+
+                  ```text
+                  {{ page | strip }}
+                  ```
+                        {%- endcapture -%}
+                        {%- assign pages = pages | push: note -%}
+                      {%- endunless -%}
+                    {%- endfor -%}
+                  {%- endif -%}
+                  {"case_id":{{ id | default: "" | json }},"pages":{{ pages | json }}}
+              - name: append_pages
+                type: foreach
+                foreach: "${{ steps.extra_pages.output.pages }}"
+                steps:
+                  - name: append_page
+                    type: cases.addComment
+                    with:
+                      case_id: "{{ steps.extra_pages.output.case_id }}"
+                      comment: "{{ foreach.item }}"
+
+              # Never collect on a replay, from an ambiguous or closed case,
+              # or merely because an unrelated job has a flagged hash.
+        else:
+          - name: unsupported
+            type: console
+            with:
+              message: "Skipped {{ steps.target.output.id | default: 'preview' }}: {{ steps.target.output.reason }}"
