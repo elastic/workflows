@@ -4,11 +4,11 @@ template-metadata:
   availability: ">=9.7.0"
   name: "Cyberhaven - Push alert assignee to incident"
   description: >-
-    Send an analyst's alert assignment to Cyberhaven. When someone is added as the assignee of
-    an alert from the Cyberhaven detection rule, the matching Cyberhaven incident is assigned to
-    the same person, using the email in their Elastic user profile or their username when the
-    profile has no email. It needs the Cyberhaven integration installed, with its Cyberhaven
-    External Alerts detection rule enabled, and a Cyberhaven connector.
+    Sends analysts' alert assignments from Elastic Security to Cyberhaven. When an analyst assigns
+    a user to an alert created from a Cyberhaven incident, the incident is assigned in Cyberhaven
+    to the same person, identified by the email in their Elastic user profile. Requires the
+    Cyberhaven integration with its Cyberhaven External Alerts detection rule enabled, and a
+    Cyberhaven connector.
   solutions: [security]
   categories: [integration]
   install:
@@ -16,18 +16,19 @@ template-metadata:
       - name: cyberhaven-connector
         label: "Cyberhaven connector"
         description: >-
-          The Cyberhaven connector. If you don't have one yet, click "Create new" and
-          configure it with your Cyberhaven API URL and an API key for a dedicated API
-          user that can read incidents and users and update incidents.
+          The Cyberhaven connector to use. To create one, click "Create new" and enter your
+          Cyberhaven API URL and the API key of a dedicated Cyberhaven API user that can read
+          incidents and users and update incidents.
         inputType: connector
         connectorType: .cyberhaven
         required: true
       - name: rule-id
         label: "Detection rule ID"
         description: >-
-          The rule ID of the Cyberhaven External Alerts detection rule. The Cyberhaven integration
-          installs this rule with a fixed rule ID, the same in every Kibana deployment and space,
-          so keep the default value. Only alerts from this rule are pushed to Cyberhaven.
+          The rule ID of the Cyberhaven External Alerts detection rule, which creates the alerts
+          from Cyberhaven incidents. The Cyberhaven integration installs this rule with the same
+          fixed rule ID in every Kibana deployment and space, so keep the default value. Only
+          alerts from this rule are pushed to Cyberhaven.
         inputType: text
         required: true
         default: 892c6292-1e72-4089-b305-358a7b581ed4
@@ -35,19 +36,24 @@ template-metadata:
 version: "1"
 name: Cyberhaven - Push alert assignee to incident
 description: >-
-  When an analyst adds an assignee to an alert from the Cyberhaven detection rule, assigns the
-  matching Cyberhaven incident to the same person through the Cyberhaven connector. The incident's
-  assignee is set to the email in the user's Elastic user profile, or to their username when the
-  profile has no email. Cyberhaven allows one assignee per incident, so only the first user added
-  is sent. Nothing is sent when an assignee is removed. The incident's current assignee is not
-  checked first: sending the assignee an incident already has changes nothing in Cyberhaven. When
-  the profile of the added user cannot be read, nothing is sent and a note on the alert says so.
-  If an incident update or the write of an internal marker still fails after its retries, the
-  other alerts are processed and the run then fails, listing what failed. The run also fails when
-  the event listed more alerts than its cap of 10,000, because the alerts beyond the cap are not
-  pushed. Requires the Cyberhaven integration to be installed and its Cyberhaven External Alerts
-  detection rule to be enabled: the rule, installed by the integration, creates the alerts whose
-  assignees this workflow pushes.
+  Assigns the Cyberhaven incident of an alert from the Cyberhaven External Alerts detection rule
+  when an analyst adds an assignee to the alert, using the Cyberhaven connector. The assignee is
+  sent as the email in the user's Elastic user profile, or as the username when the profile has
+  no email; Cyberhaven rejects an email that does not belong to a Cyberhaven user. Cyberhaven
+  allows one assignee per incident, so only the first user added in an action is sent, and
+  removing an assignee sends nothing. The incident's current assignee is not read first, so
+  sending the assignee an incident already has only updates its last-modified time. Internal tags
+  on the alert (cyberhaven_assignee_pushed, cyberhaven_assignee and cyberhaven_resync_pending)
+  tell the Cyberhaven resync workflow which assignee was pushed and when, so it does not replace
+  the analyst's choice with an older Cyberhaven value. Runs are processed one at a time, in the
+  order of the assignee changes. Assignee changes made by workflows, such as the Cyberhaven
+  resync, do not start this workflow. An update that fails with a temporary error (429, a 5xx
+  status or no response) is retried; if an update still fails, the remaining alerts are
+  processed, the alert is marked for the resync to check its incident again, and the run fails,
+  listing the incidents that were not assigned. The run also fails
+  when the added user's profile cannot be read (nothing is sent and each alert gets a note), and
+  when the event was cut at its limit of 10,000 alerts. Requires the Cyberhaven integration with
+  its Cyberhaven External Alerts detection rule enabled.
 enabled: true
 tags:
   - cyberhaven
@@ -55,20 +61,29 @@ tags:
 
 settings:
   timeout: 15m
+  # One run at a time, oldest first, so each incident receives an analyst's assignments in the
+  # order they were made. A run that cannot start yet waits in the queue (up to 1,000 runs, for up
+  # to 24 hours); a run beyond those limits is skipped and recorded as skipped.
+  concurrency:
+    key: "{{ workflow.id }}"
+    strategy: queue
+    max: 1
+    queue-size: 1000
+    queue-ttl: 24h
 
 consts:
-  # The rule ID (the rule_id field, not the ID in the rule's page URL) of the "Cyberhaven External
-  # Alerts" detection rule. The Cyberhaven integration installs this rule with the fixed rule ID
-  # 892c6292-1e72-4089-b305-358a7b581ed4, the same in every Kibana deployment and space, so don't
-  # change this value. Only assignee changes on alerts of this rule are pushed to Cyberhaven.
+  # The rule ID of the Cyberhaven External Alerts detection rule (its rule_id field, not the ID in
+  # the rule's URL). The Cyberhaven integration installs the rule with this fixed rule ID in every
+  # Kibana deployment and space, so don't change it. Only assignee changes on this rule's alerts
+  # are pushed.
   rule_id: __install__.rule-id
 
-# Kibana starts one run for each assignee change an analyst makes. Assigning a user to 20 alerts
-# in one action is one run whose event lists those 20 alerts (event.alertIds) and the users added
-# to them (event.assigneesAdded). The event includes alerts of every rule, so the first step keeps
-# only this rule's alerts. Only additions start the workflow: removing an assignee is not pushed.
-# Changes made by workflows (the resync workflow assigns users too) are ignored, so the two
-# systems cannot trigger each other in a loop.
+# Kibana starts one run per assignee change, whether it was made on one alert or on many in a
+# single action: the event lists the changed alerts (event.alertIds) and the users added to them
+# (event.assigneesAdded). The condition starts a run only when users were added, so removing an
+# assignee is not pushed. The event covers alerts of every rule, so find_alerts keeps only this
+# rule's alerts. Assignee changes made by workflows are ignored, so this workflow and the resync
+# never trigger each other.
 triggers:
   - type: security.alertAssigneesChanged
     on:
@@ -76,8 +91,8 @@ triggers:
       workflowEvents: ignore
 
 steps:
-  # The changed alerts that come from the detection rule, in the alerts index of the space this
-  # workflow runs in.
+  # The changed alerts from the rule, with each alert's incident ID and its tags (for the markers
+  # below).
   - name: find_alerts
     type: elasticsearch.search
     with:
@@ -95,23 +110,24 @@ steps:
             - term:
                 kibana.alert.rule.rule_id: "{{ consts.rule_id }}"
 
-  # The two internal markers.
-  # - cyberhaven_assignee_pushed records when the analyst made this choice (taken here, before
-  #   anything is sent). The resync ignores Cyberhaven values older than the newest one, which are
-  #   earlier versions still on their way, so it is added to the alerts before the first update and
-  #   stays there while the updates run.
-  # - cyberhaven_assignee names the Elastic user that now mirrors the Cyberhaven assignee (the
-  #   resync removes only that user when Cyberhaven changes the assignee).
-  # After the updates, the alerts whose incident was assigned get both markers and lose every
-  # earlier marker of those kinds (old_markers_text). The alerts whose update still failed only
-  # lose the new push marker, so their markers are as they were before this run and the resync
-  # keeps following the Cyberhaven assignee on them. Failures are collected as text; the event
-  # lists at most 10,000 alerts and says so when it was cut (truncated), in which case the run
-  # fails at the end.
+  # Run state and the internal markers, which the resync reads:
+  # - cyberhaven_assignee_pushed:<ms> records when this push started. The resync ignores Cyberhaven
+  #   assignees older than an alert's newest push marker, because they are earlier versions that
+  #   are still being ingested.
+  # - cyberhaven_assignee:<profile uid> names the Elastic user that mirrors the Cyberhaven assignee;
+  #   when Cyberhaven changes the assignee, the resync removes only that user.
+  # - cyberhaven_resync_pending:<ms> asks the resync to check the alert's incident again, whatever
+  #   its ingest time; the resync removes it once a run that checked the incident completes.
+  # The push marker goes on every alert before the first update. An alert whose incident was
+  # assigned then gets the mirror marker and loses its earlier markers (old_markers_text). An alert
+  # whose update failed loses the new push marker, so its earlier markers apply again, and gets the
+  # pending marker, because the resync ignored older Cyberhaven assignees on it during this push
+  # and may have moved its window past them.
   - name: prepare
     type: data.set
     with:
       push_failures: ""
+      no_user: "no"
       pushed_ids_text: ""
       failed_ids_text: ""
       event_truncated: "{% if event.truncated %}yes{% else %}no{% endif %}"
@@ -124,19 +140,22 @@ steps:
     type: if
     condition: "${{ steps.find_alerts.output.hits.hits.size > 0 }}"
     steps:
-      # The Elastic user profiles of the added users. When this read fails, the note below explains
-      # on each alert why nothing was sent.
+      # The Elastic user profiles of the added users. If this read fails, nothing is sent: each
+      # alert gets a note and the run fails.
       - name: get_profiles
         type: elasticsearch.request
         with:
           method: GET
           path: "/_security/profile/{{ event.assigneesAdded | join: ',' }}"
         on-failure:
+          retry:
+            max-attempts: 3
+            delay: 2s
           continue: true
 
-      # Only the first added user is sent. The value to send is the profile's email, or the username
-      # when the profile has no email (the built-in elastic user). It stays empty when the profile
-      # of that user was not returned.
+      # The value to send for the first added user: the profile's email, or its username when the
+      # profile has no email (for example the built-in elastic user). Empty when that profile was
+      # not returned.
       - name: pick_user
         type: data.set
         with:
@@ -146,8 +165,7 @@ steps:
         type: if
         condition: "${{ variables.cyberhaven_user != '' }}"
         steps:
-          # The push time, on every changed alert in one request, before anything is sent. The
-          # earlier markers stay until the update of that alert succeeded.
+          # The push marker, on every changed alert in one request, before any update is sent.
           - name: mark_push
             type: kibana.request
             with:
@@ -165,11 +183,12 @@ steps:
                 delay: 2s
               continue: true
 
-          # One incident update per alert, one after another; only the assignee is sent, so the
-          # incident's status and close reason stay as they are. Cyberhaven stores an assigned user
-          # as their 28-character user ID, also when it is given the user's email. A failed update
-          # is retried with growing delays, starting at 10 seconds. If it still fails, the failure
-          # is recorded, and the next alerts are still pushed.
+          # One update per alert, one after another, sending only the assignee, so the incident's
+          # status and close reason are unchanged. Cyberhaven stores an email as the user's
+          # 28-character user ID. An update that fails with a temporary error (429, a 5xx status
+          # or no response) is retried with exponential backoff, starting at 10 seconds; other 4xx
+          # errors, such as an unknown assignee, are not retried. A failure that remains is
+          # recorded and the remaining alerts are pushed.
           - name: push_each
             type: foreach
             foreach: "${{ steps.find_alerts.output.hits.hits }}"
@@ -185,6 +204,7 @@ steps:
                     max-attempts: 3
                     delay: 10s
                     strategy: exponential
+                    condition: 'not error.message: [4* or error.message: [429]*'
                   continue: true
 
               - name: record_assign
@@ -194,8 +214,9 @@ steps:
                   pushed_ids_text: "{{ variables.pushed_ids_text }}{% unless steps.assign_incident.error %},{{ foreach.item._id | json }}{% endunless %}"
                   failed_ids_text: "{{ variables.failed_ids_text }}{% if steps.assign_incident.error %},{{ foreach.item._id | json }}{% endif %}"
 
-          # Both markers, in one request, on the alerts whose incident was assigned, and every
-          # earlier marker removed. The push marker is added again in case mark_push failed.
+          # On the alerts whose incident was assigned, in one request: the push and mirror markers
+          # are added and every earlier marker is removed. The push marker is added again in case
+          # mark_push failed.
           - name: mark_assignee
             type: kibana.request
             if: "${{ variables.pushed_ids_text != '' }}"
@@ -215,9 +236,10 @@ steps:
                 delay: 2s
               continue: true
 
-          # The new push marker comes off the alerts whose update still failed, so the resync
-          # applies newer Cyberhaven assignees to them again instead of ignoring them.
-          - name: unmark_push
+          # On the alerts whose update failed, in one request: the new push marker is removed and
+          # a pending marker with the same time is added, so the resync checks their incidents
+          # again.
+          - name: requeue_failed
             type: kibana.request
             if: "${{ variables.failed_ids_text != '' }}"
             with:
@@ -226,7 +248,8 @@ steps:
               body:
                 ids: "${{ variables.failed_ids_text | remove_first: ',' | prepend: '[' | append: ']' | json_parse }}"
                 tags:
-                  tags_to_add: []
+                  tags_to_add:
+                    - "{{ variables.pushed_marker | replace: 'cyberhaven_assignee_pushed:', 'cyberhaven_resync_pending:' }}"
                   tags_to_remove:
                     - "{{ variables.pushed_marker }}"
             on-failure:
@@ -235,7 +258,12 @@ steps:
                 delay: 2s
               continue: true
         else:
-          # No value to send: say so on every alert instead of failing silently.
+          # No value to send: each alert gets a note, and the run fails at the end.
+          - name: record_no_user
+            type: data.set
+            with:
+              no_user: "yes"
+
           - name: note_no_user_each
             type: foreach
             foreach: "${{ steps.find_alerts.output.hits.hits }}"
@@ -244,17 +272,18 @@ steps:
                 type: security.createNote
                 with:
                   document_id: "{{ foreach.item._id }}"
-                  text: "The Cyberhaven incident was not reassigned because the user profile of the newly assigned user could not be read."
+                  text: "The Cyberhaven incident was not assigned: the Elastic user profile of the added user could not be read."
                 on-failure:
                   retry:
                     max-attempts: 3
                     delay: 2s
                   continue: true
 
-  # Every alert was tried. Fail the run if any incident was not assigned, a marker was not
-  # written or removed, or the event was cut, so it shows in the execution history.
+  # Fails the run when an incident was not assigned, the added user's profile could not be read, a
+  # marker was not written or removed, or the event was cut, so the problem shows in the execution
+  # history.
   - name: fail_on_push_errors
     type: workflow.fail
-    if: "${{ variables.push_failures != '' or variables.event_truncated == 'yes' or steps.mark_push.error or steps.mark_assignee.error or steps.unmark_push.error }}"
+    if: "${{ variables.push_failures != '' or variables.no_user == 'yes' or variables.event_truncated == 'yes' or steps.mark_push.error or steps.mark_assignee.error or steps.requeue_failed.error }}"
     with:
-      message: "{% if variables.event_truncated == 'yes' %}The event listed only the first 10,000 changed alerts, so the alerts beyond that were not pushed to Cyberhaven. {% endif %}{% if variables.push_failures != '' %}These Cyberhaven incident assignments failed:{{ variables.push_failures | truncate: 3000 }} {% endif %}{% if steps.mark_push.error %}The push-time marker was not written: {{ steps.mark_push.error.message | truncate: 300 }} {% endif %}{% if steps.mark_assignee.error %}The markers were not written on the assigned alerts: {{ steps.mark_assignee.error.message | truncate: 300 }} {% endif %}{% if steps.unmark_push.error %}The push-time marker was not removed from the alerts whose assignment failed: {{ steps.unmark_push.error.message | truncate: 300 }}{% endif %}"
+      message: "{% if variables.no_user == 'yes' %}No incident was assigned: the Elastic user profile of the added user could not be read{% if steps.get_profiles.error %} ({{ steps.get_profiles.error.message | truncate: 300 }}){% endif %}. {% endif %}{% if variables.event_truncated == 'yes' %}The event listed only the first 10,000 changed alerts, so the alerts beyond that were not pushed to Cyberhaven. {% endif %}{% if variables.push_failures != '' %}These Cyberhaven incident assignments failed:{{ variables.push_failures | truncate: 3000 }} {% endif %}{% if steps.mark_push.error %}The push-time marker was not written: {{ steps.mark_push.error.message | truncate: 300 }} {% endif %}{% if steps.mark_assignee.error %}The markers were not written on the assigned alerts: {{ steps.mark_assignee.error.message | truncate: 300 }} {% endif %}{% if steps.requeue_failed.error %}The alerts whose assignment failed were not marked for the resync to check again: {{ steps.requeue_failed.error.message | truncate: 300 }}{% endif %}"
