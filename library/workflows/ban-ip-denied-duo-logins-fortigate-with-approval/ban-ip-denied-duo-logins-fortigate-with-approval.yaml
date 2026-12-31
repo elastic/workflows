@@ -1,0 +1,756 @@
+template-metadata:
+  slug: ban-ip-denied-duo-logins-fortigate-with-approval
+  version: "1.0.0"
+  availability: ">=9.7.0"
+  name: "Ban the Source IP of Repeated Denied Duo Logins on FortiGate with Approval"
+  description: "Finds the source address behind repeated denied Cisco Duo authentications for one user and, after an analyst approves, bans it on a Fortinet FortiGate. The ban blocks everyone behind that address, for example a shared NAT, VPN or proxy. Reads the denied logins, including those reported as fraud, and the successful ones, lists the user's phones and saves the evidence to a case before asking. Only the most frequent address is considered. IPv4 only: private, reserved and never-ban addresses are never banned. An address with a successful login in the window is skipped; the approval warns when those logins could not be fully read. Confirms the ban by reading the FortiGate ban list; an unconfirmed ban fails the run. While a run waits for an approval, further alerts for the same user are skipped. Bans are lost on a FortiGate reboot unless banned-ip-persistency is enabled; undo one with the connector's unbanIp action."
+  solutions: [security]
+  categories: [response]
+  install:
+    form:
+      - name: cisco-duo-connector
+        label: "Cisco Duo connector"
+        description: "Cisco Duo connector with Admin API credentials that can read authentication logs and users."
+        inputType: connector
+        connectorType: ".cisco_duo"
+        required: true
+      - name: fortigate-connector
+        label: "Fortinet FortiGate connector"
+        description: "FortiGate connector whose API administrator has read and write access to User & Device (quarantine bans) and read access to Firewall Address (connector test)."
+        inputType: connector
+        connectorType: ".fortigate"
+        required: true
+      - name: fortigate-vdom
+        label: "FortiGate virtual domain"
+        description: "Virtual domain the ban is applied in. Case-sensitive."
+        inputType: text
+        required: true
+        default: root
+      - name: ban-duration-seconds
+        label: "Ban duration (seconds)"
+        description: "How long the ban lasts. 0 keeps it until it is removed. Bans are held in memory and are lost on a reboot unless banned-ip-persistency is enabled."
+        inputType: number
+        required: true
+        default: 3600
+      - name: lookback-hours
+        label: "Lookback (hours)"
+        description: "How far back denied and successful logins are read, 1 to 720."
+        inputType: number
+        required: true
+        default: 24
+      - name: denial-threshold
+        label: "Denial threshold"
+        description: "Denied logins from one address needed before a ban is proposed, 2 to 1000."
+        inputType: number
+        required: true
+        default: 5
+      - name: never-ban-list
+        label: "Never-ban list"
+        description: "IPv4 addresses or ranges (/8 to /32) that are never banned, separated by commas or new lines. Add your office, VPN and proxy egress addresses. Private and reserved addresses are always excluded. You can edit the list later in never_ban_list under consts of the installed workflow."
+        inputType: textarea
+        required: false
+        default: ""
+
+version: "1"
+name: "Ban the Source IP of Repeated Denied Duo Logins on FortiGate with Approval"
+description: "Finds the source address behind repeated denied Cisco Duo authentications for one user and, after an analyst approves, bans it on a Fortinet FortiGate. The ban blocks everyone behind that address, for example a shared NAT, VPN or proxy. Reads the denied logins, including those reported as fraud, and the successful ones, lists the user's phones and saves the evidence to a case before asking. Only the most frequent address is considered. IPv4 only: private, reserved and never-ban addresses are never banned. An address with a successful login in the window is skipped; the approval warns when those logins could not be fully read. Confirms the ban by reading the FortiGate ban list; an unconfirmed ban fails the run. While a run waits for an approval, further alerts for the same user are skipped. Bans are lost on a FortiGate reboot unless banned-ip-persistency is enabled; undo one with the connector's unbanIp action."
+tags:
+  - security
+  - response
+  - cisco-duo
+  - fortigate
+enabled: true
+settings:
+  timeout: "5h"
+  concurrency:
+    key: "{{ event.alerts | map: 'user.name' | first | default: inputs.username | strip | default: execution.id | downcase }}"
+    strategy: drop
+    max: 1
+triggers:
+  - type: manual
+    inputs:
+      - name: username
+        type: string
+        required: false
+        default: ""
+        description: "Duo user name, exactly as Duo records it (case is ignored). Used on manual runs; alert runs read user.name from the alerts."
+  - type: alert
+consts:
+  vdom: |-
+    __install__.fortigate-vdom
+  ban_duration_seconds: __install__.ban-duration-seconds
+  lookback_hours: __install__.lookback-hours
+  denial_threshold: __install__.denial-threshold
+  never_ban_list: |-
+    __install__.never-ban-list
+  approval_timeout: "4h"
+  duo_log_delay_wait: "150s"
+  ban_page_starts:
+    - 0
+    - 1000
+    - 2000
+    - 3000
+    - 4000
+  empty_list: []
+steps:
+  - # Every alert of the run is read. All of them must name the same user.
+    name: read_alert_users
+    type: data.set
+    with:
+      alert_count: "${{ event.alerts | size }}"
+      alert_users: "${{ event.alerts | group_by_exp: \"a\", \"a.user.name | default: '' | strip | downcase\" | map: \"name\" }}"
+  - name: resolve_target
+    type: data.set
+    with:
+      username: "{%- assign alerts = variables.alert_count | plus: 0 -%}{%- assign users = variables.alert_users | size -%}{%- if alerts == 0 -%}{{ inputs.username | strip | downcase }}{%- elsif users == 1 -%}{{ variables.alert_users[0] }}{%- endif -%}"
+      source_ip: ""
+      denial_count: 0
+      duo_user_id: ""
+      other_sources: none
+      candidate_state: ""
+      success_check: not_run
+      denied_incomplete: "no"
+      phones_text: "not read"
+      ban_found: "no"
+      ban_total: -1
+      ban_scanned: 0
+      ban_failed: "no"
+      reread_found: "no"
+      reread_total: -1
+      reread_failed: "no"
+      verify_found: "no"
+      verify_total: -1
+      verify_failed: "no"
+      source_label: "none usable"
+      alerts_text: "{%- if variables.alert_count == 0 -%}none, the run was started by hand{%- else -%}none{%- endif -%}"
+  - # Addresses and ranges that are never banned, turned into number ranges. A bad
+    # entry stops the run. The empty text in front of the setting keeps the
+    # workflow editor from reading the setting as a list.
+    name: parse_never_ban_list
+    type: data.set
+    with:
+      never_ban_ranges: |-
+        {%- capture newline %}
+        {% endcapture -%}
+        {%- assign list_length = consts.never_ban_list | size -%}
+        {%- assign entries = '' | append: consts.never_ban_list | replace: newline, ' ' | replace: ',', ' ' | replace: ';', ' ' | split: ' ' -%}
+        {%- assign bits = '12345678901234567890123456789012' | split: '' -%}
+        {%- assign ranges = '' -%}
+        {%- assign bad = 0 -%}
+        {%- if list_length > 4000 -%}{%- assign entries = '' | split: ' ' -%}{%- endif -%}
+        {%- for raw in entries -%}
+        {%- assign entry = raw | strip -%}
+        {%- if entry != '' -%}
+        {%- assign halves = entry | split: '/' -%}
+        {%- assign halves_count = halves | size -%}
+        {%- assign halves_joined = halves | join: '/' -%}
+        {%- assign address = halves[0] -%}
+        {%- assign parts = address | split: '.' -%}
+        {%- assign rebuilt = parts | join: '.' -%}
+        {%- assign count = parts | size -%}
+        {%- assign valid = 'yes' -%}
+        {%- if count != 4 or rebuilt != address -%}{%- assign valid = 'no' -%}{%- endif -%}
+        {%- assign number = 0 -%}
+        {%- for part in parts -%}
+        {%- if part == '' -%}{%- assign valid = 'no' -%}{%- endif -%}
+        {%- assign chars = part | split: '' -%}
+        {%- for ch in chars -%}{%- unless '0123456789' contains ch -%}{%- assign valid = 'no' -%}{%- endunless -%}{%- endfor -%}
+        {%- assign octet = part | plus: 0 -%}
+        {%- assign back = octet | append: '' -%}
+        {%- if back != part or octet > 255 -%}{%- assign valid = 'no' -%}{%- endif -%}
+        {%- assign number = number | times: 256 | plus: octet -%}
+        {%- endfor -%}
+        {%- assign prefix = 32 -%}
+        {%- if halves_count > 2 or halves_joined != entry -%}{%- assign valid = 'no' -%}{%- endif -%}
+        {%- if halves_count == 2 -%}
+        {%- assign prefix = halves[1] | plus: 0 -%}
+        {%- assign prefix_back = prefix | append: '' -%}
+        {%- if prefix_back != halves[1] or prefix > 32 or prefix < 8 -%}{%- assign valid = 'no' -%}{%- assign prefix = 32 -%}{%- endif -%}
+        {%- endif -%}
+        {%- if valid == 'yes' -%}
+        {%- assign host_bits = 32 | minus: prefix -%}
+        {%- assign block = 1 -%}
+        {%- for bit in bits limit: host_bits -%}{%- assign block = block | times: 2 -%}{%- endfor -%}
+        {%- assign low = number | divided_by: block | floor | times: block -%}
+        {%- assign high = low | plus: block | minus: 1 -%}
+        {%- assign ranges = ranges | append: low | append: '-' | append: high | append: ' ' -%}
+        {%- else -%}
+        {%- assign bad = bad | plus: 1 -%}
+        {%- endif -%}
+        {%- endif -%}
+        {%- endfor -%}
+        {%- if bad > 0 or list_length > 4000 -%}invalid{%- else -%}{{ ranges | strip }}{%- endif -%}
+  - name: check_settings
+    type: data.set
+    with:
+      settings_error: |-
+        {%- assign hours = consts.lookback_hours | plus: 0 -%}{%- assign hours_whole = hours | floor -%}
+        {%- assign limit = consts.denial_threshold | plus: 0 -%}{%- assign limit_whole = limit | floor -%}
+        {%- assign seconds = consts.ban_duration_seconds | plus: 0 -%}{%- assign seconds_whole = seconds | floor -%}
+        {%- assign vdom_length = consts.vdom | size -%}
+        {%- assign vdom_ok = 'yes' -%}
+        {%- assign vdom_chars = '' | append: consts.vdom | downcase | truncate: 32, '' | split: '' -%}
+        {%- for ch in vdom_chars -%}{%- unless 'abcdefghijklmnopqrstuvwxyz0123456789_-' contains ch -%}{%- assign vdom_ok = 'no' -%}{%- endunless -%}{%- endfor -%}
+        {%- if variables.never_ban_ranges == 'invalid' -%}the never-ban list is longer than 4000 characters or has an entry that is not an IPv4 address or a range from /8 to /32 (consts.never_ban_list)
+        {%- elsif hours_whole != hours or hours < 1 or hours > 720 -%}the lookback must be a whole number of hours from 1 to 720 (consts.lookback_hours)
+        {%- elsif limit_whole != limit or limit < 2 or limit > 1000 -%}the denial threshold must be a whole number from 2 to 1000 (consts.denial_threshold)
+        {%- elsif seconds_whole != seconds or seconds < 0 or seconds > 2147483647 -%}the ban duration must be a whole number of seconds, 0 or more (consts.ban_duration_seconds)
+        {%- elsif vdom_length == 0 or vdom_length > 31 or vdom_ok == 'no' -%}the virtual domain name is empty, longer than 31 characters or has unexpected characters (consts.vdom)
+        {%- endif -%}
+  - name: fail_on_bad_settings
+    type: workflow.fail
+    if: "${{ variables.settings_error != '' }}"
+    with:
+      message: "Nothing was read or changed: {{ variables.settings_error }}."
+  - name: check_username
+    type: data.set
+    with:
+      user_state: |-
+        {%- assign length = variables.username | size -%}{%- assign users = variables.alert_users | size -%}
+        {%- assign ok = 'yes' -%}
+        {%- assign chars = variables.username | split: '' -%}
+        {%- if length <= 128 -%}{%- for ch in chars -%}{%- unless 'abcdefghijklmnopqrstuvwxyz0123456789._-+@' contains ch -%}{%- assign ok = 'no' -%}{%- endunless -%}{%- endfor -%}{%- else -%}{%- assign ok = 'no' -%}{%- endif -%}
+        {%- if users > 1 -%}the alerts name more than one user, or some alerts have no user.name; run one user at a time
+        {%- elsif length == 0 -%}no user name was found in the alerts or the manual input
+        {%- elsif ok == 'no' -%}the user name has characters that are not accepted, or is longer than 128 characters
+        {%- endif -%}
+  - name: fail_on_bad_user
+    type: workflow.fail
+    if: "${{ variables.user_state != '' }}"
+    with:
+      message: "Nothing was read or changed: {{ variables.user_state }}."
+  - # Duo publishes new authentication events about two minutes late, so a run
+    # started by an alert waits before it reads.
+    name: wait_for_duo_log_delay
+    type: wait
+    with:
+      duration: "{{ consts.duo_log_delay_wait }}"
+  - name: set_window_length
+    type: data.set
+    with:
+      window_seconds: "${{ consts.lookback_hours | times: 3600 }}"
+  - name: set_window
+    type: data.set
+    with:
+      window_end_ms: "${{ 'now' | date: '%s', 0 | times: 1000 }}"
+      window_start_ms: "${{ 'now' | date: '%s', 0 | minus: variables.window_seconds | times: 1000 }}"
+  - # Duo allows two log requests per minute per account, so a rate-limited read
+    # waits more than a minute before it is tried again. Fraud means that the user
+    # reported the request.
+    name: read_denied_logins
+    type: cisco_duo.getAuthenticationLogs
+    connector-id: __install__.cisco-duo-connector
+    with:
+      mintime: "${{ variables.window_start_ms }}"
+      maxtime: "${{ variables.window_end_ms }}"
+      limit: 1000
+      sort: "ts:desc"
+      results:
+        - denied
+        - fraud
+    on-failure:
+      retry:
+        max-attempts: 2
+        delay: "65s"
+  - name: select_user_entries
+    type: data.set
+    with:
+      user_entries: "${{ steps.read_denied_logins.output.authlogs | group_by_exp: \"e\", \"e.user.name | default: '' | strip | downcase\" | where: \"name\", variables.username | map: \"items\" | first | default: consts.empty_list }}"
+      denied_incomplete: "{%- assign total = steps.read_denied_logins.output.metadata.total_objects | plus: 0 -%}{%- assign got = steps.read_denied_logins.output.authlogs | size -%}{%- if total > got or got >= 1000 -%}yes{%- else -%}no{%- endif -%}"
+  - # Newest first, so a tie on the count goes to the address with the most recent
+    # denial.
+    name: group_by_source
+    type: data.set
+    with:
+      source_groups: "${{ variables.user_entries | group_by_exp: \"e\", \"e.access_device.ip | default: ''\" }}"
+  - name: pick_source
+    type: data.set
+    with:
+      source_ip: |-
+        {%- assign best = '' -%}{%- assign best_count = 0 -%}
+        {%- for group in variables.source_groups -%}
+        {%- assign size_now = group.items | size -%}
+        {%- if group.name != '' and size_now > best_count -%}{%- assign best = group.name -%}{%- assign best_count = size_now -%}{%- endif -%}
+        {%- endfor -%}{{ best }}
+  - name: describe_source
+    type: data.set
+    with:
+      source_entries: "${{ variables.source_groups | where: \"name\", variables.source_ip | where_exp: \"g\", \"g.name != ''\" | map: \"items\" | first | default: consts.empty_list }}"
+  - name: summarise_sources
+    type: data.set
+    with:
+      denial_count: "${{ variables.source_entries | size }}"
+      duo_user_id: |-
+        {%- assign id = variables.source_entries[0].user.key | default: variables.user_entries[0].user.key | default: '' -%}
+        {%- assign ok = 'yes' -%}{%- assign id_length = id | size -%}{%- if id_length > 64 -%}{%- assign ok = 'no' -%}{%- assign id = '' -%}{%- endif -%}{%- assign chars = id | downcase | split: '' -%}
+        {%- for ch in chars -%}{%- unless 'abcdefghijklmnopqrstuvwxyz0123456789' contains ch -%}{%- assign ok = 'no' -%}{%- endunless -%}{%- endfor -%}
+        {%- if ok == 'yes' -%}{{ id }}{%- endif -%}
+      other_sources: |-
+        {%- assign shown = 0 -%}{%- assign hidden = 0 -%}
+        {%- for group in variables.source_groups -%}
+        {%- if group.name != '' and group.name != variables.source_ip -%}
+        {%- assign ok = 'yes' -%}{%- assign name_length = group.name | size -%}{%- assign chars = group.name | downcase | truncate: 46, '' | split: '' -%}{%- if name_length > 45 -%}{%- assign ok = 'no' -%}{%- endif -%}
+        {%- for ch in chars -%}{%- unless '0123456789abcdef.:' contains ch -%}{%- assign ok = 'no' -%}{%- endunless -%}{%- endfor -%}
+        {%- if ok == 'yes' and shown < 20 -%}{%- assign shown = shown | plus: 1 -%}{{ group.name }} ({{ group.items | size }}); {% else -%}{%- assign hidden = hidden | plus: 1 -%}{%- endif -%}
+        {%- endif -%}
+        {%- endfor -%}
+        {%- if hidden > 0 -%}{{ hidden }} more not shown, see the Duo log{%- elsif shown == 0 -%}none{%- endif -%}
+      source_label: |-
+        {%- assign ok = 'yes' -%}{%- assign label_length = variables.source_ip | size -%}{%- if label_length < 2 or label_length > 45 -%}{%- assign ok = 'no' -%}{%- endif -%}
+        {%- assign chars = variables.source_ip | downcase | truncate: 46, '' | split: '' -%}
+        {%- for ch in chars -%}{%- unless '0123456789abcdef.:' contains ch -%}{%- assign ok = 'no' -%}{%- endunless -%}{%- endfor -%}
+        {%- if ok == 'yes' -%}{{ variables.source_ip }}{%- else -%}none usable{%- endif -%}
+  - # Only a strict public IPv4 address at or above the threshold, outside the
+    # never-ban list, goes on.
+    name: classify_source
+    type: data.set
+    with:
+      candidate_state: |-
+        {%- assign ip = variables.source_ip | truncate: 16, '' -%}
+        {%- assign parts = ip | split: '.' -%}
+        {%- assign rebuilt = parts | join: '.' -%}
+        {%- assign count = parts | size -%}
+        {%- assign valid = 'yes' -%}
+        {%- if count != 4 or rebuilt != ip -%}{%- assign valid = 'no' -%}{%- endif -%}
+        {%- assign number = 0 -%}
+        {%- for part in parts -%}
+        {%- if part == '' -%}{%- assign valid = 'no' -%}{%- endif -%}
+        {%- assign chars = part | split: '' -%}
+        {%- for ch in chars -%}{%- unless '0123456789' contains ch -%}{%- assign valid = 'no' -%}{%- endunless -%}{%- endfor -%}
+        {%- assign octet = part | plus: 0 -%}
+        {%- assign back = octet | append: '' -%}
+        {%- if back != part or octet > 255 -%}{%- assign valid = 'no' -%}{%- endif -%}
+        {%- assign number = number | times: 256 | plus: octet -%}
+        {%- endfor -%}
+        {%- assign a = parts[0] | plus: 0 -%}
+        {%- assign b = parts[1] | plus: 0 -%}
+        {%- assign c = parts[2] | plus: 0 -%}
+        {%- assign reserved = 'no' -%}
+        {%- if a == 0 or a == 10 or a == 127 or a >= 224 -%}{%- assign reserved = 'yes' -%}
+        {%- elsif a == 100 and b >= 64 and b <= 127 -%}{%- assign reserved = 'yes' -%}
+        {%- elsif a == 169 and b == 254 -%}{%- assign reserved = 'yes' -%}
+        {%- elsif a == 172 and b >= 16 and b <= 31 -%}{%- assign reserved = 'yes' -%}
+        {%- elsif a == 192 and b == 168 -%}{%- assign reserved = 'yes' -%}
+        {%- elsif a == 192 and b == 0 and c == 0 -%}{%- assign reserved = 'yes' -%}
+        {%- elsif a == 192 and b == 0 and c == 2 -%}{%- assign reserved = 'yes' -%}
+        {%- elsif a == 192 and b == 88 and c == 99 -%}{%- assign reserved = 'yes' -%}
+        {%- elsif a == 198 and b == 18 -%}{%- assign reserved = 'yes' -%}
+        {%- elsif a == 198 and b == 19 -%}{%- assign reserved = 'yes' -%}
+        {%- elsif a == 198 and b == 51 and c == 100 -%}{%- assign reserved = 'yes' -%}
+        {%- elsif a == 203 and b == 0 and c == 113 -%}{%- assign reserved = 'yes' -%}
+        {%- endif -%}
+        {%- assign listed = 'no' -%}
+        {%- assign ranges = variables.never_ban_ranges | split: ' ' -%}
+        {%- for range in ranges -%}
+        {%- assign ends = range | split: '-' -%}
+        {%- assign low = ends[0] | plus: 0 -%}
+        {%- assign high = ends[1] | plus: 0 -%}
+        {%- if number >= low and number <= high -%}{%- assign listed = 'yes' -%}{%- endif -%}
+        {%- endfor -%}
+        {%- assign matched = variables.user_entries | size -%}
+        {%- if matched == 0 -%}no_matching_denials
+        {%- elsif ip == '' -%}no_source_address
+        {%- elsif variables.denial_count < consts.denial_threshold -%}below_threshold
+        {%- elsif valid == 'no' -%}not_ipv4
+        {%- elsif reserved == 'yes' -%}reserved_address
+        {%- elsif listed == 'yes' -%}allowlisted_address
+        {%- else -%}candidate{%- endif -%}
+  - name: investigate_candidate
+    type: if
+    condition: "${{ variables.candidate_state == 'candidate' }}"
+    steps:
+      - # The second and last log read of a run. Any user counts: a shared office or
+        # VPN address must not be banned.
+        name: read_successful_logins
+        type: cisco_duo.getAuthenticationLogs
+        connector-id: __install__.cisco-duo-connector
+        with:
+          mintime: "${{ variables.window_start_ms }}"
+          maxtime: "${{ variables.window_end_ms }}"
+          limit: 1000
+          sort: "ts:desc"
+          results:
+            - success
+        on-failure:
+          retry:
+            max-attempts: 2
+            delay: "65s"
+          continue: true
+      - name: check_successful_logins
+        type: data.set
+        with:
+          success_check: |-
+            {%- assign hits = steps.read_successful_logins.output.authlogs | where: 'access_device.ip', variables.source_ip | size -%}
+            {%- assign total = steps.read_successful_logins.output.metadata.total_objects | plus: 0 -%}
+            {%- assign got = steps.read_successful_logins.output.authlogs | size -%}
+            {%- if hits > 0 -%}found
+            {%- elsif steps.read_successful_logins.error or steps.read_successful_logins.output.authlogs == nil -%}failed
+            {%- elsif total > got or got >= 1000 -%}incomplete
+            {%- else -%}clear{%- endif -%}
+      - name: has_duo_user_id
+        type: if
+        condition: "${{ variables.duo_user_id != '' }}"
+        steps:
+          - name: list_phones
+            type: cisco_duo.listUserPhones
+            connector-id: __install__.cisco-duo-connector
+            with:
+              user_id: "{{ variables.duo_user_id }}"
+              limit: 100
+            on-failure:
+              retry:
+                max-attempts: 2
+                delay: "10s"
+              continue: true
+          - # Only type, platform, model, activation, last use and the last four digits
+            # are kept.
+            name: summarise_phones
+            type: data.set
+            with:
+              phones_text: |-
+                {%- if steps.list_phones.error or steps.list_phones.output.response == nil -%}the phones could not be read
+                {%- else -%}
+                {%- assign total = steps.list_phones.output.response | size -%}{{ total }} phone(s) on the first page
+                {% for phone in steps.list_phones.output.response limit: 20 -%}
+                - type {{ phone.type | default: 'unknown' | remove: '~' }}, platform {{ phone.platform | default: 'unknown' | remove: '~' }}, model {{ phone.model | default: 'unknown' | remove: '~' }}, number {% if phone.number != blank %}ending {{ phone.number | slice: -4, 4 | remove: '~' }}{% else %}none{% endif %}, activated {{ phone.activated }}, last seen {{ phone.last_seen | default: 'unknown' | remove: '~' }}
+                {% endfor -%}
+                {%- endif -%}
+      - # Is the address banned already? The list is read in pages of 1000, at most
+        # five pages.
+        name: read_ban_pages
+        type: foreach
+        foreach: "{{ consts.ban_page_starts | json }}"
+        steps:
+          - name: ban_still_searching
+            type: if
+            condition: "${{ variables.ban_found == 'no' and variables.ban_failed == 'no' }}"
+            steps:
+              - name: ban_page_exists
+                type: if
+                condition: "${{ variables.ban_total == -1 or foreach.item < variables.ban_total }}"
+                steps:
+                  - name: read_ban_page
+                    type: fortigate.listBannedIps
+                    connector-id: __install__.fortigate-connector
+                    with:
+                      vdom: "{{ consts.vdom }}"
+                      start: "${{ foreach.item }}"
+                      count: 1000
+                    on-failure:
+                      continue: true
+                  - # Exact match only: the address must equal one whole quoted value of the page,
+                    # whatever the field is called.
+                    name: note_ban_page
+                    type: data.set
+                    with:
+                      ban_found: "{% assign tokens = steps.read_ban_page.output.results | json | split: '\"' %}{% if tokens contains variables.source_ip %}yes{% else %}no{% endif %}"
+                      ban_total: "${{ steps.read_ban_page.output.matchedCount | default: -1 }}"
+                      ban_scanned: "${{ variables.ban_scanned | plus: steps.read_ban_page.output.count }}"
+                      ban_failed: "{% if steps.read_ban_page.error or steps.read_ban_page.output.results == nil %}yes{% else %}no{% endif %}"
+  - name: decide_eligibility
+    type: data.set
+    with:
+      ban_list_state: "{%- if variables.ban_found == 'yes' -%}already_banned{%- elsif variables.ban_total >= 0 and variables.ban_scanned >= variables.ban_total -%}not_listed{%- else -%}not_fully_read{%- endif -%}"
+      decision: "{%- if variables.denied_incomplete == 'yes' and variables.candidate_state == 'no_matching_denials' -%}log_not_fully_read{%- elsif variables.denied_incomplete == 'yes' and variables.candidate_state == 'below_threshold' -%}log_not_fully_read{%- elsif variables.candidate_state != 'candidate' -%}{{ variables.candidate_state }}{%- elsif variables.success_check == 'found' -%}successful_login_from_address{%- elsif variables.ban_found == 'yes' -%}already_banned{%- else -%}eligible{%- endif -%}"
+  - name: build_texts
+    type: data.set
+    with:
+      duration_text: "{%- assign seconds = consts.ban_duration_seconds | plus: 0 -%}{%- if seconds == 0 -%}until it is removed by hand{%- else -%}for {{ seconds }} seconds{%- endif -%}"
+      decision_text: |-
+        {%- case variables.decision -%}
+        {%- when 'eligible' -%}The address can be banned after an analyst approves.
+        {%- when 'log_not_fully_read' -%}Duo holds more denied logins than the 1000 that were read, and the part that was read does not reach the threshold for this user. No decision was possible and no ban was sent. Use a shorter lookback or check Duo by hand.
+        {%- when 'no_matching_denials' -%}No denied Duo login in the window has this exact user name. No ban. Duo publishes events about two minutes late.
+        {%- when 'no_source_address' -%}The denied logins carry no source address. No ban.
+        {%- when 'below_threshold' -%}The most frequent address is below the denial threshold. No ban. Duo publishes events about two minutes late, so the newest denials can be missing.
+        {%- when 'not_ipv4' -%}The most frequent address is not a strict IPv4 address. This version bans IPv4 only. No ban. Check the other source addresses in the case by hand.
+        {%- when 'reserved_address' -%}The most frequent address is private or reserved. No ban. Check the other source addresses in the case by hand.
+        {%- when 'allowlisted_address' -%}The most frequent address is in the never-ban list. No ban. Check the other source addresses in the case by hand.
+        {%- when 'successful_login_from_address' -%}A successful Duo login came from this address in the window. No ban. Check the other source addresses in the case by hand.
+        {%- when 'already_banned' -%}The address is already in the FortiGate ban list. No new ban.
+        {%- endcase -%}
+      warnings_text: |-
+        {%- if variables.denied_incomplete == 'yes' %}WARNING: Duo holds more denied logins than the 1000 that were read; the counts and the chosen address may be wrong.
+        {% endif -%}
+        {%- if variables.success_check == 'failed' %}WARNING: successful logins could NOT be read; a legitimate user may be using this address.
+        {% endif -%}
+        {%- if variables.success_check == 'incomplete' %}WARNING: only part of the successful logins was read; a legitimate user may be using this address.
+        {% endif -%}
+        {%- if variables.decision == 'eligible' and variables.ban_list_state == 'not_fully_read' %}WARNING: the ban list could not be read completely; the address may be banned already.
+        {% endif -%}
+  - name: build_evidence
+    type: data.set
+    with:
+      evidence_text: |-
+        ## Denied Duo logins: evidence (run {{ execution.id }})
+        - User: {{ variables.username }}
+        - Window: the {{ consts.lookback_hours }} hours before {{ variables.window_end_ms | divided_by: 1000 | floor | date: '%Y-%m-%dT%H:%M:%SZ', 0 }}
+        - Denied logins of this user that were read: {{ variables.user_entries | size }}, reported as fraud by the user: {{ variables.user_entries | where: 'result', 'fraud' | size }}
+        - Chosen source address: {{ variables.source_label }} with {{ variables.denial_count }} denials (threshold {{ consts.denial_threshold }})
+        - Other source addresses (not banned): {{ variables.other_sources }}
+        - Successful logins from the address: {{ variables.success_check }}
+        - FortiGate virtual domain {{ consts.vdom }}, ban list: {% if variables.candidate_state == 'candidate' %}{{ variables.ban_list_state }}{% else %}not read{% endif %}
+        - Decision: {{ variables.decision_text }}
+
+        Most recent denied logins from the address (10 at most):
+
+        ~~~
+        {% for login in variables.source_entries limit: 10 -%}
+        - {{ login.isotimestamp | default: 'time unknown' | strip_newlines | remove: '~' | truncate: 40 }}, {{ login.result | default: 'denied' | strip_newlines | remove: '~' | truncate: 20 }}, reason {{ login.reason | default: 'unknown' | strip_newlines | remove: '~' | truncate: 60 }}, factor {{ login.factor | default: 'unknown' | strip_newlines | remove: '~' | truncate: 60 }}
+        {% endfor -%}
+        ~~~
+
+        Phones of the user:
+
+        ~~~
+        {{ variables.phones_text }}
+        ~~~
+
+        {{ variables.warnings_text }}
+  - name: find_case
+    type: cases.findCases
+    with:
+      owner: securitySolution
+      tags:
+        - "duo-denied-logins:{{ variables.username }}"
+      status:
+        - open
+        - in-progress
+      perPage: 1
+    on-failure:
+      continue: true
+  - name: no_open_case
+    type: if
+    condition: "${{ steps.find_case.error == nil and steps.find_case.output.total == 0 }}"
+    steps:
+      - name: create_case
+        type: cases.createCase
+        with:
+          owner: securitySolution
+          title: "Denied Duo logins for {{ variables.username }}"
+          description: "Repeated denied Duo authentications and the FortiGate response. Evidence and outcomes are in the comments."
+          tags:
+            - "duo-denied-logins:{{ variables.username }}"
+          severity: medium
+          settings:
+            syncAlerts: false
+        on-failure:
+          continue: true
+  - name: set_case_id
+    type: data.set
+    with:
+      case_id: "{%- if steps.find_case.output.total > 0 -%}{{ steps.find_case.output.cases[0].id }}{%- else -%}{{ steps.create_case.output.case.id }}{%- endif -%}"
+  - # The alerts of the run are linked to the case in one call, 100 at most. A
+    # failure is shown in the case and the approval, and the run goes on.
+    name: alerts_to_link
+    type: if
+    condition: "${{ variables.alert_count > 0 and variables.case_id != '' }}"
+    steps:
+      - name: list_alert_refs
+        type: data.set
+        with:
+          alert_refs: "{%- assign listed = 0 -%}[{%- for a in event.alerts limit: 100 -%}{%- if a._id and a._index -%}{%- if listed > 0 -%},{%- endif -%}{\"alertId\":{{ a._id | json }},\"index\":{{ a._index | json }}}{%- assign listed = listed | plus: 1 -%}{%- endif -%}{%- endfor -%}]"
+      - name: link_alerts
+        type: cases.addAlerts
+        with:
+          case_id: "{{ variables.case_id }}"
+          alerts: "${{ variables.alert_refs | json_parse }}"
+        on-failure:
+          continue: true
+      - name: note_linked_alerts
+        type: data.set
+        with:
+          alerts_text: "{%- if steps.link_alerts.error -%}0 of {{ variables.alert_count }}, they could not be linked{%- else -%}{{ variables.alert_refs | json_parse | size }} of {{ variables.alert_count }}{%- endif -%}"
+  - # Saved before any change, whatever the analyst decides later. A case problem
+    # does not hold the response back: it is shown in the approval and the run
+    # ends failed.
+    name: save_evidence
+    type: cases.addComment
+    if: "${{ variables.case_id != '' }}"
+    with:
+      case_id: "{{ variables.case_id }}"
+      comment: |-
+        {{ variables.evidence_text }}
+
+        Alerts linked to this case: {{ variables.alerts_text }}.
+    on-failure:
+      continue: true
+  - name: note_evidence_state
+    type: data.set
+    with:
+      evidence_saved: "{%- if variables.case_id == '' or steps.save_evidence.error -%}no{%- else -%}yes{%- endif -%}"
+  - name: ban_is_possible
+    type: if
+    condition: "${{ variables.decision == 'eligible' }}"
+    steps:
+      - name: analyst_approval
+        type: waitForApproval
+        timeout: "{{ consts.approval_timeout }}"
+        with:
+          message: |-
+            Ban {{ variables.source_ip }} on FortiGate (virtual domain {{ consts.vdom }}) {{ variables.duration_text }}?
+
+            User: {{ variables.username }}
+            Denied Duo logins from this address: {{ variables.denial_count }} in the last {{ consts.lookback_hours }} hours
+            Other source addresses of this user (not banned): {{ variables.other_sources }}
+            Case: {% if variables.evidence_saved == 'yes' %}{{ variables.case_id }}{% if variables.alert_count > 0 %} (alerts linked: {{ variables.alerts_text }}){% endif %}{% else %}WARNING: the evidence could not be saved to a case. The ban can still be approved; the run will end as failed.{% endif %}
+            {{ variables.warnings_text }}
+            Collateral effects: a ban blocks everyone behind this address. A shared NAT, VPN exit or proxy can carry many legitimate users and services.
+
+            Successful logins are not checked again after your answer.
+
+            If you approve, the address is banned once and the ban list is read back. Bans are kept in the FortiGate memory and are lost on a reboot unless banned-ip-persistency is enabled. To undo, run the unbanIp action of the FortiGate connector for this address.
+
+            If you decline, or nobody answers in time, nothing is changed on the FortiGate.
+
+            Phones of the user:
+
+            ~~~
+            {{ variables.phones_text }}
+            ~~~
+          approveLabel: "Ban the address"
+          rejectLabel: "Do not ban"
+        on-failure:
+          continue: true
+      - name: approval_given
+        type: if
+        condition: "${{ steps.analyst_approval.output.response.approved == true }}"
+        steps:
+          - # Approval can take hours: read the ban list again right before acting.
+            name: read_reread_pages
+            type: foreach
+            foreach: "{{ consts.ban_page_starts | json }}"
+            steps:
+              - name: reread_still_searching
+                type: if
+                condition: "${{ variables.reread_found == 'no' and variables.reread_failed == 'no' }}"
+                steps:
+                  - name: reread_page_exists
+                    type: if
+                    condition: "${{ variables.reread_total == -1 or foreach.item < variables.reread_total }}"
+                    steps:
+                      - name: read_reread_page
+                        type: fortigate.listBannedIps
+                        connector-id: __install__.fortigate-connector
+                        with:
+                          vdom: "{{ consts.vdom }}"
+                          start: "${{ foreach.item }}"
+                          count: 1000
+                        on-failure:
+                          continue: true
+                      - # Exact match only: the address must equal one whole quoted value of the page,
+                        # whatever the field is called.
+                        name: note_reread_page
+                        type: data.set
+                        with:
+                          reread_found: "{% assign tokens = steps.read_reread_page.output.results | json | split: '\"' %}{% if tokens contains variables.source_ip %}yes{% else %}no{% endif %}"
+                          reread_total: "${{ steps.read_reread_page.output.matchedCount | default: -1 }}"
+                          reread_failed: "{% if steps.read_reread_page.error or steps.read_reread_page.output.results == nil %}yes{% else %}no{% endif %}"
+          - name: ban_still_needed
+            type: if
+            condition: "${{ variables.reread_found == 'no' and variables.reread_failed == 'no' }}"
+            steps:
+              - # Exactly the approved address, sent once. A failed or timed-out request is
+                # not sent again; the ban list decides what happened.
+                name: ban_source_ip
+                type: fortigate.banIp
+                connector-id: __install__.fortigate-connector
+                with:
+                  ipAddresses:
+                    - "{{ variables.source_ip }}"
+                  expiry: "${{ consts.ban_duration_seconds | plus: 0 }}"
+                  vdom: "{{ consts.vdom }}"
+                on-failure:
+                  continue: true
+              - name: wait_before_verify
+                type: wait
+                with:
+                  duration: "5s"
+              - # The banIp answer only repeats the request, so the ban list is the proof.
+                name: read_verify_pages
+                type: foreach
+                foreach: "{{ consts.ban_page_starts | json }}"
+                steps:
+                  - name: verify_still_searching
+                    type: if
+                    condition: "${{ variables.verify_found == 'no' and variables.verify_failed == 'no' }}"
+                    steps:
+                      - name: verify_page_exists
+                        type: if
+                        condition: "${{ variables.verify_total == -1 or foreach.item < variables.verify_total }}"
+                        steps:
+                          - name: read_verify_page
+                            type: fortigate.listBannedIps
+                            connector-id: __install__.fortigate-connector
+                            with:
+                              vdom: "{{ consts.vdom }}"
+                              start: "${{ foreach.item }}"
+                              count: 1000
+                            on-failure:
+                              continue: true
+                          - # Exact match only: the address must equal one whole quoted value of the page,
+                            # whatever the field is called.
+                            name: note_verify_page
+                            type: data.set
+                            with:
+                              verify_found: "{% assign tokens = steps.read_verify_page.output.results | json | split: '\"' %}{% if tokens contains variables.source_ip %}yes{% else %}no{% endif %}"
+                              verify_total: "${{ steps.read_verify_page.output.matchedCount | default: -1 }}"
+                              verify_failed: "{% if steps.read_verify_page.error or steps.read_verify_page.output.results == nil %}yes{% else %}no{% endif %}"
+  - name: decide_outcome
+    type: data.set
+    with:
+      outcome: |-
+        {%- if variables.decision != 'eligible' -%}{{ variables.decision }}
+        {%- elsif steps.analyst_approval.output.response.approved == false -%}declined
+        {%- elsif steps.analyst_approval.output.response.approved != true -%}no_approval_answer
+        {%- elsif variables.reread_found == 'yes' -%}already_banned_after_approval
+        {%- elsif variables.reread_failed == 'yes' -%}not_banned_recheck_failed
+        {%- elsif variables.verify_found == 'yes' -%}banned_confirmed
+        {%- else -%}requested_not_confirmed{%- endif -%}
+  - name: describe_outcome
+    type: data.set
+    with:
+      outcome_text: |-
+        {%- case variables.outcome -%}
+        {%- when 'banned_confirmed' -%}The address is in the FortiGate ban list, banned {{ variables.duration_text }}.{% if steps.ban_source_ip.error %} The ban request reported an error: {{ steps.ban_source_ip.error.message | default: 'no details' | strip_newlines | remove: '~' | remove: '`' | truncate: 200 }}.{% endif %}
+        {%- when 'requested_not_confirmed' -%}The ban was requested but NOT confirmed: the address was not found in the ban list{% if variables.verify_failed == 'yes' %} because the list could not be read{% endif %}.{% if variables.verify_total > 5000 %} Only the first 5000 of {{ variables.verify_total }} ban entries were read.{% endif %}{% if steps.ban_source_ip.error %} The ban request reported an error: {{ steps.ban_source_ip.error.message | default: 'no details' | strip_newlines | remove: '~' | remove: '`' | truncate: 200 }}.{% endif %} Check the FortiGate by hand.
+        {%- when 'declined' -%}The analyst declined. Nothing was changed on the FortiGate.
+        {%- when 'no_approval_answer' -%}No approval answer was received in time, or the approval step failed. Nothing was changed on the FortiGate.
+        {%- when 'already_banned_after_approval' -%}The address was already in the FortiGate ban list when it was read again after the approval. No new ban was sent.
+        {%- when 'not_banned_recheck_failed' -%}The ban list could not be read after approval, so no ban was sent.
+        {%- else -%}{{ variables.decision_text }}{% if variables.denied_incomplete == 'yes' and variables.outcome != 'log_not_fully_read' %} Duo holds more denied logins than the 1000 that were read, so the chosen address may be wrong.{% endif %}
+        {%- endcase -%}
+  - name: record_outcome
+    type: cases.addComment
+    if: "${{ variables.case_id != '' }}"
+    with:
+      case_id: "{{ variables.case_id }}"
+      comment: |-
+        ## Outcome (run {{ execution.id }}): {{ variables.outcome }}
+        {{ variables.outcome_text }}
+        - Address: {{ variables.source_label }}, virtual domain {{ consts.vdom }}
+        {% if variables.outcome == 'banned_confirmed' or variables.outcome == 'requested_not_confirmed' %}- Undo: run the unbanIp action of the FortiGate connector for this address. Bans are lost on a reboot unless banned-ip-persistency is enabled.
+        {% endif %}{% if variables.decision == 'eligible' and variables.outcome != 'no_approval_answer' %}- The approver and the time of the answer are in the execution history.{% endif %}
+    on-failure:
+      continue: true
+  - name: fail_when_not_confirmed
+    type: workflow.fail
+    if: "${{ variables.outcome == 'requested_not_confirmed' or variables.outcome == 'not_banned_recheck_failed' or variables.outcome == 'log_not_fully_read' }}"
+    with:
+      message: "User {{ variables.username }}, address {{ variables.source_label }}: {{ variables.outcome_text }} {% if variables.case_id == '' %}No case could be created.{% elsif steps.record_outcome.error %}The result could not be written to case {{ variables.case_id }}.{% else %}Case {{ variables.case_id }}.{% if variables.evidence_saved == 'no' %} The evidence could not be saved to it.{% endif %}{% endif %}"
+  - name: fail_when_not_recorded
+    type: workflow.fail
+    if: "${{ variables.evidence_saved == 'no' or steps.record_outcome.error != nil }}"
+    with:
+      message: "User {{ variables.username }}, address {{ variables.source_label }}: the evidence or the outcome ({{ variables.outcome }}) could not be written to the case. {{ variables.outcome_text }}"
+  - name: report
+    type: workflow.output
+    with:
+      outcome: "{{ variables.outcome }}"
+      summary: "{{ variables.outcome_text }}"
+      user: "{{ variables.username }}"
+      source_ip: "{{ variables.source_label }}"
+      denial_count: "${{ variables.denial_count }}"
+      vdom: "{{ consts.vdom }}"
+      ban_duration_seconds: "${{ consts.ban_duration_seconds }}"
+      case_id: "{{ variables.case_id }}"
