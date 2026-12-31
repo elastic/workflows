@@ -1,0 +1,198 @@
+template-metadata:
+  slug: remediate-network-unblock-source-ip-netscaler
+  version: "1.0.0"
+  availability: ">=9.5.0"
+  name: "Remediate Network - Unblock Source IP (NetScaler)"
+  description: >-
+    Analyst-triggered companion to the NetScaler block workflow. Takes an IP
+    address, removes its simple ACL from a NetScaler ADC (formerly Citrix
+    ADC) through the NITRO REST API, and then reads the ACL back by name to
+    confirm it is gone, so the appliance stops dropping that source. Blocks
+    expire by themselves after their TTL, so use this to lift a block early,
+    to undo a mistaken one, or to lift a block that was created without an
+    expiry. An ACL that has already expired is reported as not present, not
+    as a failure. If the original containment case is still open, the outcome
+    is added to it as a comment.
+  solutions: [security]
+  categories: [response, case-management]
+  install:
+    form:
+      - name: netscaler-connector
+        label: "NetScaler NITRO HTTP connector"
+        description: >-
+          HTTP connector pointing at the NetScaler management address (NSIP),
+          e.g. https://nsip.example.com, authenticated with the X-NITRO-USER
+          and X-NITRO-PASS headers for a dedicated system user whose command
+          policy allows showing, adding and removing simple ACLs. Use the same
+          connector as the block workflow.
+        inputType: connector
+        connectorType: .http
+        required: true
+      - name: acl-name-prefix
+        label: "Simple ACL name prefix"
+        description: >-
+          Prefix the block workflow uses for the simple ACLs it creates. The
+          ACL name is this prefix plus the IP with its dots or colons replaced
+          by underscores. Must match the value used at block time.
+        inputType: text
+        required: true
+        default: elastic_block
+
+name: Remediate Network - Unblock Source IP (NetScaler)
+description: |
+  Remove the simple ACL that the block workflow created for an IP on the
+  NetScaler ADC (NITRO REST API), confirm it is gone, and comment on the open
+  containment case if there is one. Run it manually with the IP that was
+  blocked.
+
+triggers:
+  - type: manual
+    inputs:
+      - name: source_ip
+        type: string
+        description: IP to unblock (e.g. 203.0.113.42), written as it appears in the containment case. An IPv6 address must use the same text form it was blocked with.
+        required: true
+        default: ""
+      - name: reason
+        type: string
+        description: Optional reason, recorded in the case comment.
+        default: ""
+
+consts:
+  acl_name_prefix: "__install__.acl-name-prefix"
+
+steps:
+  # The block workflow builds ACL names from the lower-case address, so the
+  # same form is used here.
+  - name: set_context
+    type: data.set
+    with:
+      source_ip: "{{ inputs.source_ip | strip | downcase }}"
+      reason: "{% if inputs.reason != '' and inputs.reason != null %}{{ inputs.reason }}{% else %}manual unblock{% endif %}"
+
+  - name: log_context
+    type: console
+    with:
+      message: "Network unblock (NetScaler) — {{ steps.set_context.output.source_ip | truncate: 64 }}: {{ steps.set_context.output.reason }}."
+
+  # The value becomes part of a URL path on the appliance, so only a single
+  # plain IPv4 or IPv6 address is accepted (the block workflow blocks both
+  # families, so this one must be able to lift both).
+  - name: classify_ip
+    type: data.set
+    with:
+      is_valid_ip: "{% assign ip = steps.set_context.output.source_ip | downcase %}{% assign octets = ip | split: '.' %}{% assign v4rest = ip | remove: '.' | remove: '0' | remove: '1' | remove: '2' | remove: '3' | remove: '4' | remove: '5' | remove: '6' | remove: '7' | remove: '8' | remove: '9' %}{% assign v6rest = ip | remove: ':' | remove: '.' | remove: '0' | remove: '1' | remove: '2' | remove: '3' | remove: '4' | remove: '5' | remove: '6' | remove: '7' | remove: '8' | remove: '9' | remove: 'a' | remove: 'b' | remove: 'c' | remove: 'd' | remove: 'e' | remove: 'f' %}{% assign ok = false %}{% if octets.size == 4 and v4rest == '' %}{% assign ok = true %}{% for o in octets %}{% assign n = o | plus: 0 %}{% if o == '' or n > 255 %}{% assign ok = false %}{% endif %}{% endfor %}{% elsif ip contains ':' and v6rest == '' and ip.size <= 45 %}{% assign ok = true %}{% endif %}{{ ok }}"
+
+  - name: gate_valid_ip
+    type: if
+    condition: 'steps.classify_ip.output.is_valid_ip: "true"'
+    steps:
+      # Look up the containment case so the outcome is recorded next to the
+      # original block. The unblock still runs when no case exists.
+      - name: find_existing_case
+        type: cases.findCases
+        with:
+          searchFields: ["title"]
+          search: "{{ steps.set_context.output.source_ip }}"
+          tags: ["network-containment"]
+          status: open
+        on-failure:
+          continue: true
+
+      - name: decide_case
+        type: data.set
+        with:
+          has_case: "{% if steps.find_existing_case.output.total > 0 %}true{% else %}false{% endif %}"
+          existing_case_id: "{% if steps.find_existing_case.output.total > 0 %}{{ steps.find_existing_case.output.cases[0].id }}{% endif %}"
+
+      # IPv4 blocks are nssimpleacl resources and IPv6 blocks nssimpleacl6;
+      # the ACL name is rebuilt the same way the block workflow built it.
+      - name: set_acl_target
+        type: data.set
+        with:
+          resource: "{% if steps.set_context.output.source_ip contains ':' %}nssimpleacl6{% else %}nssimpleacl{% endif %}"
+          acl_name: "{{ consts.acl_name_prefix }}_{{ steps.set_context.output.source_ip | replace: '.', '_' | replace: ':', '_' }}"
+
+      # NITRO REST: delete the simple ACL by name. The appliance stops
+      # dropping the source at once (no apply step). A name that does not
+      # exist, for example because the TTL already removed it, is answered
+      # with an error, so the result is decided by the read-back below.
+      - name: delete_block_acl
+        type: http
+        connector-id: __install__.netscaler-connector
+        with:
+          path: "/nitro/v1/config/{{ steps.set_acl_target.output.resource }}/{{ steps.set_acl_target.output.acl_name | url_encode }}"
+          method: DELETE
+        on-failure:
+          continue: true
+
+      # Read the ACL back by name. The appliance answers HTTP 404 when it
+      # does not exist, which is the confirmation that the block is gone;
+      # any other error leaves the result unconfirmed.
+      - name: verify_removed
+        type: http
+        connector-id: __install__.netscaler-connector
+        with:
+          path: "/nitro/v1/config/{{ steps.set_acl_target.output.resource }}/{{ steps.set_acl_target.output.acl_name | url_encode }}"
+          method: GET
+        on-failure:
+          continue: true
+
+      - name: evaluate_result
+        type: data.set
+        with:
+          still_listed: "{% assign found = false %}{% unless steps.verify_removed.error %}{% for row in steps.verify_removed.output.data[steps.set_acl_target.output.resource] %}{% if row.aclname == steps.set_acl_target.output.acl_name %}{% assign found = true %}{% endif %}{% endfor %}{% endunless %}{{ found }}"
+          verified: "{% if steps.verify_removed.error %}{% assign status = steps.verify_removed.error.message | default: '' | slice: 0, 5 %}{% if status == '[404]' %}true{% else %}false{% endif %}{% else %}true{% endif %}"
+          delete_ok: "{% if steps.delete_block_acl.error %}false{% elsif steps.delete_block_acl.output.data.errorcode != null and steps.delete_block_acl.output.data.errorcode != 0 %}false{% else %}true{% endif %}"
+          detail: "{% if steps.delete_block_acl.error %}{{ steps.delete_block_acl.error.message }}{% elsif steps.delete_block_acl.output.data.errorcode != null %}{{ steps.delete_block_acl.output.data | json }}{% else %}simple ACL deleted{% endif %}"
+
+      # The block is lifted when the read-back worked and the ACL is not in
+      # it, whether this run deleted it or it was already gone.
+      - name: summarize_result
+        type: data.set
+        with:
+          unblock_ok: "{% if steps.evaluate_result.output.verified == 'true' and steps.evaluate_result.output.still_listed == 'false' %}true{% else %}false{% endif %}"
+          verification: "{% if steps.evaluate_result.output.verified == 'false' %}simple ACL could not be read back, removal not confirmed{% elsif steps.evaluate_result.output.still_listed == 'true' %}simple ACL is still on the appliance{% elsif steps.evaluate_result.output.delete_ok == 'true' %}simple ACL deleted and no longer on the appliance{% else %}simple ACL was not on the appliance (already expired, or never created with this prefix){% endif %}"
+
+      - name: log_result
+        type: console
+        with:
+          message: "{% if steps.summarize_result.output.unblock_ok == 'true' %}{{ steps.set_context.output.source_ip }} is not blocked by NetScaler simple ACL {{ steps.set_acl_target.output.acl_name }} ({{ steps.summarize_result.output.verification }}).{% else %}NetScaler simple ACL removal FAILED for {{ steps.set_context.output.source_ip }}: {{ steps.evaluate_result.output.detail }} ({{ steps.summarize_result.output.verification }}){% endif %}"
+
+      - name: comment_if_case
+        type: if
+        condition: 'steps.decide_case.output.has_case: "true"'
+        steps:
+          - name: record_outcome
+            type: cases.addComment
+            with:
+              case_id: "{{ steps.decide_case.output.existing_case_id }}"
+              comment: |
+                Perimeter block {% if steps.summarize_result.output.unblock_ok == 'true' %}LIFTED{% else %}NOT lifted (simple ACL removal failed){% endif %} for {{ steps.set_context.output.source_ip }}.
+                - Firewall: NetScaler simple ACL "{{ steps.set_acl_target.output.acl_name }}"
+                - Reason: {{ steps.set_context.output.reason }}
+                - Response: {{ steps.evaluate_result.output.detail }}
+                - Check: {{ steps.summarize_result.output.verification }}
+            on-failure:
+              continue: true
+
+      # Outcome is recorded above; now fail the run so execution-status
+      # monitoring does not treat a block that was not lifted as a success.
+      - name: fail_if_unblock_failed
+        type: if
+        condition: 'steps.summarize_result.output.unblock_ok: "false"'
+        steps:
+          - name: fail_unblock_not_applied
+            type: workflow.fail
+            with:
+              message: "NetScaler unblock NOT confirmed for {{ steps.set_context.output.source_ip }}: {{ steps.evaluate_result.output.detail }} ({{ steps.summarize_result.output.verification }})"
+    else:
+      - name: log_skip_invalid_ip
+        type: console
+        with:
+          message: "Skipping unblock — '{{ steps.set_context.output.source_ip | truncate: 64 }}' is not a valid single IPv4 or IPv6 address."
+
+  - name: log_summary
+    type: console
+    with:
+      message: "Network unblock workflow finished for {{ steps.set_context.output.source_ip | truncate: 64 }}."

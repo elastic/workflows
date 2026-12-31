@@ -1,0 +1,478 @@
+template-metadata:
+  slug: remediate-network-block-source-ip-netscaler
+  version: "1.0.0"
+  availability: ">=9.5.0"
+  name: "Remediate Network - Block Attacker Source IP (NetScaler)"
+  description: >-
+    Alert-triggered perimeter block for inbound network attacks. Reads the
+    attacker's source.ip from a network detection alert (SMB / RPC / VNC from
+    the Internet, Redis / React2Shell / cPanel exploitation, database RCE,
+    SonicWall brute force, and similar), runs a containment gate (private and
+    allowlisted ranges are never blocked, AbuseIPDB whitelist is honored,
+    blast radius is measured from the alerts index), optionally waits for
+    analyst approval, then adds a DENY simple ACL for the IP on a NetScaler
+    ADC (formerly Citrix ADC) through the NITRO REST API. The appliance drops
+    packets from that source as soon as the ACL is added, with no apply step,
+    and removes the ACL by itself after the configured TTL. An IP that is
+    already blocked is not added again. Every action is recorded in a
+    Security case with the IP as an observable. IPv4 sources use a simple
+    ACL and IPv6 sources a simple ACL6.
+  solutions: [security]
+  categories: [response, case-management]
+  install:
+    form:
+      - name: netscaler-connector
+        label: "NetScaler NITRO HTTP connector"
+        description: >-
+          HTTP connector pointing at the NetScaler management address (NSIP),
+          e.g. https://nsip.example.com. Authenticate with two custom headers,
+          X-NITRO-USER and X-NITRO-PASS, set to a dedicated NetScaler system
+          user whose command policy allows showing, adding and removing simple
+          ACLs and nothing else (not nsroot, not superuser). The traffic to
+          block must pass through this appliance. The appliance's TLS
+          certificate must be trusted by Kibana, or the connector configured
+          to accept it.
+        inputType: connector
+        connectorType: .http
+        required: true
+      - name: abuseipdb-connector
+        label: "AbuseIPDB connector"
+        description: >-
+          Used as a safety signal before blocking: IPs on the AbuseIPDB
+          whitelist (major CDNs, search engines, public resolvers) are skipped,
+          and the abuse confidence score is recorded in the case. A free API
+          key is sufficient (https://www.abuseipdb.com/account/api).
+        inputType: connector
+        connectorType: .abuseipdb
+        required: true
+      - name: acl-name-prefix
+        label: "Simple ACL name prefix"
+        description: >-
+          Prefix for the name of each simple ACL the workflow creates. The
+          attacker IP is appended with its dots or colons replaced by
+          underscores, e.g. "elastic_block_203_0_113_42". Use letters, digits
+          and underscores only, starting with a letter or an underscore.
+        inputType: text
+        required: true
+        default: elastic_block
+      - name: block-ttl-seconds
+        label: "Block TTL (seconds)"
+        description: >-
+          How long the simple ACL stays in place before the appliance removes
+          it automatically (4 to 2147483647). The default of 86400 blocks for
+          one day. Set 0 for a block that does not expire and that an analyst
+          must lift with the unblock workflow.
+        inputType: number
+        required: true
+        default: 86400
+      - name: allowlist-prefixes
+        label: "Never-block prefixes"
+        description: >-
+          Comma-separated IP prefixes that must never be blocked, in addition
+          to private and loopback ranges which are always skipped. Entries are
+          exact IPs or /8, /16, /24 prefixes written with a trailing dot
+          (e.g. "203.0.113., 198.51.100.7, 198."). Put your public egress IPs, partner
+          VPN peers, and external scanners you own here.
+        inputType: text
+        required: false
+        default: ""
+      - name: require-approval
+        label: "Require analyst approval before blocking"
+        description: >-
+          When enabled the workflow pauses for up to 4 hours and waits for an
+          analyst to approve the block from the workflow execution. Leave
+          disabled for fully automated containment on high-severity rules.
+        inputType: boolean
+        required: true
+        default: false
+
+name: Remediate Network - Block Attacker Source IP (NetScaler)
+description: |
+  On alert, read the attacker's source.ip, skip private / allowlisted /
+  AbuseIPDB-whitelisted addresses, measure blast radius from the alerts index,
+  optionally wait for approval, then add a DENY simple ACL for the IP on the
+  NetScaler ADC (NITRO REST API, with TTL) and record everything in a case.
+
+  Attach as a rule action on inbound network rules where the attacker is
+  source.ip. Run the action once per alert (not summary mode) and set alert
+  suppression on source.ip so one attacker reaches the workflow per run. If a
+  trigger batch contains alerts from more than one source.ip, the run fails
+  instead of blocking only the first attacker.
+
+triggers:
+  - type: alert
+  - type: manual
+    inputs:
+      - name: source_ip
+        type: string
+        description: Attacker IP to block (e.g. 203.0.113.42). Used when testing without an alert trigger.
+        required: true
+        default: ""
+      - name: destination_ip
+        type: string
+        description: Optional targeted internal IP, for the case description.
+        default: ""
+      - name: rule_name
+        type: string
+        description: Optional rule name, for the case description.
+        default: ""
+
+consts:
+  acl_name_prefix: "__install__.acl-name-prefix"
+  block_ttl_seconds: __install__.block-ttl-seconds
+  allowlist_prefixes: "__install__.allowlist-prefixes"
+  require_approval: __install__.require-approval
+  # How far back the blast-radius query looks in the alerts index.
+  lookback: "24 hours"
+
+steps:
+  # Rule actions can deliver several alerts in one trigger event (summary mode,
+  # or suppression that still lets different attackers through). This workflow
+  # reads the first alert, so a batch that contains more than one distinct
+  # source.ip would silently leave the other attackers unblocked. Fail the run
+  # loudly instead. Alerts that all share one source.ip are fine: they describe
+  # the same attacker. Manual runs have no event.alerts and pass.
+  - name: check_alert_batch
+    type: data.set
+    with:
+      distinct_sources: "{% assign distinct = 0 %}{% assign seen = '|' %}{% for a in event.alerts %}{% assign key = a.source.ip | prepend: '|' | append: '|' %}{% unless seen contains key %}{% assign seen = seen | append: a.source.ip | append: '|' %}{% assign distinct = distinct | plus: 1 %}{% endunless %}{% endfor %}{{ distinct }}"
+      is_multi_source: "{% assign distinct = 0 %}{% assign seen = '|' %}{% for a in event.alerts %}{% assign key = a.source.ip | prepend: '|' | append: '|' %}{% unless seen contains key %}{% assign seen = seen | append: a.source.ip | append: '|' %}{% assign distinct = distinct | plus: 1 %}{% endunless %}{% endfor %}{% if distinct > 1 %}true{% else %}false{% endif %}"
+
+  - name: reject_multi_source_batch
+    type: if
+    condition: 'steps.check_alert_batch.output.is_multi_source: "true"'
+    steps:
+      - name: fail_multi_source_batch
+        type: workflow.fail
+        with:
+          message: "Trigger batch contains {{ steps.check_alert_batch.output.distinct_sources }} distinct source.ip values; this workflow blocks one attacker per run and would leave the others unblocked. Set the rule action to run once per alert (not summary mode) and suppress alerts on source.ip."
+
+  # The TTL is an install-time setting. Accept 0 (no expiry) or a whole number
+  # of seconds from 4 to 2147483647, which is the range the appliance takes:
+  # digits only, so a negative, fractional, non-numeric or out-of-range value
+  # must not silently become a block that never expires or that the appliance
+  # refuses. Fail before any case is opened or the appliance is called.
+  - name: validate_ttl
+    type: data.set
+    with:
+      ttl_valid: "{% assign raw = consts.block_ttl_seconds | append: '' %}{% assign nondigits = raw | remove: '0' | remove: '1' | remove: '2' | remove: '3' | remove: '4' | remove: '5' | remove: '6' | remove: '7' | remove: '8' | remove: '9' %}{% assign t = raw | plus: 0 %}{% if raw != '' and nondigits == '' and t == 0 %}true{% elsif raw != '' and nondigits == '' and t >= 4 and t <= 2147483647 %}true{% else %}false{% endif %}"
+
+  - name: reject_invalid_ttl
+    type: if
+    condition: 'steps.validate_ttl.output.ttl_valid: "false"'
+    steps:
+      - name: fail_invalid_ttl
+        type: workflow.fail
+        with:
+          message: "Block TTL '{{ consts.block_ttl_seconds }}' is invalid. Use 0 for a block that does not expire, or a whole number of seconds from 4 to 2147483647."
+
+  # Reads from the triggering alert; the manual-run inputs backfill when there
+  # is no alert. For these rules the attacker is always source.ip.
+  - name: set_alert_context
+    type: data.set
+    with:
+      source_ip: "{% if event.alerts[0].source.ip != '' and event.alerts[0].source.ip != null %}{{ event.alerts[0].source.ip }}{% else %}{{ inputs.source_ip }}{% endif %}"
+      destination_ip: "{% if event.alerts[0].destination.ip != '' and event.alerts[0].destination.ip != null %}{{ event.alerts[0].destination.ip }}{% else %}{{ inputs.destination_ip }}{% endif %}"
+      destination_port: "{{ event.alerts[0].destination.port }}"
+      host_name: "{{ event.alerts[0].host.name }}"
+      alert_id: "{% if event.alerts[0]._id != '' and event.alerts[0]._id != null %}{{ event.alerts[0]._id }}{% else %}manual{% endif %}"
+      rule_name: "{% if event.alerts[0].kibana.alert.rule.name != '' and event.alerts[0].kibana.alert.rule.name != null %}{{ event.alerts[0].kibana.alert.rule.name }}{% elsif inputs.rule_name != '' and inputs.rule_name != null %}{{ inputs.rule_name }}{% else %}manual{% endif %}"
+      rule_id: "{{ event.alerts[0].kibana.alert.rule.rule_id }}"
+      severity: "{{ event.alerts[0].kibana.alert.severity }}"
+
+  - name: log_alert_context
+    type: console
+    with:
+      message: "Network block (NetScaler) — rule {{ steps.set_alert_context.output.rule_name }}, attacker {{ steps.set_alert_context.output.source_ip }} -> {{ steps.set_alert_context.output.destination_ip }}:{{ steps.set_alert_context.output.destination_port }}, alert {{ steps.set_alert_context.output.alert_id }}."
+
+  - name: validate_source_ip
+    type: if
+    condition: 'steps.set_alert_context.output.source_ip: ""'
+    steps:
+      - name: log_skip_empty_ip
+        type: console
+        with:
+          message: "Skipping block — source.ip is missing from the alert."
+    else:
+      # Containment gate, part 1: never block private, loopback, link-local,
+      # CGNAT, or operator-allowlisted addresses (exact IP, or a /8, /16, /24
+      # prefix written with a trailing dot). A perimeter NAT can present an
+      # internal address as source.ip, so this guard is not optional. The value
+      # is also sent to the appliance and interpolated into an ES|QL string
+      # below, so anything that is not a single plain IPv4/IPv6 address is
+      # skipped here, before it can reach either.
+      - name: classify_ip
+        type: data.set
+        with:
+          is_private: "{% assign ip = steps.set_alert_context.output.source_ip | downcase %}{% assign octets = ip | split: '.' %}{% assign p = false %}{% if octets.size == 4 %}{% assign o1 = octets[0] | plus: 0 %}{% assign o2 = octets[1] | plus: 0 %}{% if o1 == 0 or o1 == 10 or o1 == 127 %}{% assign p = true %}{% elsif o1 == 192 and o2 == 168 %}{% assign p = true %}{% elsif o1 == 172 and o2 >= 16 and o2 <= 31 %}{% assign p = true %}{% elsif o1 == 169 and o2 == 254 %}{% assign p = true %}{% elsif o1 == 100 and o2 >= 64 and o2 <= 127 %}{% assign p = true %}{% endif %}{% else %}{% assign pre4 = ip | slice: 0, 4 %}{% assign pre2 = ip | slice: 0, 2 %}{% if ip == '::1' or ip == '::' or pre4 == 'fe80' or pre2 == 'fc' or pre2 == 'fd' %}{% assign p = true %}{% endif %}{% endif %}{{ p }}"
+          is_valid_ip: "{% assign ip = steps.set_alert_context.output.source_ip | downcase %}{% assign octets = ip | split: '.' %}{% assign v4rest = ip | remove: '.' | remove: '0' | remove: '1' | remove: '2' | remove: '3' | remove: '4' | remove: '5' | remove: '6' | remove: '7' | remove: '8' | remove: '9' %}{% assign v6rest = ip | remove: ':' | remove: '.' | remove: '0' | remove: '1' | remove: '2' | remove: '3' | remove: '4' | remove: '5' | remove: '6' | remove: '7' | remove: '8' | remove: '9' | remove: 'a' | remove: 'b' | remove: 'c' | remove: 'd' | remove: 'e' | remove: 'f' %}{% assign ok = false %}{% if octets.size == 4 and v4rest == '' %}{% assign ok = true %}{% for o in octets %}{% assign n = o | plus: 0 %}{% if o == '' or n > 255 %}{% assign ok = false %}{% endif %}{% endfor %}{% elsif ip contains ':' and v6rest == '' and ip.size <= 45 %}{% assign ok = true %}{% endif %}{{ ok }}"
+          is_allowlisted: "{% assign ip = steps.set_alert_context.output.source_ip %}{% assign entries = consts.allowlist_prefixes | remove: ' ' | split: ',' %}{% assign octets = ip | split: '.' %}{% assign p8 = octets[0] | append: '.' %}{% assign p16 = p8 | append: octets[1] | append: '.' %}{% assign p24 = p16 | append: octets[2] | append: '.' %}{% if entries contains ip or entries contains p24 or entries contains p16 or entries contains p8 %}true{% else %}false{% endif %}"
+
+      - name: gate_private_or_allowlisted
+        type: if
+        condition: 'steps.classify_ip.output.is_valid_ip: "false" or steps.classify_ip.output.is_private: "true" or steps.classify_ip.output.is_allowlisted: "true"'
+        steps:
+          - name: log_skip_protected_ip
+            type: console
+            with:
+              message: "Skipping block — '{{ steps.set_alert_context.output.source_ip | truncate: 64 }}' is not a valid single IP address (valid: {{ steps.classify_ip.output.is_valid_ip }}), is private/reserved ({{ steps.classify_ip.output.is_private }}), or is allowlisted ({{ steps.classify_ip.output.is_allowlisted }})."
+        else:
+          # The address is valid here. IPv4 goes to the nssimpleacl resource
+          # and IPv6 to nssimpleacl6, which differ only in their name and in
+          # the source field. The ACL name is the prefix plus the address
+          # with dots and colons replaced, so the unblock workflow can
+          # rebuild it from the IP alone.
+          - name: set_acl_target
+            type: data.set
+            with:
+              ip: "{{ steps.set_alert_context.output.source_ip | downcase }}"
+              resource: "{% if steps.set_alert_context.output.source_ip contains ':' %}nssimpleacl6{% else %}nssimpleacl{% endif %}"
+              source_field: "{% if steps.set_alert_context.output.source_ip contains ':' %}srcipv6{% else %}srcip{% endif %}"
+              acl_name: "{{ consts.acl_name_prefix }}_{{ steps.set_alert_context.output.source_ip | downcase | replace: '.', '_' | replace: ':', '_' }}"
+
+          # Containment gate, part 2: external reputation. Fails open (the
+          # block still proceeds if AbuseIPDB is unreachable) but a whitelisted
+          # IP is never blocked.
+          - name: check_reputation
+            type: abuseipdb.checkIp
+            connector-id: __install__.abuseipdb-connector
+            with:
+              ipAddress: "{{ steps.set_alert_context.output.source_ip }}"
+              maxAgeInDays: 90
+            on-failure:
+              retry:
+                max-attempts: 2
+                delay: 3s
+              continue: true
+
+          # Containment gate, part 3: blast radius. How many alerts, rules and
+          # internal targets this attacker has hit in the lookback window.
+          - name: measure_blast_radius
+            type: elasticsearch.esql.query
+            with:
+              query: |
+                FROM .alerts-security.alerts-{{ workflow.spaceId | default: 'default' }}
+                | WHERE @timestamp > NOW() - {{ consts.lookback }}
+                  AND source.ip == "{{ steps.set_alert_context.output.source_ip }}"
+                | STATS alert_count = COUNT(*),
+                        rules = VALUES(kibana.alert.rule.name),
+                        target_count = COUNT_DISTINCT(destination.ip),
+                        targets = VALUES(destination.ip)
+                | KEEP alert_count, rules, target_count, targets
+            on-failure:
+              continue: true
+
+          - name: summarize_gate
+            type: data.set
+            with:
+              is_whitelisted: "{% if steps.check_reputation.output.data.isWhitelisted == true %}true{% else %}false{% endif %}"
+              abuse_score: "{% if steps.check_reputation.output.data.abuseConfidenceScore != null %}{{ steps.check_reputation.output.data.abuseConfidenceScore }}{% else %}unknown{% endif %}"
+              abuse_reports: "{% if steps.check_reputation.output.data.totalReports != null %}{{ steps.check_reputation.output.data.totalReports }}{% else %}unknown{% endif %}"
+              country: "{{ steps.check_reputation.output.data.countryCode }}"
+              isp: "{{ steps.check_reputation.output.data.isp }}"
+              alert_count: "{% if steps.measure_blast_radius.output.values.size > 0 %}{{ steps.measure_blast_radius.output.values[0][0] }}{% else %}unknown{% endif %}"
+              rules_hit: "{% if steps.measure_blast_radius.output.values.size > 0 %}{{ steps.measure_blast_radius.output.values[0][1] | join: ', ' }}{% else %}unknown{% endif %}"
+              target_count: "{% if steps.measure_blast_radius.output.values.size > 0 %}{{ steps.measure_blast_radius.output.values[0][2] }}{% else %}unknown{% endif %}"
+              targets: "{% if steps.measure_blast_radius.output.values.size > 0 %}{{ steps.measure_blast_radius.output.values[0][3] | join: ', ' }}{% else %}unknown{% endif %}"
+
+          - name: gate_whitelisted
+            type: if
+            condition: 'steps.summarize_gate.output.is_whitelisted: "true"'
+            steps:
+              - name: log_skip_whitelisted
+                type: console
+                with:
+                  message: "Skipping block — {{ steps.set_alert_context.output.source_ip }} is on the AbuseIPDB whitelist ({{ steps.summarize_gate.output.isp }}). Review manually."
+            else:
+              # Reuse an open containment case for this IP when one exists so
+              # repeated alerts from the same attacker land in one place.
+              - name: find_existing_case
+                type: cases.findCases
+                with:
+                  searchFields: ["title"]
+                  search: "{{ steps.set_alert_context.output.source_ip }}"
+                  tags: ["network-containment"]
+                  status: open
+                on-failure:
+                  continue: true
+
+              - name: decide_case
+                type: data.set
+                with:
+                  has_case: "{% if steps.find_existing_case.output.total > 0 %}true{% else %}false{% endif %}"
+                  existing_case_id: "{% if steps.find_existing_case.output.total > 0 %}{{ steps.find_existing_case.output.cases[0].id }}{% endif %}"
+
+              - name: create_case_if_missing
+                type: if
+                condition: 'steps.decide_case.output.has_case: "false"'
+                steps:
+                  - name: create_case
+                    type: cases.createCase
+                    with:
+                      title: "Network containment: {{ steps.set_alert_context.output.source_ip }}"
+                      description: |
+                        Inbound network attack from {{ steps.set_alert_context.output.source_ip }}.
+
+                        Trigger:
+                        - Rule: {{ steps.set_alert_context.output.rule_name }} ({{ steps.set_alert_context.output.rule_id }}), severity {{ steps.set_alert_context.output.severity }}
+                        - Target: {{ steps.set_alert_context.output.destination_ip }}:{{ steps.set_alert_context.output.destination_port }} {{ steps.set_alert_context.output.host_name }}
+                        - Alert: {{ steps.set_alert_context.output.alert_id }}
+
+                        Reputation (AbuseIPDB): score {{ steps.summarize_gate.output.abuse_score }}%, {{ steps.summarize_gate.output.abuse_reports }} reports, {{ steps.summarize_gate.output.country }} / {{ steps.summarize_gate.output.isp }}
+                        Blast radius (last {{ consts.lookback }}): {{ steps.summarize_gate.output.alert_count }} alerts across {{ steps.summarize_gate.output.rules_hit }}, {{ steps.summarize_gate.output.target_count }} internal target(s): {{ steps.summarize_gate.output.targets }}
+
+                        Planned action: add DENY simple ACL "{{ steps.set_acl_target.output.acl_name }}" on the NetScaler ADC for {{ consts.block_ttl_seconds }}s (0 = no expiry).
+                      tags: ["network-containment", "perimeter-block", "netscaler"]
+                      owner: "securitySolution"
+                      severity: "high"
+                      settings:
+                        syncAlerts: true
+                        extractObservables: true
+
+                  - name: add_ip_observable
+                    type: cases.addObservables
+                    with:
+                      case_id: "{{ steps.create_case.output.case.id }}"
+                      observables:
+                        - typeKey: "{% if steps.set_alert_context.output.source_ip contains ':' %}observable-type-ipv6{% else %}observable-type-ipv4{% endif %}"
+                          value: "{{ steps.set_alert_context.output.source_ip }}"
+                          description: "Attacker source IP (perimeter block candidate)"
+                    on-failure:
+                      continue: true
+
+              - name: resolve_case_id
+                type: data.set
+                with:
+                  case_id: "{% if steps.decide_case.output.has_case == 'true' %}{{ steps.decide_case.output.existing_case_id }}{% else %}{{ steps.create_case.output.case.id }}{% endif %}"
+
+              # Optional human gate. A rejection skips enforcement (see
+              # gate_enforcement below); the case keeps the evidence gathered so far.
+              - name: approval_required
+                type: if
+                condition: 'consts.require_approval: true'
+                steps:
+                  - name: approve_block
+                    type: waitForApproval
+                    timeout: 4h
+                    with:
+                      message: |
+                        Block {{ steps.set_alert_context.output.source_ip }} at the NetScaler perimeter for {{ consts.block_ttl_seconds }}s (0 = no expiry)?
+                        Rule: {{ steps.set_alert_context.output.rule_name }}. AbuseIPDB score {{ steps.summarize_gate.output.abuse_score }}% ({{ steps.summarize_gate.output.isp }}).
+                        {{ steps.summarize_gate.output.alert_count }} alert(s) against {{ steps.summarize_gate.output.target_count }} internal target(s) in the last {{ consts.lookback }}.
+                      approveLabel: "Block at perimeter"
+                      rejectLabel: "Do not block"
+
+              # Enforcement gate. Runs when approval is not required, or when an
+              # analyst approved. waitForApproval finishes normally with
+              # response.approved false when the analyst clicks "Do not block", so
+              # that value must be checked here or the rejected IP is blocked anyway.
+              - name: gate_enforcement
+                type: if
+                condition: 'consts.require_approval: false or steps.approve_block.output.response.approved: true'
+                steps:
+                  # Idempotency check. A simple ACL cannot be changed once it
+                  # exists, and adding a second one for the same source is
+                  # refused, so an IP that is already blocked is reported as
+                  # such and not added again (its TTL is not extended). The
+                  # ACL is read by name: the appliance answers HTTP 404 when
+                  # there is none. On any other read error the add still
+                  # runs and decides the result.
+                  - name: check_existing_acl
+                    type: http
+                    connector-id: __install__.netscaler-connector
+                    with:
+                      path: "/nitro/v1/config/{{ steps.set_acl_target.output.resource }}/{{ steps.set_acl_target.output.acl_name | url_encode }}"
+                      method: GET
+                    on-failure:
+                      continue: true
+
+                  - name: decide_add
+                    type: data.set
+                    with:
+                      already_blocked: "{% assign found = false %}{% unless steps.check_existing_acl.error %}{% for row in steps.check_existing_acl.output.data[steps.set_acl_target.output.resource] %}{% if row.aclname == steps.set_acl_target.output.acl_name %}{% assign found = true %}{% endif %}{% endfor %}{% endunless %}{{ found }}"
+
+                  # Enforcement. NITRO REST: add a DENY simple ACL (simple ACL6
+                  # for an IPv6 source) that matches every packet from the IP.
+                  # Simple ACLs take effect when they are added (the "apply"
+                  # command is only for extended ACLs), and the appliance
+                  # removes this one after ttl seconds. The ttl is left out
+                  # when it is 0, which makes a rule that does not expire.
+                  - name: add_if_not_blocked
+                    type: if
+                    condition: 'steps.decide_add.output.already_blocked: "false"'
+                    steps:
+                      - name: add_block_acl
+                        type: http
+                        connector-id: __install__.netscaler-connector
+                        with:
+                          path: "/nitro/v1/config/{{ steps.set_acl_target.output.resource }}"
+                          method: POST
+                          headers:
+                            Content-Type: "application/json"
+                          body: '{"{{ steps.set_acl_target.output.resource }}": {"aclname": {{ steps.set_acl_target.output.acl_name | json }}, "aclaction": "DENY", "{{ steps.set_acl_target.output.source_field }}": {{ steps.set_acl_target.output.ip | json }}{% if consts.block_ttl_seconds != 0 %}, "ttl": {{ consts.block_ttl_seconds }}{% endif %}}}'
+                        on-failure:
+                          retry:
+                            max-attempts: 2
+                            delay: 5s
+                          continue: true
+
+                  # NITRO answers a refused request with an HTTP error status
+                  # and a body that carries a non-zero errorcode; both are
+                  # treated as a failed block.
+                  - name: evaluate_result
+                    type: data.set
+                    with:
+                      block_ok: "{% if steps.decide_add.output.already_blocked == 'true' %}true{% elsif steps.add_block_acl.error %}false{% elsif steps.add_block_acl.output.data.errorcode != null and steps.add_block_acl.output.data.errorcode != 0 %}false{% else %}true{% endif %}"
+                      block_detail: "{% if steps.decide_add.output.already_blocked == 'true' %}simple ACL already exists, not added again (its TTL is not extended){% elsif steps.add_block_acl.error %}{{ steps.add_block_acl.error.message }}{% elsif steps.add_block_acl.output.data.errorcode != null %}{{ steps.add_block_acl.output.data | json }}{% else %}simple ACL added{% endif %}"
+
+                  - name: log_block_result
+                    type: console
+                    with:
+                      message: "{% if steps.evaluate_result.output.block_ok == 'true' %}{{ steps.set_alert_context.output.source_ip }} is denied by NetScaler simple ACL {{ steps.set_acl_target.output.acl_name }} (TTL {{ consts.block_ttl_seconds }}s; {{ steps.evaluate_result.output.block_detail }}).{% else %}NetScaler simple ACL add FAILED for {{ steps.set_alert_context.output.source_ip }}: {{ steps.evaluate_result.output.block_detail }}{% endif %}"
+
+                  - name: record_outcome
+                    type: cases.addComment
+                    with:
+                      case_id: "{{ steps.resolve_case_id.output.case_id }}"
+                      comment: |
+                        Perimeter block {% if steps.evaluate_result.output.block_ok == 'true' %}APPLIED{% else %}FAILED{% endif %} for {{ steps.set_alert_context.output.source_ip }}.
+                        - Firewall: NetScaler simple ACL "{{ steps.set_acl_target.output.acl_name }}", action DENY, TTL {{ consts.block_ttl_seconds }}s (0 = no expiry)
+                        - Trigger: {{ steps.set_alert_context.output.rule_name }}, alert {{ steps.set_alert_context.output.alert_id }}
+                        - Response: {{ steps.evaluate_result.output.block_detail }}
+
+                        To lift the block early, run the NetScaler unblock workflow for {{ steps.set_alert_context.output.source_ip }}, or remove the simple ACL:
+                          DELETE /nitro/v1/config/{{ steps.set_acl_target.output.resource }}/{{ steps.set_acl_target.output.acl_name }}
+                    on-failure:
+                      continue: true
+
+                  # Record first (above), then fail the run so execution-status
+                  # monitoring does not treat an unapplied block as a success.
+                  - name: fail_if_block_failed
+                    type: if
+                    condition: 'steps.evaluate_result.output.block_ok: "false"'
+                    steps:
+                      - name: fail_block_not_applied
+                        type: workflow.fail
+                        with:
+                          message: "NetScaler block NOT applied for {{ steps.set_alert_context.output.source_ip }}: {{ steps.evaluate_result.output.block_detail }}"
+                else:
+                  - name: log_block_rejected
+                    type: console
+                    with:
+                      message: "Block NOT applied for {{ steps.set_alert_context.output.source_ip }}: the analyst rejected the approval request ({{ steps.approve_block.output.respondedBy }})."
+
+                  - name: record_rejection
+                    type: cases.addComment
+                    with:
+                      case_id: "{{ steps.resolve_case_id.output.case_id }}"
+                      comment: |
+                        Perimeter block NOT applied for {{ steps.set_alert_context.output.source_ip }}: rejected by {{ steps.approve_block.output.respondedBy }}.
+                        - Notes: {{ steps.approve_block.output.response.notes | default: '(none)' }}
+                        - Trigger: {{ steps.set_alert_context.output.rule_name }}, alert {{ steps.set_alert_context.output.alert_id }}
+                    on-failure:
+                      continue: true
+
+  - name: log_summary
+    type: console
+    with:
+      message: "Network block workflow finished for {{ steps.set_alert_context.output.source_ip }}. Check the network-containment case and the appliance's simple ACLs (show ns simpleacl, show ns simpleacl6)."
