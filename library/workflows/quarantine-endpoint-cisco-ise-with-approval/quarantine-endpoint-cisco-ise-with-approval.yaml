@@ -1,0 +1,1157 @@
+template-metadata:
+  slug: quarantine-endpoint-cisco-ise-with-approval
+  version: "1.0.0"
+  availability: ">=9.7.0"
+  name: "Quarantine an Endpoint on Cisco ISE with Approval"
+  description: "From a security alert or an address typed by hand, look up the endpoint in Cisco ISE, save its active session and quarantine state to a case and ask an analyst to approve. Only after approval, read the state again, stop if the session ended or its network device or port changed, apply the configured Adaptive Network Control (ANC) policy to the endpoint MAC address and read the quarantine records back. These checks are best effort: another administrator can still change ISE between the last check and the change, and the workflow confirms that ISE records the policy, not that network access changed, which depends on your authorization rules. Depending on the policy, the device is quarantined or its switch port is bounced or shut down. If Cisco ISE reports an error while applying the policy, the run fails even when ISE records it. A declined or unanswered request changes nothing in ISE, and an endpoint that already carries the policy is left as it is; one that carries another ANC policy stops the run. Only the first 100 quarantine records ISE lists are read: on a node with more, an existing policy on the endpoint may not be seen, the approval then says the state was not fully checked and the run can end failed. When the protected endpoints list holds IP addresses, an endpoint whose IP address cannot be determined is not quarantined. One endpoint is handled per run and nothing is removed. Alert runs use source.ip, or host.ip when there is no source.ip, and need an active ISE session for it; a session ISE reports as stopped does not count. An alert run that creates a case also attaches up to 50 of its alerts to it. Requires a Cisco ISE connector whose account can read and write through the ERS API and read sessions through the Monitoring API, and permission to use Security cases."
+  solutions: [security]
+  categories: [response]
+  install:
+    form:
+      - name: cisco-ise-connector
+        label: "Cisco ISE connector"
+        inputType: connector
+        connectorType: ".cisco_ise"
+        required: true
+        description: "Connector used to read sessions and quarantine records and to apply the ANC policy. Its account needs ERS Admin and MnT Admin rights and the ERS API turned on."
+      - name: anc-policy-name
+        label: "ANC policy to apply"
+        inputType: text
+        required: true
+        description: "Name of an ANC policy that exists in Cisco ISE (the connector action listAncPolicies shows them). Your authorization rules must act on it for the quarantine to change network access."
+      - name: protected-endpoints
+        label: "Endpoints that are never quarantined"
+        inputType: textarea
+        required: false
+        default: ""
+        description: "MAC addresses or IPv4 addresses, separated by commas or new lines. Add servers, network and security infrastructure and critical devices. List each by MAC address: an IP entry works only when ISE reports the address of the endpoint, and while the list holds any IP address, an endpoint whose address cannot be determined is not quarantined."
+
+version: "1"
+name: "Cisco ISE quarantine endpoint with approval"
+description: "From a security alert or an address typed by hand, look up the endpoint in Cisco ISE, save its active session and quarantine state to a case and ask an analyst to approve. Only after approval, read the state again, stop if the session ended or its network device or port changed, apply the configured Adaptive Network Control (ANC) policy to the endpoint MAC address and read the quarantine records back. These checks are best effort: another administrator can still change ISE between the last check and the change, and the workflow confirms that ISE records the policy, not that network access changed, which depends on your authorization rules. Depending on the policy, the device is quarantined or its switch port is bounced or shut down. If Cisco ISE reports an error while applying the policy, the run fails even when ISE records it. A declined or unanswered request changes nothing in ISE, and an endpoint that already carries the policy is left as it is; one that carries another ANC policy stops the run. Only the first 100 quarantine records ISE lists are read: on a node with more, an existing policy on the endpoint may not be seen, the approval then says the state was not fully checked and the run can end failed. When the protected endpoints list holds IP addresses, an endpoint whose IP address cannot be determined is not quarantined. One endpoint is handled per run and nothing is removed. Alert runs use source.ip, or host.ip when there is no source.ip, and need an active ISE session for it; a session ISE reports as stopped does not count. An alert run that creates a case also attaches up to 50 of its alerts to it. Requires a Cisco ISE connector whose account can read and write through the ERS API and read sessions through the Monitoring API, and permission to use Security cases."
+tags:
+  - cisco-ise
+  - network-security
+  - containment
+  - hitl
+enabled: true
+settings:
+  timeout: "6h"
+triggers:
+  - type: manual
+    inputs:
+      - name: mac_address
+        type: string
+        required: false
+        default: ""
+        description: "MAC address of the endpoint to quarantine, for a manual run. Give this or ip_address."
+      - name: ip_address
+        type: string
+        required: false
+        default: ""
+        description: "IPv4 address of the endpoint, for a manual run. ISE needs an active session for it. An alert run reads source.ip or host.ip from the alerts."
+      - name: case_id
+        type: string
+        required: false
+        default: ""
+        description: "Optional existing Security case for the evidence; empty uses the alert case or creates one."
+  - type: alert
+consts:
+  anc_policy_name: __install__.anc-policy-name
+  protected_endpoints: |-
+    __install__.protected-endpoints
+  approval_timeout: "4h"
+  # Quarantine records read per check: one page, at most 100.
+  max_anc_records: 100
+  verify_wait: "5s"
+  max_attached_alerts: 50
+steps:
+  - # Initialise every variable a later step reads, so a run that stops early or
+    # is declined still has a defined result.
+    name: init_state
+    type: data.set
+    with:
+      outcome: pending
+      case_id: ""
+      endpoint_mac: ""
+      target_kind: ""
+      raw_target: ""
+      target: ""
+      policy_name: ""
+      policy_effects: ""
+      session_state: ""
+      session_mac: ""
+      s_ip: ""
+      s_user: ""
+      s_device: ""
+      s_nas_ip: ""
+      s_port: ""
+      s_posture: ""
+      s_profile: ""
+      s_authz: ""
+      anc_ids: ""
+      anc_found: ""
+      anc_gaps: "no"
+      anc_state_before: ""
+      anc_policy_before: ""
+      anc_state_now: ""
+      anc_policy_now: ""
+      anc_state_after: ""
+      port_state: ""
+      typed_case: ""
+      protected_list: ""
+      protected_has_ip: "no"
+      protected_ip_now: ""
+      evidence_state: ok
+      apply_state: not_run
+      alerts_attached: 0
+      case_lookup_failed: "no"
+  - name: read_input
+    type: data.set
+    with:
+      typed_mac: "{{ inputs.mac_address | default: '' | strip }}"
+      typed_ip: "{{ inputs.ip_address | default: '' | strip }}"
+      case_id: "{{ inputs.case_id | default: '' | strip }}"
+      alert_id: "{{ event.alerts[0]._id | default: '' }}"
+      alert_count: "{{ event.alerts | size | default: 0 }}"
+  - # A mistyped case id would leave the state before the change unsaved.
+    name: check_typed_case
+    type: if
+    condition: "${{ variables.case_id != '' }}"
+    steps:
+      - name: get_typed_case
+        type: cases.getCase
+        with:
+          case_id: "{{ variables.case_id }}"
+        on-failure:
+          retry:
+            max-attempts: 2
+            delay: "3s"
+          continue: true
+      - name: set_typed_case
+        type: data.set
+        with:
+          typed_case: "{% if steps.get_typed_case.error %}unreadable{% else %}found{% endif %}"
+      - name: fail_on_unknown_case
+        type: workflow.fail
+        if: "${{ variables.typed_case != 'found' }}"
+        with:
+          message: "The case_id given to this run could not be read: {{ steps.get_typed_case.error.message | default: 'no detail' | truncate: 300 }}. Give the id of an existing case, or leave case_id empty. Nothing was changed."
+  - # Alert runs: source.ip of each alert, or its non-loopback IPv4 host.ip when
+    # the alert has no source.ip. Every alert is read.
+    name: collect_alert_addresses
+    type: data.set
+    with:
+      alert_addresses: |-
+        {%- assign found = ' ' -%}
+        {%- assign none = '' | split: '' -%}
+        {%- for a in event.alerts -%}
+        {%- assign src = a.source.ip | default: a['source.ip'] -%}
+        {%- assign src_text = src | join: '' -%}
+        {%- assign hip = a.host.ip | default: a['host.ip'] -%}
+        {%- assign hip_text = hip | join: '' -%}
+        {%- assign values = none -%}
+        {%- if src_text != '' -%}{%- assign values = none | concat: src -%}
+        {%- elsif hip_text != '' -%}{%- assign values = none | concat: hip -%}{%- endif -%}
+        {%- for v in values -%}
+        {%- assign x = v | replace: ' ', '%20' -%}
+        {%- assign skip = 'no' -%}
+        {%- if src_text == '' -%}
+        {%- assign four = x | slice: 0, 4 -%}{%- assign eight = x | slice: 0, 8 -%}
+        {%- if x contains ':' or four == '127.' or eight == '169.254.' -%}{%- assign skip = 'yes' -%}{%- endif -%}
+        {%- endif -%}
+        {%- assign unit = x | prepend: ' ' | append: ' ' -%}
+        {%- if skip == 'no' -%}{%- unless found contains unit -%}{%- assign found = found | append: x | append: ' ' -%}{%- endunless -%}{%- endif -%}
+        {%- endfor -%}
+        {%- endfor -%}
+        {{- found | strip -}}
+  - name: select_target
+    type: data.set
+    with:
+      target_kind: |-
+        {%- if variables.typed_mac != '' and variables.typed_ip != '' -%}both
+        {%- elsif variables.typed_mac != '' -%}mac
+        {%- elsif variables.typed_ip != '' -%}ip
+        {%- else -%}{%- assign items = variables.alert_addresses | split: ' ' -%}
+        {%- if items.size == 1 -%}ip{%- elsif items.size > 1 -%}several{%- else -%}missing{%- endif -%}{%- endif -%}
+      raw_target: |-
+        {%- if variables.typed_mac != '' -%}{{- variables.typed_mac -}}
+        {%- elsif variables.typed_ip != '' -%}{{- variables.typed_ip -}}
+        {%- else -%}{{- variables.alert_addresses -}}{%- endif -%}
+  - name: fail_on_both_inputs
+    type: workflow.fail
+    if: "${{ variables.target_kind == 'both' }}"
+    with:
+      message: "Give mac_address or ip_address, not both. Nothing was changed."
+  - name: fail_on_no_address
+    type: workflow.fail
+    if: "${{ variables.target_kind == 'missing' }}"
+    with:
+      message: "No endpoint to quarantine. An alert run needs source.ip or host.ip on the alerts; a manual run needs mac_address or ip_address. Nothing was changed."
+  - name: fail_on_several_addresses
+    type: workflow.fail
+    if: "${{ variables.target_kind == 'several' }}"
+    with:
+      message: "This run names more than one address ({{ variables.raw_target | truncate: 300 }}). The workflow quarantines one endpoint per run so each gets its own approval: run it by hand once per endpoint. Nothing was changed."
+  - # The length is checked before the characters. Only a 12 digit MAC address or
+    # a plain unicast IPv4 address passes.
+    name: validate_target
+    type: data.set
+    with:
+      checked: |-
+        {%- assign v = variables.raw_target -%}
+        {%- assign size = v | size -%}
+        {%- assign out = 'bad' -%}
+        {%- if variables.target_kind == 'mac' and size <= 17 -%}
+        {%- assign hex = v | upcase | remove: ':' | remove: '-' | remove: '.' -%}
+        {%- assign len = hex | size -%}
+        {%- assign ok = 'yes' -%}
+        {%- if len != 12 -%}{%- assign hex = '' -%}{%- endif -%}
+        {%- assign chars = hex | split: '' -%}
+        {%- assign digits = '0123456789ABCDEF' -%}
+        {%- for ch in chars -%}{%- unless digits contains ch -%}{%- assign ok = 'no' -%}{%- endunless -%}{%- endfor -%}
+        {%- if v contains '.' -%}{%- assign g = v | split: '.' -%}{%- if size != 14 or g.size != 3 or g[0].size != 4 or g[1].size != 4 or g[2].size != 4 -%}{%- assign ok = 'no' -%}{%- endif -%}{%- endif -%}
+        {%- if ok == 'yes' and len == 12 and hex != '000000000000' and hex != 'FFFFFFFFFFFF' -%}
+        {%- assign a = hex | slice: 0, 2 -%}{%- assign b = hex | slice: 2, 2 -%}{%- assign c = hex | slice: 4, 2 -%}
+        {%- assign d = hex | slice: 6, 2 -%}{%- assign e = hex | slice: 8, 2 -%}{%- assign f = hex | slice: 10, 2 -%}
+        {%- assign out = a | append: ':' | append: b | append: ':' | append: c | append: ':' | append: d | append: ':' | append: e | append: ':' | append: f -%}
+        {%- endif -%}
+        {%- elsif variables.target_kind == 'ip' and size <= 15 -%}
+        {%- assign p = v | split: '.' -%}
+        {%- assign o1 = p[0] | plus: 0 -%}{%- assign o2 = p[1] | plus: 0 -%}{%- assign o3 = p[2] | plus: 0 -%}{%- assign o4 = p[3] | plus: 0 -%}
+        {%- assign plain = o1 | append: '.' | append: o2 | append: '.' | append: o3 | append: '.' | append: o4 -%}
+        {%- if plain == v and o1 > 0 and o1 < 224 and o1 != 127 and o2 >= 0 and o2 <= 255 and o3 >= 0 and o3 <= 255 and o4 >= 0 and o4 <= 255 and o1 <= 255 -%}
+        {%- unless o1 == 169 and o2 == 254 -%}{%- assign out = plain -%}{%- endunless -%}
+        {%- endif -%}
+        {%- endif -%}
+        {{- out -}}
+  - name: fail_on_bad_target
+    type: workflow.fail
+    if: "${{ variables.checked == 'bad' }}"
+    with:
+      message: "The endpoint address was rejected. Give a MAC address (for example 00:11:22:33:44:55) or a plain unicast IPv4 address. IPv6, loopback, link-local, multicast and names are not accepted. Nothing was changed."
+  - name: set_target
+    type: data.set
+    with:
+      target: "{{ variables.checked }}"
+      endpoint_mac: "{% if variables.target_kind == 'mac' %}{{ variables.checked }}{% endif %}"
+  - # The configured ANC policy must exist; the approval shows what it does.
+    name: get_policy
+    type: cisco_ise.getAncPolicy
+    connector-id: __install__.cisco-ise-connector
+    with:
+      name: "{{ consts.anc_policy_name }}"
+    on-failure:
+      retry:
+        max-attempts: 2
+        delay: "3s"
+      continue: true
+  - name: set_policy
+    type: data.set
+    with:
+      policy_name: "{{ steps.get_policy.output.ErsAncPolicy.name | default: '' }}"
+      policy_effects: "{{ steps.get_policy.output.ErsAncPolicy.actions | json }}"
+      policy_match: |-
+        {%- assign want = consts.anc_policy_name | strip | downcase -%}
+        {%- assign got = steps.get_policy.output.ErsAncPolicy.name | default: '' | downcase -%}
+        {%- if want != '' and got == want -%}yes{%- else -%}no{%- endif -%}
+  - name: fail_on_unreadable_policy
+    type: workflow.fail
+    if: "${{ variables.policy_match != 'yes' }}"
+    with:
+      message: "The ANC policy set in the anc_policy_name const of this workflow could not be read from Cisco ISE: {{ steps.get_policy.error.message | default: 'no policy of that name was returned' | truncate: 300 }}. Nothing was changed."
+  - name: read_session
+    type: if
+    condition: "${{ variables.target_kind == 'ip' }}"
+    steps:
+      - name: session_by_ip
+        type: cisco_ise.getSession
+        connector-id: __install__.cisco-ise-connector
+        with:
+          ip: "{{ variables.target }}"
+        on-failure:
+          retry:
+            max-attempts: 2
+            delay: "3s"
+          continue: true
+    else:
+      - name: session_by_mac
+        type: cisco_ise.getSession
+        connector-id: __install__.cisco-ise-connector
+        with:
+          macAddress: "{{ variables.target }}"
+        on-failure:
+          retry:
+            max-attempts: 2
+            delay: "3s"
+          continue: true
+  - # Only the session fields an analyst needs are kept. A session ISE reports
+    # with accounting status Stop has ended and counts as none.
+    name: set_session
+    type: data.set
+    with:
+      session_state: |-
+        {%- assign a = steps.session_by_ip.output.found -%}{%- assign b = steps.session_by_mac.output.found -%}
+        {%- assign s = steps.session_by_ip.output.session | default: steps.session_by_mac.output.session -%}
+        {%- assign status = s.acct_status_type | default: '' | strip | downcase -%}
+        {%- if steps.session_by_ip.error or steps.session_by_mac.error -%}failed
+        {%- elsif a == true or b == true -%}{%- if status == 'stop' -%}none{%- else -%}found{%- endif -%}
+        {%- elsif a == false or b == false -%}none
+        {%- else -%}failed{%- endif -%}
+      session_mac: |-
+        {%- assign s = steps.session_by_ip.output.session | default: steps.session_by_mac.output.session -%}
+        {%- assign status = s.acct_status_type | default: '' | strip | downcase -%}
+        {%- assign hex = s.calling_station_id | default: '' | strip | upcase | remove: ':' | remove: '-' | remove: '.' -%}
+        {%- if status == 'stop' -%}{%- assign hex = '' -%}{%- endif -%}
+        {%- assign len = hex | size -%}
+        {%- assign ok = 'yes' -%}
+        {%- if len != 12 -%}{%- assign hex = '' -%}{%- endif -%}
+        {%- assign chars = hex | split: '' -%}
+        {%- assign digits = '0123456789ABCDEF' -%}
+        {%- for ch in chars -%}{%- unless digits contains ch -%}{%- assign ok = 'no' -%}{%- endunless -%}{%- endfor -%}
+        {%- if ok == 'yes' and len == 12 -%}
+        {%- assign a = hex | slice: 0, 2 -%}{%- assign b = hex | slice: 2, 2 -%}{%- assign c = hex | slice: 4, 2 -%}
+        {%- assign d = hex | slice: 6, 2 -%}{%- assign e = hex | slice: 8, 2 -%}{%- assign f = hex | slice: 10, 2 -%}
+        {{- a -}}:{{- b -}}:{{- c -}}:{{- d -}}:{{- e -}}:{{- f -}}
+        {%- endif -%}
+      s_ip: |-
+        {%- assign s = steps.session_by_ip.output.session | default: steps.session_by_mac.output.session -%}
+        {%- assign status = s.acct_status_type | default: '' | strip | downcase -%}
+        {%- if status != 'stop' -%}{{- s.framed_ip_address | default: '' | strip_newlines | replace: '`', '' | truncate: 45 -}}{%- endif -%}
+      s_user: |-
+        {%- assign s = steps.session_by_ip.output.session | default: steps.session_by_mac.output.session -%}
+        {%- assign status = s.acct_status_type | default: '' | strip | downcase -%}
+        {%- if status != 'stop' -%}{{- s.user_name | default: '' | strip_newlines | replace: '`', '' | truncate: 200 -}}{%- endif -%}
+      s_device: |-
+        {%- assign s = steps.session_by_ip.output.session | default: steps.session_by_mac.output.session -%}
+        {%- assign status = s.acct_status_type | default: '' | strip | downcase -%}
+        {%- if status != 'stop' -%}{{- s.network_device_name | default: '' | strip_newlines | replace: '`', '' | truncate: 200 -}}{%- endif -%}
+      s_nas_ip: |-
+        {%- assign s = steps.session_by_ip.output.session | default: steps.session_by_mac.output.session -%}
+        {%- assign status = s.acct_status_type | default: '' | strip | downcase -%}
+        {%- if status != 'stop' -%}{{- s.nas_ip_address | default: '' | strip_newlines | replace: '`', '' | truncate: 45 -}}{%- endif -%}
+      s_port: |-
+        {%- assign s = steps.session_by_ip.output.session | default: steps.session_by_mac.output.session -%}
+        {%- assign status = s.acct_status_type | default: '' | strip | downcase -%}
+        {%- if status != 'stop' -%}{{- s.nas_port_id | default: '' | strip_newlines | replace: '`', '' | truncate: 100 -}}{%- endif -%}
+      s_posture: |-
+        {%- assign s = steps.session_by_ip.output.session | default: steps.session_by_mac.output.session -%}
+        {%- assign status = s.acct_status_type | default: '' | strip | downcase -%}
+        {%- if status != 'stop' -%}{{- s.posture_status | default: '' | strip_newlines | replace: '`', '' | truncate: 50 -}}{%- endif -%}
+      s_profile: |-
+        {%- assign s = steps.session_by_ip.output.session | default: steps.session_by_mac.output.session -%}
+        {%- assign status = s.acct_status_type | default: '' | strip | downcase -%}
+        {%- if status != 'stop' -%}{{- s.endpoint_policy | default: '' | strip_newlines | replace: '`', '' | truncate: 100 -}}{%- endif -%}
+      s_authz: |-
+        {%- assign s = steps.session_by_ip.output.session | default: steps.session_by_mac.output.session -%}
+        {%- assign status = s.acct_status_type | default: '' | strip | downcase -%}
+        {%- if status != 'stop' -%}{{- s.selected_azn_profiles | default: '' | strip_newlines | replace: '`', '' | truncate: 200 -}}{%- endif -%}
+  - name: fail_on_session_error
+    type: workflow.fail
+    if: "${{ variables.session_state == 'failed' }}"
+    with:
+      message: "The session of {{ variables.target }} could not be read from Cisco ISE: {{ steps.session_by_ip.error.message | default: steps.session_by_mac.error.message | default: 'no usable answer' | truncate: 300 }}. Nothing was changed."
+  - name: fail_on_ip_without_session
+    type: workflow.fail
+    if: "${{ variables.target_kind == 'ip' and variables.session_state != 'found' }}"
+    with:
+      message: "ISE has no active session for {{ variables.target }}, so the workflow cannot tell which device holds that address. Run it by hand with the MAC address. Nothing was changed."
+  - # From here on the endpoint is named by its MAC address: an IP address can
+    # move to another device while the approval waits.
+    name: set_endpoint_mac
+    type: data.set
+    with:
+      endpoint_mac: "{% if variables.target_kind == 'mac' %}{{ variables.target }}{% else %}{{ variables.session_mac }}{% endif %}"
+  - name: fail_on_no_mac
+    type: workflow.fail
+    if: "${{ variables.endpoint_mac == '' }}"
+    with:
+      message: "The ISE session of {{ variables.target }} carries no usable MAC address. Run the workflow by hand with the MAC address. Nothing was changed."
+  - # Entries are MAC addresses or IPv4 addresses, separated by commas or new
+    # lines.
+    name: read_protected_list
+    type: data.set
+    with:
+      protected_list: |-
+        {%- assign raw = consts.protected_endpoints | default: '' -%}
+        {{- raw | url_encode | replace: '%0D', ',' | replace: '%0A', ',' | replace: '%09', ',' | replace: '+', ',' | url_decode | replace: ';', ',' -}}
+  - # An entry that cannot be read stops the run. So does an IP entry when the IP
+    # address of the endpoint is not known.
+    name: check_protected
+    type: data.set
+    with:
+      protected_has_ip: |-
+        {%- assign result = 'no' -%}
+        {%- assign items = variables.protected_list | split: ',' -%}
+        {%- for item in items -%}
+        {%- assign ip = item -%}
+        {%- assign p = ip | split: '.' -%}
+        {%- assign o1 = p[0] | plus: 0 -%}{%- assign o2 = p[1] | plus: 0 -%}{%- assign o3 = p[2] | plus: 0 -%}{%- assign o4 = p[3] | plus: 0 -%}
+        {%- assign plain = o1 | append: '.' | append: o2 | append: '.' | append: o3 | append: '.' | append: o4 -%}
+        {%- assign known = 'no' -%}{%- if plain == ip and o1 > 0 and o1 <= 255 and o2 >= 0 and o2 <= 255 and o3 >= 0 and o3 <= 255 and o4 >= 0 and o4 <= 255 -%}{%- assign known = 'yes' -%}{%- endif -%}
+        {%- if known == 'yes' -%}{%- assign result = 'yes' -%}{%- endif -%}
+        {%- endfor -%}
+        {{- result -}}
+      protected_check: |-
+        {%- assign items = variables.protected_list | split: ',' -%}
+        {%- assign has_ip = 'no' -%}
+        {%- assign mine = variables.endpoint_mac | remove: ':' -%}
+        {%- assign result = 'no' -%}
+        {%- for item in items -%}
+        {%- if item != '' -%}
+        {%- assign hex = item | upcase | remove: ':' | remove: '-' | remove: '.' -%}
+        {%- assign len = hex | size -%}
+        {%- assign p = item | split: '.' -%}
+        {%- assign o1 = p[0] | plus: 0 -%}{%- assign o2 = p[1] | plus: 0 -%}{%- assign o3 = p[2] | plus: 0 -%}{%- assign o4 = p[3] | plus: 0 -%}
+        {%- assign plain = o1 | append: '.' | append: o2 | append: '.' | append: o3 | append: '.' | append: o4 -%}
+        {%- if plain == item -%}
+        {%- if o1 >= 0 and o1 <= 255 and o2 >= 0 and o2 <= 255 and o3 >= 0 and o3 <= 255 and o4 >= 0 and o4 <= 255 -%}
+        {%- assign has_ip = 'yes' -%}
+        {%- if item == variables.target or item == variables.s_ip -%}{%- assign result = 'yes' -%}{%- endif -%}
+        {%- elsif result == 'no' -%}{%- assign result = 'bad_entry' -%}{%- endif -%}
+        {%- else -%}
+        {%- assign ok = 'yes' -%}
+        {%- assign chars = '' | split: '' -%}
+        {%- if len == 12 -%}{%- assign chars = hex | split: '' -%}{%- endif -%}
+        {%- assign digits = '0123456789ABCDEF' -%}
+        {%- for ch in chars -%}{%- unless digits contains ch -%}{%- assign ok = 'no' -%}{%- endunless -%}{%- endfor -%}
+        {%- if item contains '.' -%}{%- assign width = item | size -%}{%- if width != 14 or p.size != 3 or p[0].size != 4 or p[1].size != 4 or p[2].size != 4 -%}{%- assign ok = 'no' -%}{%- endif -%}{%- endif -%}
+        {%- if ok == 'no' or len != 12 -%}{%- if result == 'no' -%}{%- assign result = 'bad_entry' -%}{%- endif -%}
+        {%- elsif hex == mine -%}{%- assign result = 'yes' -%}{%- endif -%}
+        {%- endif -%}
+        {%- endif -%}
+        {%- endfor -%}
+        {%- assign ip = variables.s_ip -%}
+        {%- assign p = ip | split: '.' -%}
+        {%- assign o1 = p[0] | plus: 0 -%}{%- assign o2 = p[1] | plus: 0 -%}{%- assign o3 = p[2] | plus: 0 -%}{%- assign o4 = p[3] | plus: 0 -%}
+        {%- assign plain = o1 | append: '.' | append: o2 | append: '.' | append: o3 | append: '.' | append: o4 -%}
+        {%- assign known = 'no' -%}{%- if plain == ip and o1 > 0 and o1 <= 255 and o2 >= 0 and o2 <= 255 and o3 >= 0 and o3 <= 255 and o4 >= 0 and o4 <= 255 -%}{%- assign known = 'yes' -%}{%- endif -%}
+        {%- if variables.target_kind == 'ip' -%}{%- assign known = 'yes' -%}{%- endif -%}
+        {%- if result == 'no' and has_ip == 'yes' and known == 'no' -%}{%- assign result = 'ip_unknown' -%}{%- endif -%}
+        {{- result -}}
+  - name: fail_on_bad_protected_entry
+    type: workflow.fail
+    if: "${{ variables.protected_check == 'bad_entry' }}"
+    with:
+      message: "The protected_endpoints const of this workflow has an entry that is neither a MAC address nor an IPv4 address. Fix it there. Nothing was changed."
+  - name: fail_on_protected_endpoint
+    type: workflow.fail
+    if: "${{ variables.protected_check == 'yes' }}"
+    with:
+      message: "Endpoint {{ variables.endpoint_mac }} is on the protected_endpoints list of this workflow and is not quarantined. Nothing was changed."
+  - name: fail_on_unknown_endpoint_ip
+    type: workflow.fail
+    if: "${{ variables.protected_check == 'ip_unknown' }}"
+    with:
+      message: "The protected_endpoints list of this workflow holds IP addresses, but the IP address of endpoint {{ variables.endpoint_mac }} could not be determined (no active ISE session, or a session without an IPv4 address), so the workflow cannot tell whether it is protected. List such devices by MAC address too. Nothing was changed."
+  - # ISE lists only record ids, so each record is read to find the one of this
+    # endpoint (one page of up to 100).
+    name: list_quarantined_before
+    type: cisco_ise.listAncEndpoints
+    connector-id: __install__.cisco-ise-connector
+    with:
+      size: "${{ consts.max_anc_records }}"
+      page: 1
+    on-failure:
+      retry:
+        max-attempts: 2
+        delay: "3s"
+      continue: true
+  - name: prepare_scan_before
+    type: data.set
+    with:
+      anc_ids: |-
+        {%- for r in steps.list_quarantined_before.output.SearchResult.resources -%}
+        {{- r.id -}}{% echo ' ' %}
+        {%- endfor -%}
+      anc_found: ""
+      anc_gaps: |-
+        {%- assign total = steps.list_quarantined_before.output.SearchResult.total | default: -1 | plus: 0 -%}
+        {%- assign listed = steps.list_quarantined_before.output.SearchResult.resources | size | default: 0 -%}
+        {%- if steps.list_quarantined_before.error or total < 0 or total > listed -%}yes{%- else -%}no{%- endif -%}
+  - name: scan_quarantined_before
+    type: foreach
+    foreach: "{{ variables.anc_ids | strip | split: ' ' | json }}"
+    steps:
+      - name: look_up_before
+        type: if
+        condition: "${{ variables.anc_found == '' }}"
+        steps:
+          - name: get_quarantined_before
+            type: cisco_ise.getAncEndpoint
+            connector-id: __install__.cisco-ise-connector
+            with:
+              id: "{{ foreach.item }}"
+            on-failure:
+              retry:
+                max-attempts: 2
+                delay: "3s"
+              continue: true
+          - name: match_before
+            type: data.set
+            with:
+              anc_found: |-
+                {%- assign r = steps.get_quarantined_before.output.ErsAncEndpoint -%}
+                {%- assign mac = r.macAddress | default: '' | strip | upcase | remove: ':' | remove: '-' | remove: '.' -%}
+                {%- assign want = variables.endpoint_mac | remove: ':' -%}
+                {%- if mac == want -%}{{- r.policyName | default: '(unnamed policy)' -}}{%- endif -%}
+              anc_gaps: |-
+                {%- assign mac = steps.get_quarantined_before.output.ErsAncEndpoint.macAddress | default: '' | strip | upcase | remove: ':' | remove: '-' | remove: '.' -%}
+                {%- if steps.get_quarantined_before.error or mac == '' -%}yes{%- else -%}{{- variables.anc_gaps -}}{%- endif -%}
+  - name: classify_before
+    type: data.set
+    with:
+      anc_state_before: |-
+        {%- if variables.anc_found == variables.policy_name -%}same
+        {%- elsif variables.anc_found != '' -%}other
+        {%- elsif variables.anc_gaps == 'yes' -%}unknown
+        {%- else -%}none{%- endif -%}
+      anc_policy_before: "{{ variables.anc_found }}"
+  - name: find_case_of_alert
+    type: if
+    condition: "${{ variables.case_id == '' and variables.alert_id != '' }}"
+    steps:
+      - name: find_alert_case
+        type: cases.getCasesByAlertId
+        with:
+          alert_id: "{{ variables.alert_id }}"
+          owner: securitySolution
+        on-failure:
+          retry:
+            max-attempts: 2
+            delay: "3s"
+          continue: true
+      - # An open or in-progress case of the alert is reused; a closed one is not.
+        name: set_alert_case
+        type: data.set
+        with:
+          case_id: |-
+            {%- assign picked = '' -%}
+            {%- for k in steps.find_alert_case.output.cases -%}
+            {%- if picked == '' and k.status != 'closed' -%}{%- assign picked = k.id -%}{%- endif -%}
+            {%- endfor -%}
+            {{- picked -}}
+          case_lookup_failed: "{% if steps.find_alert_case.error %}yes{% else %}no{% endif %}"
+  - name: create_case_if_none
+    type: if
+    condition: "${{ variables.case_id == '' }}"
+    steps:
+      - name: create_case
+        type: cases.createCase
+        with:
+          title: "Quarantine endpoint on Cisco ISE: {{ variables.endpoint_mac }}"
+          description: "Request to apply ANC policy `{{ variables.policy_name | replace: '`', '' }}` to endpoint {{ variables.endpoint_mac }}. This case holds the session and quarantine state read before any change, and the result of the run."
+          owner: securitySolution
+          severity: high
+          tags:
+            - cisco-ise
+            - containment
+          settings:
+            syncAlerts: false
+            extractObservables: false
+        on-failure:
+          continue: true
+      - name: set_new_case
+        type: data.set
+        with:
+          case_id: "{{ steps.create_case.output.case.id | default: '' }}"
+      - name: attach_if_alert_run
+        type: if
+        condition: "${{ variables.alert_id != '' and variables.case_id != '' }}"
+        steps:
+          - # Only the alert id and index are passed to the loop, not the alert content.
+            name: list_alert_refs
+            type: data.set
+            with:
+              alert_refs: "{% for a in event.alerts limit: consts.max_attached_alerts %}{{ a._id }}|{{ a._index }} {% endfor %}"
+          - # A later run for the same alert then finds this case. Alert status is not
+            # synced.
+            name: attach_alerts
+            type: foreach
+            foreach: "{{ variables.alert_refs | strip | split: ' ' | json }}"
+            steps:
+              - name: attach_alert
+                type: cases.addAlerts
+                with:
+                  case_id: "{{ variables.case_id }}"
+                  alerts:
+                    - alertId: "{{ foreach.item | split: '|' | first }}"
+                      index: "{{ foreach.item | split: '|' | last }}"
+                on-failure:
+                  continue: true
+              - name: count_attached
+                type: data.set
+                with:
+                  alerts_attached: "{% if steps.attach_alert.error %}{{ variables.alerts_attached }}{% else %}{{ variables.alerts_attached | plus: 1 }}{% endif %}"
+  - # The state is saved before anyone is asked, so it is kept when the request is
+    # declined.
+    name: record_evidence
+    type: cases.addComment
+    with:
+      case_id: "{{ variables.case_id }}"
+      comment: |-
+        **Request to quarantine an endpoint on Cisco ISE**
+        ANC policy requested: `{{ variables.policy_name | replace: '`', '' }}`. Read before any change:
+
+        ~~~json
+        {
+          "mac_address": {{ variables.endpoint_mac | json }},
+          "session": {{ variables.session_state | json }},
+          "session_ip_address": {{ variables.s_ip | json }},
+          "user": {{ variables.s_user | json }},
+          "network_device": {{ variables.s_device | json }},
+          "network_device_ip": {{ variables.s_nas_ip | json }},
+          "port": {{ variables.s_port | json }},
+          "posture": {{ variables.s_posture | json }},
+          "endpoint_policy": {{ variables.s_profile | json }},
+          "authorization_profiles": {{ variables.s_authz | json }}
+        }
+        ~~~
+        {% case variables.anc_state_before %}{% when 'none' %}Quarantine record before any change: none.{% when 'same' %}Quarantine record before any change: already carries `{{ variables.anc_policy_before }}`.{% when 'other' %}Quarantine record before any change: carries another policy, `{{ variables.anc_policy_before | replace: '`', '' }}`.{% else %}**Whether the endpoint already carries an ANC policy could not be fully checked** (a read failed, or ISE has more than {{ consts.max_anc_records }} quarantined endpoints).{% endcase %}
+        {% assign alerts = variables.alert_count | plus: 0 %}{% if alerts > 0 %}Alerts in this run: {{ variables.alert_count }}; attached to the case by this run: {{ variables.alerts_attached }}.{% endif %}{% if variables.case_lookup_failed == 'yes' %}
+
+        Existing cases for the alert could not be checked, so a second case may exist.{% endif %}
+    on-failure:
+      continue: true
+  - name: set_evidence_state
+    type: data.set
+    with:
+      evidence_state: "{% if steps.record_evidence.error or variables.case_id == '' or variables.anc_state_before == 'unknown' %}incomplete{% else %}ok{% endif %}"
+  - name: stop_on_other_policy
+    type: if
+    condition: "${{ variables.anc_state_before == 'other' }}"
+    steps:
+      - name: record_other_policy
+        type: cases.addComment
+        with:
+          case_id: "{{ variables.case_id }}"
+          comment: |-
+            **Workflow result: stopped, another ANC policy is applied**
+            The endpoint already carries `{{ variables.anc_policy_before | replace: '`', '' }}`. An endpoint carries one ANC policy at a time, so this run changed nothing.
+        on-failure:
+          continue: true
+      - name: fail_on_other_policy
+        type: workflow.fail
+        if: "${{ variables.anc_state_before == 'other' }}"
+        with:
+          message: "Endpoint {{ variables.endpoint_mac }} already carries another ANC policy ({{ variables.anc_policy_before | truncate: 100 }}). The workflow does not replace it. Nothing was changed.{% if variables.case_id != '' %} See case {{ variables.case_id }}.{% else %} No case could be created.{% endif %}"
+  - name: already_or_ask
+    type: if
+    condition: "${{ variables.anc_state_before == 'same' }}"
+    steps:
+      - name: set_already
+        type: data.set
+        with:
+          outcome: already_quarantined
+      - name: record_already
+        type: cases.addComment
+        with:
+          case_id: "{{ variables.case_id }}"
+          comment: |-
+            **Workflow result: already_quarantined**
+            Endpoint {{ variables.endpoint_mac }} already carries `{{ variables.policy_name | replace: '`', '' }}`. Nothing was changed. Network access itself was not checked.
+        on-failure:
+          continue: true
+      - name: check_already
+        type: data.set
+        with:
+          evidence_state: "{% if steps.record_already.error %}incomplete{% else %}{{ variables.evidence_state }}{% endif %}"
+    else:
+      - # An unanswered request ends the step with an error; the run goes on only to
+        # record that and fail.
+        name: ask_approval
+        type: waitForApproval
+        timeout: "{{ consts.approval_timeout }}"
+        with:
+          message: |-
+            Quarantine this endpoint on Cisco ISE?
+
+            ~~~json
+            {
+              "mac_address": {{ variables.endpoint_mac | json }},
+              "session": {{ variables.session_state | json }},
+              "session_ip_address": {{ variables.s_ip | json }},
+              "user": {{ variables.s_user | json }},
+              "network_device": {{ variables.s_device | json }},
+              "network_device_ip": {{ variables.s_nas_ip | json }},
+              "port": {{ variables.s_port | json }},
+              "posture": {{ variables.s_posture | json }},
+              "endpoint_policy": {{ variables.s_profile | json }},
+              "authorization_profiles": {{ variables.s_authz | json }}
+            }
+            ~~~
+
+            ANC policy to apply, with its actions as ISE reports them:
+
+            ~~~json
+            { "policy": {{ variables.policy_name | json }}, "actions": {{ variables.policy_effects }} }
+            ~~~
+
+            - {% case variables.anc_state_before %}{% when 'none' %}Quarantine record before any change: none.{% when 'same' %}Quarantine record before any change: already carries `{{ variables.anc_policy_before }}`.{% when 'other' %}Quarantine record before any change: carries another policy, `{{ variables.anc_policy_before | replace: '`', '' }}`.{% else %}**Whether the endpoint already carries an ANC policy could not be fully checked** (a read failed, or ISE has more than {{ consts.max_anc_records }} quarantined endpoints).{% endcase %}
+            - Address given: {{ variables.target }}{% if variables.typed_mac == '' and variables.typed_ip == '' %}, taken from the alert (source.ip, or host.ip when there is no source.ip){% endif %}
+            - Case: {% if variables.case_id == '' %}none, no case could be created{% else %}`{{ variables.case_id | strip_newlines | replace: '`', '' | truncate: 100 }}`{% endif %}
+            - Alerts in this run: {{ variables.alert_count }}{% if variables.session_state != 'found' %}
+            - ISE has no active session for this MAC address. The policy takes effect when the device next connects.{% endif %}{% if variables.evidence_state != 'ok' %}
+            - **The state before the change was not fully read or saved to the case.** If you approve, the policy is applied if the checks after approval pass, and the run ends failed.{% endif %}
+
+            If you approve, the policy, the quarantine record and the session are read again. If something relevant changed (including the session ending, a different network device, device address or port where ISE reports it in both reads, or a session appearing for a device that had none), nothing is changed; otherwise the policy is applied to the MAC address above. The device can lose network access. A policy with a port shutdown or port bounce action also affects anything else connected through the same switch port, and a shut port may stay down until a network administrator re-enables it. Whether access actually changes depends on your ISE authorization rules; the workflow confirms only that ISE records the policy for the endpoint. These checks are best effort: another administrator can still change ISE between the last check and the change. The workflow does not remove the policy.
+            If you decline, or nobody answers within {{ consts.approval_timeout }}, this run changes nothing in Cisco ISE. No further approval follows.
+          approveLabel: "Quarantine endpoint"
+          rejectLabel: "Do not quarantine"
+        on-failure:
+          continue: true
+      - name: act_if_approved
+        type: if
+        condition: "${{ steps.ask_approval.output.response.approved == true }}"
+        steps:
+          - # The approval can wait for hours: read again before the change.
+            name: get_policy_now
+            type: cisco_ise.getAncPolicy
+            connector-id: __install__.cisco-ise-connector
+            with:
+              name: "{{ variables.policy_name }}"
+            on-failure:
+              retry:
+                max-attempts: 2
+                delay: "3s"
+              continue: true
+          - name: compare_policy
+            type: data.set
+            with:
+              policy_now: |-
+                {%- assign effects = steps.get_policy_now.output.ErsAncPolicy.actions | json -%}
+                {%- if steps.get_policy_now.error -%}unreadable
+                {%- elsif steps.get_policy_now.output.ErsAncPolicy.name != variables.policy_name or effects != variables.policy_effects -%}changed
+                {%- else -%}same{%- endif -%}
+          - name: stop_on_policy_change
+            type: if
+            condition: "${{ variables.policy_now != 'same' }}"
+            steps:
+              - name: record_policy_change
+                type: cases.addComment
+                with:
+                  case_id: "{{ variables.case_id }}"
+                  comment: |-
+                    **Workflow result: failed after approval, nothing changed**
+                    The ANC policy could not be read again or no longer matches what was approved ({{ variables.policy_now }}).
+                on-failure:
+                  continue: true
+              - name: fail_on_policy_change
+                type: workflow.fail
+                if: "${{ variables.policy_now != 'same' }}"
+                with:
+                  message: "The request was approved, but the ANC policy could not be read again or no longer matches what was approved ({{ variables.policy_now }}). Nothing was changed. Run the workflow again.{% if steps.record_policy_change.error %} The result could not be written to the case.{% endif %}{% if variables.case_id != '' %} See case {{ variables.case_id }}.{% else %} No case could be created.{% endif %}"
+          - name: recheck_ip_owner
+            type: if
+            condition: "${{ variables.target_kind == 'ip' }}"
+            steps:
+              - name: session_by_ip_now
+                type: cisco_ise.getSession
+                connector-id: __install__.cisco-ise-connector
+                with:
+                  ip: "{{ variables.target }}"
+                on-failure:
+                  retry:
+                    max-attempts: 2
+                    delay: "3s"
+                  continue: true
+              - name: compare_ip_owner
+                type: data.set
+                with:
+                  ip_owner: |-
+                    {%- assign hex = steps.session_by_ip_now.output.session.calling_station_id | default: '' | strip | upcase | remove: ':' | remove: '-' | remove: '.' -%}
+                    {%- assign mine = variables.endpoint_mac | remove: ':' -%}
+                    {%- assign found = steps.session_by_ip_now.output.found -%}
+                    {%- assign status = steps.session_by_ip_now.output.session.acct_status_type | default: '' | strip | downcase -%}
+                    {%- if steps.session_by_ip_now.error -%}unreadable
+                    {%- elsif found == false or status == 'stop' -%}gone
+                    {%- elsif hex == mine -%}same
+                    {%- else -%}moved{%- endif -%}
+              - name: stop_on_moved_address
+                type: if
+                condition: "${{ variables.ip_owner == 'moved' or variables.ip_owner == 'unreadable' }}"
+                steps:
+                  - name: record_moved_address
+                    type: cases.addComment
+                    with:
+                      case_id: "{{ variables.case_id }}"
+                      comment: |-
+                        **Workflow result: failed after approval, nothing changed**
+                        The session of {{ variables.target }} could not be read again or now belongs to another device ({{ variables.ip_owner }}).
+                    on-failure:
+                      continue: true
+                  - name: fail_on_moved_address
+                    type: workflow.fail
+                    if: "${{ variables.ip_owner == 'moved' or variables.ip_owner == 'unreadable' }}"
+                    with:
+                      message: "The request was approved, but the session of {{ variables.target }} could not be read again or now belongs to another device ({{ variables.ip_owner }}). Nothing was changed. Run the workflow again.{% if steps.record_moved_address.error %} The result could not be written to the case.{% endif %}{% if variables.case_id != '' %} See case {{ variables.case_id }}.{% else %} No case could be created.{% endif %}"
+          - # Read the quarantine records again after the approval.
+            name: list_quarantined_now
+            type: cisco_ise.listAncEndpoints
+            connector-id: __install__.cisco-ise-connector
+            with:
+              size: "${{ consts.max_anc_records }}"
+              page: 1
+            on-failure:
+              retry:
+                max-attempts: 2
+                delay: "3s"
+              continue: true
+          - name: prepare_scan_now
+            type: data.set
+            with:
+              anc_ids: |-
+                {%- for r in steps.list_quarantined_now.output.SearchResult.resources -%}
+                {{- r.id -}}{% echo ' ' %}
+                {%- endfor -%}
+              anc_found: ""
+              anc_gaps: |-
+                {%- assign total = steps.list_quarantined_now.output.SearchResult.total | default: -1 | plus: 0 -%}
+                {%- assign listed = steps.list_quarantined_now.output.SearchResult.resources | size | default: 0 -%}
+                {%- if steps.list_quarantined_now.error or total < 0 or total > listed -%}yes{%- else -%}no{%- endif -%}
+          - name: scan_quarantined_now
+            type: foreach
+            foreach: "{{ variables.anc_ids | strip | split: ' ' | json }}"
+            steps:
+              - name: look_up_now
+                type: if
+                condition: "${{ variables.anc_found == '' }}"
+                steps:
+                  - name: get_quarantined_now
+                    type: cisco_ise.getAncEndpoint
+                    connector-id: __install__.cisco-ise-connector
+                    with:
+                      id: "{{ foreach.item }}"
+                    on-failure:
+                      retry:
+                        max-attempts: 2
+                        delay: "3s"
+                      continue: true
+                  - name: match_now
+                    type: data.set
+                    with:
+                      anc_found: |-
+                        {%- assign r = steps.get_quarantined_now.output.ErsAncEndpoint -%}
+                        {%- assign mac = r.macAddress | default: '' | strip | upcase | remove: ':' | remove: '-' | remove: '.' -%}
+                        {%- assign want = variables.endpoint_mac | remove: ':' -%}
+                        {%- if mac == want -%}{{- r.policyName | default: '(unnamed policy)' -}}{%- endif -%}
+                      anc_gaps: |-
+                        {%- assign mac = steps.get_quarantined_now.output.ErsAncEndpoint.macAddress | default: '' | strip | upcase | remove: ':' | remove: '-' | remove: '.' -%}
+                        {%- if steps.get_quarantined_now.error or mac == '' -%}yes{%- else -%}{{- variables.anc_gaps -}}{%- endif -%}
+          - name: classify_now
+            type: data.set
+            with:
+              anc_state_now: |-
+                {%- if variables.anc_found == variables.policy_name -%}same
+                {%- elsif variables.anc_found != '' -%}other
+                {%- elsif variables.anc_gaps == 'yes' -%}unknown
+                {%- else -%}none{%- endif -%}
+              anc_policy_now: "{{ variables.anc_found }}"
+          - name: stop_if_policy_appeared
+            type: if
+            condition: "${{ variables.anc_state_now == 'other' }}"
+            steps:
+              - name: record_other_policy_now
+                type: cases.addComment
+                with:
+                  case_id: "{{ variables.case_id }}"
+                  comment: |-
+                    **Workflow result: failed after approval, nothing changed**
+                    Another ANC policy, `{{ variables.anc_policy_now | replace: '`', '' }}`, was applied to the endpoint while the request was waiting.
+                on-failure:
+                  continue: true
+              - name: fail_on_other_policy_now
+                type: workflow.fail
+                if: "${{ variables.anc_state_now == 'other' }}"
+                with:
+                  message: "The request was approved, but endpoint {{ variables.endpoint_mac }} now carries another ANC policy. Nothing was changed.{% if steps.record_other_policy_now.error %} The result could not be written to the case.{% endif %}{% if variables.case_id != '' %} See case {{ variables.case_id }}.{% else %} No case could be created.{% endif %}"
+          - name: stop_on_unknown_state
+            type: if
+            condition: "${{ variables.anc_state_now == 'unknown' and variables.anc_state_before != 'unknown' }}"
+            steps:
+              - name: record_unknown_state
+                type: cases.addComment
+                with:
+                  case_id: "{{ variables.case_id }}"
+                  comment: |-
+                    **Workflow result: failed after approval, nothing changed**
+                    The quarantine records could not be fully read again.
+                on-failure:
+                  continue: true
+              - name: fail_on_unknown_state_now
+                type: workflow.fail
+                if: "${{ variables.anc_state_now == 'unknown' and variables.anc_state_before != 'unknown' }}"
+                with:
+                  message: "The request was approved, but the quarantine records could not be fully read again. Nothing was changed. Run the workflow again.{% if steps.record_unknown_state.error %} The result could not be written to the case.{% endif %}{% if variables.case_id != '' %} See case {{ variables.case_id }}.{% else %} No case could be created.{% endif %}"
+          - name: apply_unless_present
+            type: if
+            condition: "${{ variables.anc_state_now != 'same' }}"
+            steps:
+              - # Read directly before the change: the approval showed the switch and port,
+                # and a port action hits whatever is there now.
+                name: session_before_apply
+                type: cisco_ise.getSession
+                connector-id: __install__.cisco-ise-connector
+                with:
+                  macAddress: "{{ variables.endpoint_mac }}"
+                on-failure:
+                  retry:
+                    max-attempts: 2
+                    delay: "3s"
+                  continue: true
+              - # The device can get another address while the approval waits, so the list is
+                # checked against the read made directly before the change.
+                name: recheck_protected_ip
+                type: if
+                condition: "${{ variables.protected_has_ip == 'yes' }}"
+                steps:
+                  - name: compare_protected_ip
+                    type: data.set
+                    with:
+                      protected_ip_now: |-
+                        {%- assign s = steps.session_before_apply.output.session -%}
+                        {%- assign status = s.acct_status_type | default: '' | strip | downcase -%}
+                        {%- assign ip = s.framed_ip_address | default: '' | strip -%}
+                        {%- assign p = ip | split: '.' -%}
+                        {%- assign o1 = p[0] | plus: 0 -%}{%- assign o2 = p[1] | plus: 0 -%}{%- assign o3 = p[2] | plus: 0 -%}{%- assign o4 = p[3] | plus: 0 -%}
+                        {%- assign plain = o1 | append: '.' | append: o2 | append: '.' | append: o3 | append: '.' | append: o4 -%}
+                        {%- assign known = 'no' -%}{%- if plain == ip and o1 > 0 and o1 <= 255 and o2 >= 0 and o2 <= 255 and o3 >= 0 and o3 <= 255 and o4 >= 0 and o4 <= 255 -%}{%- assign known = 'yes' -%}{%- endif -%}
+                        {%- assign result = 'clear' -%}
+                        {%- assign items = variables.protected_list | split: ',' -%}
+                        {%- for item in items -%}{%- if item == ip -%}{%- assign result = 'protected' -%}{%- endif -%}{%- endfor -%}
+                        {%- if steps.session_before_apply.error or known == 'no' or status == 'stop' -%}unknown{%- else -%}{{- result -}}{%- endif -%}
+                  - name: stop_on_protected_ip
+                    type: if
+                    condition: "${{ variables.protected_ip_now != 'clear' }}"
+                    steps:
+                      - name: record_protected_ip
+                        type: cases.addComment
+                        with:
+                          case_id: "{{ variables.case_id }}"
+                          comment: |-
+                            **Workflow result: failed after approval, nothing changed**
+                            The protected endpoints list holds IP addresses and the address of endpoint {{ variables.endpoint_mac }} is now on it or cannot be determined ({{ variables.protected_ip_now }}).
+                        on-failure:
+                          continue: true
+                      - name: fail_on_protected_ip_now
+                        type: workflow.fail
+                        if: "${{ variables.protected_ip_now != 'clear' }}"
+                        with:
+                          message: "The request was approved, but the protected_endpoints list holds IP addresses and the IP address of endpoint {{ variables.endpoint_mac }} now {% if variables.protected_ip_now == 'protected' %}is on that list{% else %}cannot be determined. List such devices by MAC address too{% endif %}. Nothing was changed.{% if steps.record_protected_ip.error %} The result could not be written to the case.{% endif %}{% if variables.case_id != '' %} See case {{ variables.case_id }}.{% else %} No case could be created.{% endif %}"
+              - name: compare_session
+                type: data.set
+                with:
+                  port_state: |-
+                    {%- assign s = steps.session_before_apply.output.session -%}
+                    {%- assign found = steps.session_before_apply.output.found -%}
+                    {%- assign device = s.network_device_name | default: '' | strip_newlines | replace: '`', '' | truncate: 200 -%}
+                    {%- assign nas = s.nas_ip_address | default: '' | strip_newlines | replace: '`', '' | truncate: 45 -%}
+                    {%- assign port = s.nas_port_id | default: '' | strip_newlines | replace: '`', '' | truncate: 100 -%}
+                    {%- assign status = s.acct_status_type | default: '' | strip | downcase -%}
+                    {%- assign active = 'no' -%}
+                    {%- if found == true and status != 'stop' -%}{%- assign active = 'yes' -%}{%- endif -%}
+                    {%- assign differs = 'no' -%}
+                    {%- if device != '' and variables.s_device != '' and device != variables.s_device -%}{%- assign differs = 'yes' -%}{%- endif -%}
+                    {%- if nas != '' and variables.s_nas_ip != '' and nas != variables.s_nas_ip -%}{%- assign differs = 'yes' -%}{%- endif -%}
+                    {%- if port != '' and variables.s_port != '' and port != variables.s_port -%}{%- assign differs = 'yes' -%}{%- endif -%}
+                    {%- if steps.session_before_apply.error or found != true and found != false -%}unreadable
+                    {%- elsif variables.session_state == 'none' and active == 'yes' -%}session_appeared
+                    {%- elsif variables.session_state == 'found' and active == 'no' -%}changed
+                    {%- elsif differs == 'yes' -%}changed
+                    {%- else -%}same{%- endif -%}
+              - name: stop_on_changed_port
+                type: if
+                condition: "${{ variables.port_state != 'same' }}"
+                steps:
+                  - name: record_changed_port
+                    type: cases.addComment
+                    with:
+                      case_id: "{{ variables.case_id }}"
+                      comment: |-
+                        **Workflow result: failed after approval, nothing changed**
+                        The session of endpoint {{ variables.endpoint_mac }} no longer matches what was approved: {% case variables.port_state %}{% when 'session_appeared' %}it had no session then and has one now.{% when 'changed' %}the session has ended, or the network device, its address or the port differ.{% else %}it could not be read.{% endcase %}
+                    on-failure:
+                      continue: true
+                  - name: fail_on_changed_port
+                    type: workflow.fail
+                    if: "${{ variables.port_state != 'same' }}"
+                    with:
+                      message: "The request was approved, but the session of endpoint {{ variables.endpoint_mac }} could not be read again or no longer shows an active session on the approved network device and port ({{ variables.port_state }}). Nothing was changed. Run the workflow again.{% if steps.record_changed_port.error %} The result could not be written to the case.{% endif %}{% if variables.case_id != '' %} See case {{ variables.case_id }}.{% else %} No case could be created.{% endif %}"
+              - # Sent once, never retried. The result is read back below.
+                name: apply_quarantine
+                type: cisco_ise.applyAncPolicy
+                connector-id: __install__.cisco-ise-connector
+                with:
+                  macAddress: "{{ variables.endpoint_mac }}"
+                  policyName: "{{ variables.policy_name }}"
+                on-failure:
+                  continue: true
+              - name: set_apply_state
+                type: data.set
+                with:
+                  apply_state: |-
+                    {%- if steps.apply_quarantine.error -%}failed
+                    {%- elsif steps.apply_quarantine.output.alreadyApplied == true -%}already_applied
+                    {%- elsif steps.apply_quarantine.output.applied == true -%}sent
+                    {%- else -%}unclear{%- endif -%}
+              - name: wait_before_verify
+                type: wait
+                with:
+                  duration: "{{ consts.verify_wait }}"
+              - # Read the quarantine records once more to confirm the policy is recorded.
+                name: list_quarantined_after
+                type: cisco_ise.listAncEndpoints
+                connector-id: __install__.cisco-ise-connector
+                with:
+                  size: "${{ consts.max_anc_records }}"
+                  page: 1
+                on-failure:
+                  retry:
+                    max-attempts: 2
+                    delay: "3s"
+                  continue: true
+              - name: prepare_scan_after
+                type: data.set
+                with:
+                  anc_ids: |-
+                    {%- for r in steps.list_quarantined_after.output.SearchResult.resources -%}
+                    {{- r.id -}}{% echo ' ' %}
+                    {%- endfor -%}
+                  anc_found: ""
+                  anc_gaps: |-
+                    {%- assign total = steps.list_quarantined_after.output.SearchResult.total | default: -1 | plus: 0 -%}
+                    {%- assign listed = steps.list_quarantined_after.output.SearchResult.resources | size | default: 0 -%}
+                    {%- if steps.list_quarantined_after.error or total < 0 or total > listed -%}yes{%- else -%}no{%- endif -%}
+              - name: scan_quarantined_after
+                type: foreach
+                foreach: "{{ variables.anc_ids | strip | split: ' ' | json }}"
+                steps:
+                  - name: look_up_after
+                    type: if
+                    condition: "${{ variables.anc_found == '' }}"
+                    steps:
+                      - name: get_quarantined_after
+                        type: cisco_ise.getAncEndpoint
+                        connector-id: __install__.cisco-ise-connector
+                        with:
+                          id: "{{ foreach.item }}"
+                        on-failure:
+                          retry:
+                            max-attempts: 2
+                            delay: "3s"
+                          continue: true
+                      - name: match_after
+                        type: data.set
+                        with:
+                          anc_found: |-
+                            {%- assign r = steps.get_quarantined_after.output.ErsAncEndpoint -%}
+                            {%- assign mac = r.macAddress | default: '' | strip | upcase | remove: ':' | remove: '-' | remove: '.' -%}
+                            {%- assign want = variables.endpoint_mac | remove: ':' -%}
+                            {%- if mac == want -%}{{- r.policyName | default: '(unnamed policy)' -}}{%- endif -%}
+                          anc_gaps: |-
+                            {%- assign mac = steps.get_quarantined_after.output.ErsAncEndpoint.macAddress | default: '' | strip | upcase | remove: ':' | remove: '-' | remove: '.' -%}
+                            {%- if steps.get_quarantined_after.error or mac == '' -%}yes{%- else -%}{{- variables.anc_gaps -}}{%- endif -%}
+              - name: classify_after
+                type: data.set
+                with:
+                  anc_state_after: |-
+                    {%- if variables.anc_found == variables.policy_name -%}same
+                    {%- elsif variables.anc_found != '' -%}other
+                    {%- elsif variables.anc_gaps == 'yes' -%}unknown
+                    {%- else -%}none{%- endif -%}
+              - name: set_outcome
+                type: data.set
+                with:
+                  outcome: |-
+                    {%- if variables.anc_state_after == 'same' and variables.apply_state == 'failed' -%}policy_recorded_apply_error
+                    {%- elsif variables.anc_state_after == 'same' -%}quarantine_policy_recorded
+                    {%- elsif variables.apply_state == 'failed' and variables.anc_state_after == 'none' -%}apply_failed
+                    {%- else -%}requested_not_confirmed{%- endif -%}
+              - name: record_result
+                type: cases.addComment
+                with:
+                  case_id: "{{ variables.case_id }}"
+                  comment: |-
+                    **Workflow result: {{ variables.outcome }}**
+                    Endpoint {{ variables.endpoint_mac }}, ANC policy `{{ variables.policy_name | replace: '`', '' }}`.
+                    Apply request: {{ variables.apply_state }}.{% if variables.apply_state == 'failed' %} Cisco ISE reported: `{{ steps.apply_quarantine.error.message | default: 'no detail' | replace: '`', '' | truncate: 300 }}`.{% endif %}
+                    Quarantine record when read again: {% case variables.anc_state_after %}{% when 'same' %}the policy is recorded for the endpoint. Network access itself was not checked.{% when 'other' %}another policy is recorded.{% when 'unknown' %}could not be checked, the records were not fully read.{% else %}not found.{% endcase %}
+                    {% if variables.outcome == 'policy_recorded_apply_error' %}**The policy is recorded, but Cisco ISE reported an error while applying it. Network access may not have changed: check the device.**{% endif %}
+                on-failure:
+                  continue: true
+              - name: set_result_note
+                type: data.set
+                with:
+                  evidence_state: "{% if steps.record_result.error %}incomplete{% else %}{{ variables.evidence_state }}{% endif %}"
+              - name: fail_if_apply_failed
+                type: workflow.fail
+                if: "${{ variables.outcome == 'apply_failed' }}"
+                with:
+                  message: "Cisco ISE returned an error for the ANC policy and no quarantine record shows it for {{ variables.endpoint_mac }}: {{ steps.apply_quarantine.error.message | default: 'no detail' | truncate: 300 }}.{% if steps.record_result.error %} The result could not be written to the case.{% endif %}{% if variables.case_id != '' %} See case {{ variables.case_id }}.{% else %} No case could be created.{% endif %}"
+              - name: fail_if_recorded_with_error
+                type: workflow.fail
+                if: "${{ variables.outcome == 'policy_recorded_apply_error' }}"
+                with:
+                  message: "Cisco ISE records ANC policy {{ variables.policy_name }} for {{ variables.endpoint_mac }}, but it reported an error while applying it: {{ steps.apply_quarantine.error.message | default: 'no detail' | truncate: 300 }}. Network access may not have changed: check the device. Running the workflow again does not send the policy while the record exists; remove it in Cisco ISE first to try again.{% if steps.record_result.error %} The result could not be written to the case.{% endif %}{% if variables.case_id != '' %} See case {{ variables.case_id }}.{% else %} No case could be created.{% endif %}"
+              - name: fail_if_not_confirmed
+                type: workflow.fail
+                if: "${{ variables.outcome != 'quarantine_policy_recorded' }}"
+                with:
+                  message: "Requested, not confirmed. Apply request: {{ variables.apply_state }}. Check endpoint {{ variables.endpoint_mac }} in Cisco ISE before relying on the quarantine.{% if steps.record_result.error %} The result could not be written to the case.{% endif %}{% if variables.case_id != '' %} See case {{ variables.case_id }}.{% else %} No case could be created.{% endif %}"
+            else:
+              - name: set_quarantined_meanwhile
+                type: data.set
+                with:
+                  outcome: "{% if variables.anc_state_before == 'unknown' %}found_quarantined_after_approval{% else %}quarantined_during_approval{% endif %}"
+              - name: record_quarantined_meanwhile
+                type: cases.addComment
+                with:
+                  case_id: "{{ variables.case_id }}"
+                  comment: |-
+                    **Workflow result: {{ variables.outcome }}**
+                    Endpoint {{ variables.endpoint_mac }} already carries `{{ variables.policy_name | replace: '`', '' }}` when read again after the approval. This run changed nothing.{% if variables.anc_state_before == 'unknown' %} The records were not fully read before the approval, so it may have been applied before or during the wait.{% endif %}
+                on-failure:
+                  continue: true
+              - name: check_quarantined_meanwhile
+                type: data.set
+                with:
+                  evidence_state: "{% if steps.record_quarantined_meanwhile.error %}incomplete{% else %}{{ variables.evidence_state }}{% endif %}"
+        else:
+          - name: set_declined
+            type: data.set
+            with:
+              outcome: "{% if steps.ask_approval.error %}approval_unanswered{% else %}declined{% endif %}"
+          - name: record_declined
+            type: cases.addComment
+            with:
+              case_id: "{{ variables.case_id }}"
+              comment: |-
+                **Workflow result: {{ variables.outcome }}**
+                {% if variables.outcome == 'declined' %}The analyst declined.{% else %}The approval ended without an answer.{% endif %} This run did not quarantine {{ variables.endpoint_mac }}.
+            on-failure:
+              continue: true
+          - name: check_declined
+            type: data.set
+            with:
+              evidence_state: "{% if steps.record_declined.error %}incomplete{% else %}{{ variables.evidence_state }}{% endif %}"
+          - name: fail_if_unanswered
+            type: workflow.fail
+            if: "${{ variables.outcome == 'approval_unanswered' }}"
+            with:
+              message: "The approval ended without an answer (timed out or the step failed). Nothing was changed in Cisco ISE.{% if steps.record_declined.error %} The result could not be written to the case.{% endif %}{% if variables.case_id != '' %} See case {{ variables.case_id }}.{% else %} No case could be created.{% endif %}"
+  - name: fail_if_evidence_incomplete
+    type: workflow.fail
+    if: "${{ variables.evidence_state != 'ok' }}"
+    with:
+      message: "The run finished with result {{ variables.outcome }} for endpoint {{ variables.endpoint_mac }}, but the record of the state is incomplete: a quarantine record read or a case write failed, or not all quarantine records were read (only the first {{ consts.max_anc_records }} are). Check the endpoint in Cisco ISE.{% if variables.case_id != '' %} See case {{ variables.case_id }}.{% else %} No case could be created.{% endif %}"
+  - name: report
+    type: workflow.output
+    with:
+      outcome: "{{ variables.outcome }}"
+      endpoint_mac: "{{ variables.endpoint_mac }}"
+      address_given: "{{ variables.target }}"
+      anc_policy: "{{ variables.policy_name }}"
+      state_before: "{{ variables.anc_state_before }}"
+      apply_request: "{{ variables.apply_state }}"
+      session: "{{ variables.session_state }}"
+      case_id: "{{ variables.case_id }}"
