@@ -1,0 +1,542 @@
+template-metadata:
+  slug: remediate-network-c2-beacon-cutoff-panos
+  version: "1.0.0"
+  availability: ">=9.5.0"
+  name: "Remediate Network - Command and Control Beacon Cut-off (PAN-OS)"
+  description: >-
+    Alert-triggered containment for outbound command-and-control traffic
+    (Cobalt Strike beacon and default team-server certificate, Halfbaked,
+    FIN7 DGA, DNS tunneling, ICMP tunneling, first-seen RMM or MQTT
+    destinations, self-signed TLS to new external hosts). Reads the C2
+    destination IP and domain and the beaconing internal host from the alert,
+    runs a containment gate (private and allowlisted destinations are never
+    blocked, AbuseIPDB whitelist is honored), sweeps network telemetry for
+    every other internal host talking to the same C2, optionally waits for
+    analyst approval, then isolates the beaconing host with Elastic Defend and
+    blocks egress to the C2 IP at your PAN-OS firewall: the workflow registers the C2 IP with a tag on a Palo Alto Networks firewall via the User-ID XML API. A pre-built outbound security policy that denies the matching dynamic address group as destination enforces the block, and the tag expires automatically after the configured TTL.
+    Every action and the sweep result land in a Security case with the C2 IP
+    and domain as observables. The C2 domain is not blocked; sinkhole it in
+    DNS or URL filtering separately.
+  solutions: [security]
+  categories: [response, case-management]
+  install:
+    form:
+      - name: panos-connector
+        label: "PAN-OS HTTP connector"
+        description: >-
+          HTTP connector pointing at the firewall (not Panorama) that owns the
+          dynamic address group, e.g. https://fw.example.com. Authenticate with
+          a custom header X-PAN-KEY set to an API key for a role that is
+          allowed the User-ID API (type=user-id) and nothing else. The
+          firewall's TLS certificate must be trusted by Kibana, or the
+          connector configured to accept it.
+        inputType: connector
+        connectorType: .http
+        required: true
+      - name: abuseipdb-connector
+        label: "AbuseIPDB connector"
+        description: >-
+          Used as a safety signal before blocking the destination: IPs on the
+          AbuseIPDB whitelist (major CDNs, search engines, public resolvers)
+          are skipped, and the abuse confidence score is recorded in the case.
+          A free API key is sufficient (https://www.abuseipdb.com/account/api).
+        inputType: connector
+        connectorType: .abuseipdb
+        required: true
+      - name: isolate-host
+        label: "Isolate the beaconing host with Elastic Defend"
+        description: >-
+          When enabled, the internal host that produced the beacon is
+          network-isolated through Elastic Defend before the egress block is
+          applied. Requires Elastic Defend on the host and the Host Isolation
+          privilege for the user that runs the workflow. Disable to block the
+          C2 only and leave the host online for live investigation.
+        inputType: boolean
+        required: true
+        default: true
+      - name: block-tag
+        label: "Block tag"
+        description: >-
+          Tag registered against the C2 IP on the firewall. Create a dynamic
+          address group whose match criteria is this tag, and a security policy
+          for outbound traffic (placed above your allow rules) that denies
+          traffic going TO that group as its destination. Use a different tag
+          from the inbound source-block workflow: that policy matches the group
+          as source. To lift a C2 block early, install the PAN-OS unblock
+          workflow with this same tag.
+        inputType: text
+        required: true
+        default: elastic-c2-block
+      - name: block-ttl-seconds
+        label: "Block TTL (seconds)"
+        description: >-
+          How long the tag stays registered before the firewall removes it
+          automatically (1 to 2592000). The default of 604800 blocks egress to
+          the C2 for seven days. Set 0 for a persistent registration that an
+          analyst must unregister manually.
+        inputType: number
+        required: true
+        default: 604800
+      - name: allowlist-prefixes
+        label: "Never-block destination prefixes"
+        description: >-
+          Comma-separated IP prefixes that must never be blocked as a C2
+          destination, in addition to private and loopback ranges which are
+          always skipped. Entries are exact IPs or /8, /16, /24 prefixes
+          written with a trailing dot (e.g. "203.0.113., 198.51.100.7, 198."). Put your own public services, SaaS
+          egress gateways, and update mirrors here.
+        inputType: text
+        required: false
+        default: ""
+      - name: require-approval
+        label: "Require analyst approval before containment"
+        description: >-
+          When enabled the workflow pauses for up to 4 hours and waits for an
+          analyst to approve host isolation and the egress block from the
+          workflow execution. Leave disabled for fully automated containment
+          on high-severity C2 rules.
+        inputType: boolean
+        required: true
+        default: false
+
+name: Remediate Network - Command and Control Beacon Cut-off (PAN-OS)
+description: |
+  On alert, read the C2 destination (destination.ip, destination.domain or the
+  DNS / TLS name) and the beaconing internal host (source.ip, host.name,
+  agent.id). Skip private / allowlisted / AbuseIPDB-whitelisted destinations,
+  sweep network telemetry for other internal hosts reaching the same C2,
+  optionally wait for approval, then isolate the host with Elastic Defend and
+  register the C2 IP with the block tag on the PAN-OS firewall (User-ID XML API, with TTL). Record everything in a case. The C2 domain is recorded in the case but
+  not blocked; sinkhole it in DNS or URL filtering separately.
+
+  Attach as a rule action on outbound C2 network rules where the attacker is
+  destination.ip. Run the action once per alert (not summary mode) and set alert
+  suppression on destination.ip so one C2 reaches the workflow per run. If a
+  trigger batch contains alerts for more than one destination.ip, the run fails
+  instead of cutting off only the first C2.
+
+triggers:
+  - type: alert
+  - type: manual
+    inputs:
+      - name: c2_ip
+        type: string
+        description: C2 destination IP (e.g. 203.0.113.42). Used when testing without an alert trigger.
+        required: true
+        default: ""
+      - name: c2_domain
+        type: string
+        description: Optional C2 domain to sinkhole.
+        default: ""
+      - name: victim_ip
+        type: string
+        description: Internal IP of the beaconing host, used to resolve the Elastic Agent and for the sweep.
+        default: ""
+      - name: host_name
+        type: string
+        description: Optional host.name of the beaconing host.
+        default: ""
+      - name: agent_id
+        type: string
+        description: Optional Elastic Agent id of the beaconing host. Resolved by ES|QL when omitted.
+        default: ""
+      - name: rule_name
+        type: string
+        description: Optional rule name, for the case description.
+        default: ""
+
+consts:
+  block_tag: __install__.block-tag
+  block_ttl_seconds: __install__.block-ttl-seconds
+  isolate_host: __install__.isolate-host
+  allowlist_prefixes: "__install__.allowlist-prefixes"
+  require_approval: __install__.require-approval
+  # How far back the agent lookup and the C2 sweep look.
+  lookback: "24 hours"
+
+steps:
+  # Rule actions can deliver several alerts in one trigger event (summary mode,
+  # or suppression that still lets different C2 destinations through). This
+  # workflow reads the first alert, so a batch with more than one distinct
+  # destination.ip would silently leave the other C2 servers unblocked. Fail the
+  # run loudly instead. Alerts that all share one destination.ip describe the
+  # same C2 and are fine. Manual runs have no event.alerts and pass.
+  - name: check_alert_batch
+    type: data.set
+    with:
+      distinct_destinations: "{% assign distinct = 0 %}{% assign seen = '|' %}{% for a in event.alerts %}{% assign key = a.destination.ip | prepend: '|' | append: '|' %}{% unless seen contains key %}{% assign seen = seen | append: a.destination.ip | append: '|' %}{% assign distinct = distinct | plus: 1 %}{% endunless %}{% endfor %}{{ distinct }}"
+      is_multi_destination: "{% assign distinct = 0 %}{% assign seen = '|' %}{% for a in event.alerts %}{% assign key = a.destination.ip | prepend: '|' | append: '|' %}{% unless seen contains key %}{% assign seen = seen | append: a.destination.ip | append: '|' %}{% assign distinct = distinct | plus: 1 %}{% endunless %}{% endfor %}{% if distinct > 1 %}true{% else %}false{% endif %}"
+
+  - name: reject_multi_destination_batch
+    type: if
+    condition: 'steps.check_alert_batch.output.is_multi_destination: "true"'
+    steps:
+      - name: fail_multi_destination_batch
+        type: workflow.fail
+        with:
+          message: "Trigger batch contains {{ steps.check_alert_batch.output.distinct_destinations }} distinct destination.ip values; this workflow cuts off one C2 per run and would leave the others unblocked. Set the rule action to run once per alert (not summary mode) and suppress alerts on destination.ip."
+
+  # The TTL is an install-time setting. Accept 0 (persistent) or a whole number
+  # of seconds from 1 to 2592000: digits only, so a negative, fractional,
+  # non-numeric or too-large value must not silently become a block that never
+  # expires. Fail before any case is opened or the firewall is called.
+  - name: validate_ttl
+    type: data.set
+    with:
+      ttl_valid: "{% assign raw = consts.block_ttl_seconds | append: '' %}{% assign nondigits = raw | remove: '0' | remove: '1' | remove: '2' | remove: '3' | remove: '4' | remove: '5' | remove: '6' | remove: '7' | remove: '8' | remove: '9' %}{% assign t = raw | plus: 0 %}{% if raw != '' and nondigits == '' and t <= 2592000 %}true{% else %}false{% endif %}"
+
+  - name: reject_invalid_ttl
+    type: if
+    condition: 'steps.validate_ttl.output.ttl_valid: "false"'
+    steps:
+      - name: fail_invalid_ttl
+        type: workflow.fail
+        with:
+          message: "Block TTL '{{ consts.block_ttl_seconds }}' is invalid. Use 0 for a persistent block, or a whole number of seconds from 1 to 2592000."
+
+  # Reads from the triggering alert; the manual-run inputs backfill when there
+  # is no alert. For C2 rules the attacker is destination.ip and the victim is
+  # source.ip. The domain comes from whichever field the data source populated.
+  - name: set_alert_context
+    type: data.set
+    with:
+      c2_ip: "{% if event.alerts[0].destination.ip != '' and event.alerts[0].destination.ip != null %}{{ event.alerts[0].destination.ip }}{% else %}{{ inputs.c2_ip }}{% endif %}"
+      c2_port: "{{ event.alerts[0].destination.port }}"
+      c2_domain: "{% if event.alerts[0].destination.domain != '' and event.alerts[0].destination.domain != null %}{{ event.alerts[0].destination.domain }}{% elsif event.alerts[0].dns.question.name != '' and event.alerts[0].dns.question.name != null %}{{ event.alerts[0].dns.question.name }}{% elsif event.alerts[0].tls.client.server_name != '' and event.alerts[0].tls.client.server_name != null %}{{ event.alerts[0].tls.client.server_name }}{% elsif event.alerts[0].url.domain != '' and event.alerts[0].url.domain != null %}{{ event.alerts[0].url.domain }}{% else %}{{ inputs.c2_domain }}{% endif %}"
+      victim_ip: "{% if event.alerts[0].source.ip != '' and event.alerts[0].source.ip != null %}{{ event.alerts[0].source.ip }}{% else %}{{ inputs.victim_ip }}{% endif %}"
+      host_name: "{% if event.alerts[0].host.name != '' and event.alerts[0].host.name != null %}{{ event.alerts[0].host.name }}{% else %}{{ inputs.host_name }}{% endif %}"
+      agent_id: "{% if event.alerts[0].agent.id != '' and event.alerts[0].agent.id != null %}{{ event.alerts[0].agent.id }}{% elsif event.alerts[0].elastic.agent.id != '' and event.alerts[0].elastic.agent.id != null %}{{ event.alerts[0].elastic.agent.id }}{% else %}{{ inputs.agent_id }}{% endif %}"
+      alert_id: "{% if event.alerts[0]._id != '' and event.alerts[0]._id != null %}{{ event.alerts[0]._id }}{% else %}manual{% endif %}"
+      rule_name: "{% if event.alerts[0].kibana.alert.rule.name != '' and event.alerts[0].kibana.alert.rule.name != null %}{{ event.alerts[0].kibana.alert.rule.name }}{% elsif inputs.rule_name != '' and inputs.rule_name != null %}{{ inputs.rule_name }}{% else %}manual{% endif %}"
+      rule_id: "{{ event.alerts[0].kibana.alert.rule.rule_id }}"
+      severity: "{{ event.alerts[0].kibana.alert.severity }}"
+
+  - name: log_alert_context
+    type: console
+    with:
+      message: "C2 cut-off — rule {{ steps.set_alert_context.output.rule_name }}, victim {{ steps.set_alert_context.output.victim_ip }} ({{ steps.set_alert_context.output.host_name }}) -> C2 {{ steps.set_alert_context.output.c2_ip }}:{{ steps.set_alert_context.output.c2_port }} {{ steps.set_alert_context.output.c2_domain }}, alert {{ steps.set_alert_context.output.alert_id }}."
+
+  - name: validate_c2_ip
+    type: if
+    condition: 'steps.set_alert_context.output.c2_ip: ""'
+    steps:
+      - name: log_skip_empty_ip
+        type: console
+        with:
+          message: "Skipping C2 cut-off — destination.ip is missing from the alert."
+    else:
+      # Containment gate, part 1: never block a private, loopback, link-local,
+      # CGNAT, or operator-allowlisted destination (exact IP, or a /8, /16, /24
+      # prefix written with a trailing dot). A C2 rule can fire on an internal
+      # relay; that is a host problem, not an egress one. The value is also
+      # interpolated into ES|QL strings and a firewall API call below, so
+      # anything that is not a single plain IPv4 or IPv6 address is skipped here,
+      # before it can reach either.
+      - name: classify_ip
+        type: data.set
+        with:
+          is_private: "{% assign ip = steps.set_alert_context.output.c2_ip | downcase %}{% assign octets = ip | split: '.' %}{% assign p = false %}{% if octets.size == 4 %}{% assign o1 = octets[0] | plus: 0 %}{% assign o2 = octets[1] | plus: 0 %}{% if o1 == 0 or o1 == 10 or o1 == 127 %}{% assign p = true %}{% elsif o1 == 192 and o2 == 168 %}{% assign p = true %}{% elsif o1 == 172 and o2 >= 16 and o2 <= 31 %}{% assign p = true %}{% elsif o1 == 169 and o2 == 254 %}{% assign p = true %}{% elsif o1 == 100 and o2 >= 64 and o2 <= 127 %}{% assign p = true %}{% endif %}{% else %}{% assign pre4 = ip | slice: 0, 4 %}{% assign pre2 = ip | slice: 0, 2 %}{% if ip == '::1' or ip == '::' or pre4 == 'fe80' or pre2 == 'fc' or pre2 == 'fd' %}{% assign p = true %}{% endif %}{% endif %}{{ p }}"
+          is_valid_ip: "{% assign ip = steps.set_alert_context.output.c2_ip | downcase %}{% assign octets = ip | split: '.' %}{% assign v4rest = ip | remove: '.' | remove: '0' | remove: '1' | remove: '2' | remove: '3' | remove: '4' | remove: '5' | remove: '6' | remove: '7' | remove: '8' | remove: '9' %}{% assign v6rest = ip | remove: ':' | remove: '.' | remove: '0' | remove: '1' | remove: '2' | remove: '3' | remove: '4' | remove: '5' | remove: '6' | remove: '7' | remove: '8' | remove: '9' | remove: 'a' | remove: 'b' | remove: 'c' | remove: 'd' | remove: 'e' | remove: 'f' %}{% assign ok = false %}{% if octets.size == 4 and v4rest == '' %}{% assign ok = true %}{% for o in octets %}{% assign n = o | plus: 0 %}{% if o == '' or n > 255 %}{% assign ok = false %}{% endif %}{% endfor %}{% elsif ip contains ':' and v6rest == '' and ip.size <= 45 %}{% assign ok = true %}{% endif %}{{ ok }}"
+          is_allowlisted: "{% assign ip = steps.set_alert_context.output.c2_ip %}{% assign entries = consts.allowlist_prefixes | remove: ' ' | split: ',' %}{% assign octets = ip | split: '.' %}{% assign p8 = octets[0] | append: '.' %}{% assign p16 = p8 | append: octets[1] | append: '.' %}{% assign p24 = p16 | append: octets[2] | append: '.' %}{% if entries contains ip or entries contains p24 or entries contains p16 or entries contains p8 %}true{% else %}false{% endif %}"
+
+      - name: gate_private_or_allowlisted
+        type: if
+        condition: 'steps.classify_ip.output.is_valid_ip: "false" or steps.classify_ip.output.is_private: "true" or steps.classify_ip.output.is_allowlisted: "true"'
+        steps:
+          - name: log_skip_protected_ip
+            type: console
+            with:
+              message: "Skipping C2 cut-off — '{{ steps.set_alert_context.output.c2_ip | truncate: 64 }}' is not a valid single IPv4 or IPv6 address (valid: {{ steps.classify_ip.output.is_valid_ip }}), is private/reserved ({{ steps.classify_ip.output.is_private }}), or is allowlisted ({{ steps.classify_ip.output.is_allowlisted }})."
+        else:
+          # Containment gate, part 2: external reputation. Fails open, but a
+          # whitelisted destination (CDN, cloud front door) is never blocked:
+          # beacons hiding behind shared infrastructure need a domain-level
+          # response, not an IP block.
+          - name: check_reputation
+            type: abuseipdb.checkIp
+            connector-id: __install__.abuseipdb-connector
+            with:
+              ipAddress: "{{ steps.set_alert_context.output.c2_ip }}"
+              maxAgeInDays: 90
+            on-failure:
+              retry:
+                max-attempts: 2
+                delay: 3s
+              continue: true
+
+          # Resolve the Elastic Agent on the beaconing host when the alert
+          # (network_traffic / firewall sources) does not carry agent.id.
+          - name: resolve_agent_id
+            type: elasticsearch.esql.query
+            with:
+              query: |
+                FROM logs-endpoint.events.network-*
+                | WHERE @timestamp > NOW() - {{ consts.lookback }}
+                  AND (
+                    source.ip == "{{ steps.set_alert_context.output.victim_ip | escape }}"
+                    {% if steps.set_alert_context.output.host_name != '' and steps.set_alert_context.output.host_name != null %}
+                    OR host.name == "{{ steps.set_alert_context.output.host_name | escape }}"
+                    {% endif %}
+                  )
+                | STATS last_seen = MAX(@timestamp) BY agent.id, host.name
+                | SORT last_seen DESC
+                | LIMIT 1
+            on-failure:
+              continue: true
+
+          # Blast radius: every other internal host that reached the same C2 in
+          # the lookback window, across endpoint, Packetbeat, and firewall data.
+          - name: sweep_other_hosts
+            type: elasticsearch.esql.query
+            with:
+              query: |
+                FROM logs-*, packetbeat-*
+                | WHERE @timestamp > NOW() - {{ consts.lookback }}
+                  AND destination.ip == "{{ steps.set_alert_context.output.c2_ip }}"
+                  AND source.ip IS NOT NULL
+                | STATS connections = COUNT(*), last_seen = MAX(@timestamp) BY source.ip
+                | SORT connections DESC
+                | LIMIT 50
+            on-failure:
+              continue: true
+
+          - name: summarize_gate
+            type: data.set
+            with:
+              is_whitelisted: "{% if steps.check_reputation.output.data.isWhitelisted == true %}true{% else %}false{% endif %}"
+              abuse_score: "{% if steps.check_reputation.output.data.abuseConfidenceScore != null %}{{ steps.check_reputation.output.data.abuseConfidenceScore }}{% else %}unknown{% endif %}"
+              abuse_reports: "{% if steps.check_reputation.output.data.totalReports != null %}{{ steps.check_reputation.output.data.totalReports }}{% else %}unknown{% endif %}"
+              country: "{{ steps.check_reputation.output.data.countryCode }}"
+              isp: "{{ steps.check_reputation.output.data.isp }}"
+              agent_id: "{% if steps.set_alert_context.output.agent_id != '' and steps.set_alert_context.output.agent_id != null %}{{ steps.set_alert_context.output.agent_id }}{% elsif steps.resolve_agent_id.output.values.size > 0 %}{{ steps.resolve_agent_id.output.values[0][1] }}{% endif %}"
+              resolved_host: "{% if steps.resolve_agent_id.output.values.size > 0 %}{{ steps.resolve_agent_id.output.values[0][2] }}{% else %}{{ steps.set_alert_context.output.host_name }}{% endif %}"
+              has_agent: "{% if steps.set_alert_context.output.agent_id != '' and steps.set_alert_context.output.agent_id != null %}true{% elsif steps.resolve_agent_id.output.values.size > 0 %}true{% else %}false{% endif %}"
+              has_domain: "{% if steps.set_alert_context.output.c2_domain != '' and steps.set_alert_context.output.c2_domain != null %}true{% else %}false{% endif %}"
+              other_host_count: "{% if steps.sweep_other_hosts.output.values.size > 0 %}{{ steps.sweep_other_hosts.output.values.size }}{% else %}0{% endif %}"
+              other_hosts: "{{ steps.sweep_other_hosts.output.values | json }}"
+
+          - name: gate_whitelisted
+            type: if
+            condition: 'steps.summarize_gate.output.is_whitelisted: "true"'
+            steps:
+              - name: log_skip_whitelisted
+                type: console
+                with:
+                  message: "Skipping C2 cut-off — {{ steps.set_alert_context.output.c2_ip }} is on the AbuseIPDB whitelist ({{ steps.summarize_gate.output.isp }}); block the domain {{ steps.set_alert_context.output.c2_domain }} manually instead."
+            else:
+              # Reuse an open C2 case for this destination when one exists so
+              # every beaconing host for the same C2 lands in one place.
+              - name: find_existing_case
+                type: cases.findCases
+                with:
+                  searchFields: ["title"]
+                  search: "{{ steps.set_alert_context.output.c2_ip }}"
+                  tags: ["c2-containment"]
+                  status: open
+                on-failure:
+                  continue: true
+
+              - name: decide_case
+                type: data.set
+                with:
+                  has_case: "{% if steps.find_existing_case.output.total > 0 %}true{% else %}false{% endif %}"
+                  existing_case_id: "{% if steps.find_existing_case.output.total > 0 %}{{ steps.find_existing_case.output.cases[0].id }}{% endif %}"
+
+              - name: create_case_if_missing
+                type: if
+                condition: 'steps.decide_case.output.has_case: "false"'
+                steps:
+                  - name: create_case
+                    type: cases.createCase
+                    with:
+                      title: "C2 containment: {{ steps.set_alert_context.output.c2_ip }}"
+                      description: |
+                        Outbound command-and-control traffic to {{ steps.set_alert_context.output.c2_ip }}:{{ steps.set_alert_context.output.c2_port }} {{ steps.set_alert_context.output.c2_domain }}.
+
+                        Trigger:
+                        - Rule: {{ steps.set_alert_context.output.rule_name }} ({{ steps.set_alert_context.output.rule_id }}), severity {{ steps.set_alert_context.output.severity }}
+                        - Beaconing host: {{ steps.set_alert_context.output.victim_ip }} {{ steps.summarize_gate.output.resolved_host }} (agent {{ steps.summarize_gate.output.agent_id }})
+                        - Alert: {{ steps.set_alert_context.output.alert_id }}
+
+                        Reputation (AbuseIPDB): score {{ steps.summarize_gate.output.abuse_score }}%, {{ steps.summarize_gate.output.abuse_reports }} reports, {{ steps.summarize_gate.output.country }} / {{ steps.summarize_gate.output.isp }}
+                        Sweep (last {{ consts.lookback }}): {{ steps.summarize_gate.output.other_host_count }} internal source(s) reached this C2 (rows are [connections, last_seen, source.ip]): {{ steps.summarize_gate.output.other_hosts }}
+
+                        Planned actions: Elastic Defend host isolation ({{ consts.isolate_host }}), then PAN-OS User-ID tag "{{ consts.block_tag }}" on the C2 IP for {{ consts.block_ttl_seconds }}s (a security policy that denies the matching dynamic address group as destination enforces it). The C2 domain, if any, is not blocked by this workflow.
+                      tags: ["c2-containment", "command-and-control", "panos"]
+                      owner: "securitySolution"
+                      severity: "critical"
+                      settings:
+                        syncAlerts: true
+                        extractObservables: true
+
+                  - name: add_observables
+                    type: cases.addObservables
+                    with:
+                      case_id: "{{ steps.create_case.output.case.id }}"
+                      observables:
+                        - typeKey: "{% if steps.set_alert_context.output.c2_ip contains ':' %}observable-type-ipv6{% else %}observable-type-ipv4{% endif %}"
+                          value: "{{ steps.set_alert_context.output.c2_ip }}"
+                          description: "C2 destination IP (egress blocked at the PAN-OS firewall)"
+                    on-failure:
+                      continue: true
+
+                  - name: add_domain_observable
+                    type: if
+                    condition: 'steps.summarize_gate.output.has_domain: "true"'
+                    steps:
+                      - name: add_domain
+                        type: cases.addObservables
+                        with:
+                          case_id: "{{ steps.create_case.output.case.id }}"
+                          observables:
+                            - typeKey: "observable-type-domain"
+                              value: "{{ steps.set_alert_context.output.c2_domain }}"
+                              description: "C2 domain (not blocked by this workflow: add it to DNS or URL filtering manually)"
+                        on-failure:
+                          continue: true
+
+              - name: resolve_case_id
+                type: data.set
+                with:
+                  case_id: "{% if steps.decide_case.output.has_case == 'true' %}{{ steps.decide_case.output.existing_case_id }}{% else %}{{ steps.create_case.output.case.id }}{% endif %}"
+
+              # Optional human gate. Rejecting stops the run; the case keeps the
+              # evidence and the sweep result gathered so far.
+              - name: approval_required
+                type: if
+                condition: 'consts.require_approval: true'
+                steps:
+                  - name: approve_containment
+                    type: waitForApproval
+                    timeout: 4h
+                    with:
+                      message: |
+                        Contain C2 {{ steps.set_alert_context.output.c2_ip }} {{ steps.set_alert_context.output.c2_domain }}?
+                        Rule: {{ steps.set_alert_context.output.rule_name }}. Beaconing host {{ steps.set_alert_context.output.victim_ip }} {{ steps.summarize_gate.output.resolved_host }}.
+                        {{ steps.summarize_gate.output.other_host_count }} internal source(s) reached this C2 in the last {{ consts.lookback }}.
+                        Approving will isolate the host ({{ consts.isolate_host }}) and block egress to the C2 at the PAN-OS firewall.
+                      approveLabel: "Isolate and block"
+                      rejectLabel: "Hold"
+
+              # Enforcement gate. Runs when approval is not required, or when an
+              # analyst approved. waitForApproval finishes normally with
+              # response.approved false when the analyst clicks "Hold", so that
+              # value must be checked here or a held C2 is contained anyway.
+              - name: gate_enforcement
+                type: if
+                condition: 'consts.require_approval: false or steps.approve_containment.output.response.approved: true'
+                steps:
+                  # Step 1 of 2: isolate the beaconing host so the implant cannot
+                  # fail over to a secondary C2 while the perimeter catches up.
+                  - name: isolation_enabled
+                    type: if
+                    condition: 'consts.isolate_host: true and steps.summarize_gate.output.has_agent: "true"'
+                    steps:
+                      - name: isolate_host
+                        type: kibana.request
+                        with:
+                          method: POST
+                          path: "/api/endpoint/action/isolate"
+                          headers:
+                            kbn-xsrf: "true"
+                          body:
+                            endpoint_ids:
+                              - "{{ steps.summarize_gate.output.agent_id }}"
+                            comment: "Workflow C2 cut-off — {{ steps.set_alert_context.output.rule_name }} — beacon to {{ steps.set_alert_context.output.c2_ip }} {{ steps.set_alert_context.output.c2_domain }} (case {{ steps.resolve_case_id.output.case_id }})."
+                        on-failure:
+                          continue: true
+
+                      - name: log_isolation
+                        type: console
+                        with:
+                          message: "{% if steps.isolate_host.error %}Host isolation FAILED for agent {{ steps.summarize_gate.output.agent_id }}: {{ steps.isolate_host.error }}{% else %}Isolation submitted for {{ steps.summarize_gate.output.resolved_host }} (agent {{ steps.summarize_gate.output.agent_id }}).{% endif %}"
+                    else:
+                      - name: log_no_isolation
+                        type: console
+                        with:
+                          message: "{% if consts.isolate_host == true %}No Elastic Agent found for {{ steps.set_alert_context.output.victim_ip }} / {{ steps.set_alert_context.output.host_name }} in the last {{ consts.lookback }} — host not isolated. Provide agent_id when running manually.{% else %}Host isolation disabled (set isolate_host: true in consts to enable).{% endif %}"
+
+
+                  # Step 2 of 2: egress block. User-ID XML API register call (type
+                  # and cmd travel as URL-encoded query parameters). The firewall
+                  # adds the C2 IP to every dynamic address group whose criteria
+                  # match the tag, and the deny policy that uses that group as its
+                  # DESTINATION takes effect without a commit. timeout (seconds)
+                  # auto-unregisters the mapping.
+                  - name: register_block_tag
+                    type: http
+                    connector-id: __install__.panos-connector
+                    with:
+                      path: "/api/"
+                      method: POST
+                      query:
+                        type: user-id
+                        cmd: '<uid-message><type>update</type><payload><register><entry ip="{{ steps.set_alert_context.output.c2_ip | escape }}" persistent="1"><tag><member{% if consts.block_ttl_seconds != 0 %} timeout="{{ consts.block_ttl_seconds }}"{% endif %}>{{ consts.block_tag }}</member></tag></entry></register></payload></uid-message>'
+                    on-failure:
+                      retry:
+                        max-attempts: 2
+                        delay: 5s
+                      continue: true
+
+                  # PAN-OS answers with application/xml, which the http step returns as
+                  # base64, so decode before reading the status.
+                  - name: evaluate_result
+                    type: data.set
+                    with:
+                      block_ok: "{% if steps.register_block_tag.error %}false{% else %}{% assign body = steps.register_block_tag.output.data | base64_decode %}{% if body contains 'status=\"success\"' %}true{% else %}false{% endif %}{% endif %}"
+                      block_detail: "{% if steps.register_block_tag.error %}{{ steps.register_block_tag.error.message }}{% else %}{{ steps.register_block_tag.output.data | base64_decode }}{% endif %}"
+
+                  - name: log_block_result
+                    type: console
+                    with:
+                      message: "{% if steps.evaluate_result.output.block_ok == 'true' %}Registered C2 {{ steps.set_alert_context.output.c2_ip }} with tag {{ consts.block_tag }} on PAN-OS (TTL {{ consts.block_ttl_seconds }}s).{% else %}PAN-OS registration FAILED for C2 {{ steps.set_alert_context.output.c2_ip }}: {{ steps.evaluate_result.output.block_detail }}{% endif %}"
+
+                  - name: record_outcome
+                    type: cases.addComment
+                    with:
+                      case_id: "{{ steps.resolve_case_id.output.case_id }}"
+                      comment: |
+                        C2 cut-off for {{ steps.set_alert_context.output.c2_ip }} {{ steps.set_alert_context.output.c2_domain }}:
+                        - Host isolation: {% if consts.isolate_host != true %}disabled{% elsif steps.summarize_gate.output.agent_id == '' %}skipped (no agent found){% elsif steps.isolate_host.error %}FAILED — {{ steps.isolate_host.error }}{% else %}submitted for {{ steps.summarize_gate.output.resolved_host }} (agent {{ steps.summarize_gate.output.agent_id }}){% endif %}
+                        - Egress block: {% if steps.evaluate_result.output.block_ok == 'true' %}APPLIED{% else %}FAILED{% endif %} — PAN-OS User-ID register, tag "{{ consts.block_tag }}", TTL {{ consts.block_ttl_seconds }}s ({{ steps.evaluate_result.output.block_detail }})
+                        {% if steps.set_alert_context.output.c2_domain != '' %}- C2 domain {{ steps.set_alert_context.output.c2_domain }} is NOT handled by this workflow: sinkhole or block it in DNS / URL filtering manually.{% endif %}
+                        - Trigger: {{ steps.set_alert_context.output.rule_name }}, alert {{ steps.set_alert_context.output.alert_id }}
+                        - Other internal sources that reached this C2 (last {{ consts.lookback }}): {{ steps.summarize_gate.output.other_host_count }} — rows are [connections, last_seen, source.ip]: {{ steps.summarize_gate.output.other_hosts }}
+
+                        Analyst follow-up: triage every swept host for the same implant; release isolation only after the implant is removed.
+                        To lift the egress block early, unregister the tag:
+                        <uid-message><type>update</type><payload><unregister><entry ip="{{ steps.set_alert_context.output.c2_ip | escape }}"><tag><member>{{ consts.block_tag }}</member></tag></entry></unregister></payload></uid-message>
+                    on-failure:
+                      continue: true
+
+                  # Record first (above), then fail the run so execution-status
+                  # monitoring does not treat an unapplied block as a success.
+                  - name: fail_if_block_failed
+                    type: if
+                    condition: 'steps.evaluate_result.output.block_ok: "false"'
+                    steps:
+                      - name: fail_block_not_applied
+                        type: workflow.fail
+                        with:
+                          message: "PAN-OS egress block NOT applied for C2 {{ steps.set_alert_context.output.c2_ip }}: {{ steps.evaluate_result.output.block_detail }}"
+                else:
+                  - name: log_containment_held
+                    type: console
+                    with:
+                      message: "C2 cut-off NOT applied for {{ steps.set_alert_context.output.c2_ip }}: the analyst held the approval request ({{ steps.approve_containment.output.respondedBy }})."
+
+                  - name: record_hold
+                    type: cases.addComment
+                    with:
+                      case_id: "{{ steps.resolve_case_id.output.case_id }}"
+                      comment: |
+                        C2 cut-off NOT applied for {{ steps.set_alert_context.output.c2_ip }} {{ steps.set_alert_context.output.c2_domain }}: held by {{ steps.approve_containment.output.respondedBy }}.
+                        - Notes: {{ steps.approve_containment.output.response.notes | default: '(none)' }}
+                        - Trigger: {{ steps.set_alert_context.output.rule_name }}, alert {{ steps.set_alert_context.output.alert_id }}
+                    on-failure:
+                      continue: true
+
+  - name: log_summary
+    type: console
+    with:
+      message: "C2 cut-off workflow finished for {{ steps.set_alert_context.output.c2_ip }}. Check the c2-containment case, Security → Endpoints → Response actions history, and the firewall's registered-ip table (show object registered-ip all)."
