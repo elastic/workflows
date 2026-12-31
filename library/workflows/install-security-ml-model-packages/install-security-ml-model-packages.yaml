@@ -1,0 +1,1114 @@
+template-metadata:
+  slug: install-security-ml-model-packages
+  version: "1.0.0"
+  availability: ">=9.6.0"
+  name: "Install Security ML Model Packages"
+  description: >-
+    Install one supervised security machine learning package and the assets
+    it needs to score events. A run takes one package name, dga, problemchild,
+    or security_ai. It installs that Fleet package when it is not already
+    installed, confirms each trained model from the package is present, and appends the package
+    ingest pipeline to the source data stream without removing processors that
+    are already there. It adds the package field to the custom component
+    template when that field is missing, reports whether the source data stream
+    has documents, starts the package anomaly jobs, and enables the prebuilt
+    detection rules for that package. A data stream with no documents is
+    reported and does not fail the run. Elastic Defend, AWS Bedrock, or OpenAI
+    still has to be collecting the source events before the jobs can score them.
+  solutions: [security]
+  categories: [integration]
+
+name: Install Security ML Model Packages
+description: >-
+  Install one of dga, problemchild, or security_ai. Confirms its trained models,
+  appends its ingest pipeline, starts its anomaly jobs, and enables its
+  detection rules. One package name per run.
+enabled: true
+tags:
+  - security
+  - ml
+consts:
+  dga_field:
+    type: object
+    properties:
+      malicious_prediction:
+        type: long
+      malicious_probability:
+        type: float
+  problemchild_field:
+    type: object
+    properties:
+      prediction:
+        type: long
+      prediction_probability:
+        type: float
+
+  security_ai_field:
+    type: object
+    properties:
+      encoding:
+        type: object
+        synthetic_source_keep: all
+        properties:
+          input_messages:
+            type: object
+            properties:
+              strings:
+                type: keyword
+              probabilities:
+                type: float
+              decoded:
+                type: keyword
+          output_messages:
+            type: object
+            properties:
+              strings:
+                type: keyword
+              probabilities:
+                type: float
+              decoded:
+                type: keyword
+          model_version:
+            type: keyword
+      hash_string:
+        type: object
+        synthetic_source_keep: all
+        properties:
+          input_messages:
+            type: object
+            properties:
+              strings:
+                type: keyword
+              probabilities:
+                type: float
+          output_messages:
+            type: object
+            properties:
+              strings:
+                type: keyword
+              probabilities:
+                type: float
+          model_version:
+            type: keyword
+      word_obfuscation:
+        type: object
+        synthetic_source_keep: all
+        properties:
+          input_messages:
+            type: object
+            properties:
+              strings:
+                type: keyword
+              probabilities:
+                type: float
+              contexts:
+                type: keyword
+          output_messages:
+            type: object
+            properties:
+              strings:
+                type: keyword
+              probabilities:
+                type: float
+              contexts:
+                type: keyword
+          model_version:
+            type: keyword
+      instruction_override:
+        type: object
+        properties:
+          model_version:
+            type: keyword
+          input_messages:
+            type: object
+            properties:
+              probability:
+                type: double
+              prediction:
+                type: keyword
+              top_snippet:
+                type: object
+                properties:
+                  text:
+                    type: keyword
+                  probability:
+                    type: float
+                  kind:
+                    type: keyword
+                  candidates_scored:
+                    type: integer
+      refusal:
+        type: object
+        properties:
+          model_version:
+            type: keyword
+          output_messages:
+            type: object
+            properties:
+              blob_probability:
+                type: float
+              probability:
+                type: float
+              is_refusal:
+                type: boolean
+              safeguards_flag_sentence:
+                type: keyword
+              top_snippet:
+                type: object
+                properties:
+                  text:
+                    type: keyword
+                  probability:
+                    type: float
+                  kind:
+                    type: keyword
+                  candidates_scored:
+                    type: integer
+
+settings:
+  timeout: 30m
+  concurrency:
+    # One install of a given package at a time. A different package can run.
+    key: "{{ workflow.id }}-{{ inputs.package | default: 'none' | strip | downcase }}"
+    strategy: queue
+    max: 1
+triggers:
+  - type: manual
+    inputs:
+      - name: package
+        type: string
+        description: "One package per run: dga, problemchild, or security_ai."
+        required: true
+steps:
+  # One name only. A comma, space, or other separator is rejected and is not split.
+  - name: resolve_package
+    type: data.set
+    with:
+      package: >-
+        {%- assign name = inputs.package | default: "" | strip | downcase -%}
+        {{ name }}
+      valid: >-
+        {%- assign raw = inputs.package | default: "" -%}
+        {%- assign name = raw | strip | downcase -%}
+        {%- if name == "" -%}no
+        {%- elsif raw contains "," or raw contains ";" or raw contains "|" or name contains " " -%}no
+        {%- elsif name == "dga" or name == "problemchild" or name == "security_ai" -%}yes
+        {%- else -%}no
+        {%- endif -%}
+      reason: >-
+        {%- assign raw = inputs.package | default: "" -%}
+        {%- assign name = raw | strip | downcase -%}
+        {%- if name == "" -%}Package name is empty. Enter one of dga, problemchild, or security_ai.
+        {%- elsif raw contains "," or raw contains ";" or raw contains "|" or name contains " " -%}Enter one package name. A list is not installed.
+        {%- elsif name == "dga" or name == "problemchild" or name == "security_ai" -%}ok
+        {%- else -%}{{ name }} is not a supported package. Enter dga, problemchild, or security_ai.
+        {%- endif -%}
+
+  - name: fail_invalid_package
+    type: workflow.fail
+    if: 'steps.resolve_package.output.valid: "no"'
+    with:
+      message: "{{ steps.resolve_package.output.reason }}"
+
+  - name: get_fleet_package
+    type: kibana.request
+    if: 'steps.resolve_package.output.valid: "yes"'
+    on-failure:
+      continue: true
+    with:
+      method: GET
+      path: "/api/fleet/epm/packages/{{ steps.resolve_package.output.package }}"
+      headers:
+        kbn-xsrf: "true"
+        elastic-api-version: "2023-10-31"
+
+  # installed: leave the package. absent: install the registry version. 404: not in the registry.
+  - name: set_fleet_plan
+    type: data.set
+    with:
+      status: >-
+        {%- assign item = steps.get_fleet_package.output.item -%}
+        {%- assign msg = steps.get_fleet_package.error.message | default: "" | slice: 0, 9 -%}
+        {%- if steps.resolve_package.output.valid != "yes" -%}skipped
+        {%- elsif msg == "HTTP 404:" -%}not_in_registry
+        {%- elsif steps.get_fleet_package.error -%}fleet_error
+        {%- elsif item.status == "installed" -%}already_installed
+        {%- elsif item.status == "installing" -%}fleet_error
+        {%- else -%}install
+        {%- endif -%}
+      latest: "{{ steps.get_fleet_package.output.item.latestVersion | default: steps.get_fleet_package.output.item.version | default: '' }}"
+      error: >-
+        {%- if steps.get_fleet_package.output.item.status == "installing" -%}Package install is already in progress.
+        {%- else -%}{{ steps.get_fleet_package.error.message | default: "" }}
+        {%- endif -%}
+
+  - name: install_fleet_package
+    type: kibana.request
+    if: 'steps.set_fleet_plan.output.status: "install"'
+    on-failure:
+      continue: true
+    with:
+      method: POST
+      path: "/api/fleet/epm/packages/{{ steps.resolve_package.output.package }}/{{ steps.set_fleet_plan.output.latest }}"
+      headers:
+        kbn-xsrf: "true"
+        elastic-api-version: "2023-10-31"
+
+  - name: set_install_result
+    type: data.set
+    with:
+      status: >-
+        {%- assign planned = steps.set_fleet_plan.output.status -%}
+        {%- if planned == "install" and steps.install_fleet_package.error -%}fleet_error
+        {%- else -%}{{ planned }}
+        {%- endif -%}
+      error: >-
+        {%- if steps.install_fleet_package.error -%}{{ steps.install_fleet_package.error.message }}
+        {%- else -%}{{ steps.set_fleet_plan.output.error }}
+        {%- endif -%}
+
+  # Model assets are listed on the package after a successful install.
+  - name: reread_fleet_package
+    type: kibana.request
+    if: 'steps.set_install_result.output.status: "already_installed" OR steps.set_install_result.output.status: "install"'
+    on-failure:
+      continue: true
+    with:
+      method: GET
+      path: "/api/fleet/epm/packages/{{ steps.resolve_package.output.package }}"
+      headers:
+        kbn-xsrf: "true"
+        elastic-api-version: "2023-10-31"
+
+  - name: set_profile
+    type: data.set
+    with:
+      package: "{{ steps.resolve_package.output.package }}"
+      version: >-
+        {%- assign item = steps.reread_fleet_package.output.item -%}
+        {%- assign info = item.installationInfo | default: item.installation_info -%}
+        {{ info.version | default: item.version | default: steps.set_fleet_plan.output.latest | default: "" }}
+      fleet_ok: >-
+        {%- assign st = steps.set_install_result.output.status -%}
+        {%- if st == "already_installed" or st == "install" -%}
+        {%- if steps.reread_fleet_package.error -%}no{%- else -%}yes{%- endif -%}
+        {%- else -%}no
+        {%- endif -%}
+      module_id: >-
+        {%- assign item = steps.reread_fleet_package.output.item -%}
+        {%- assign info = item.installationInfo | default: item.installation_info -%}
+        {%- assign module_id = "" -%}
+        {%- for a in info.installed_kibana -%}
+        {%- if a.type == "ml-module" or a.type == "ml_module" -%}{%- assign module_id = a.id -%}{%- endif -%}
+        {%- endfor -%}
+        {{ module_id }}
+      index_pattern: >-
+        {%- assign p = steps.resolve_package.output.package -%}
+        {%- if p == "dga" -%}logs-endpoint.events.network-*
+        {%- elsif p == "problemchild" -%}logs-endpoint.events.process-*
+        {%- else -%}logs-aws_bedrock.invocation-*
+        {%- endif -%}
+      pipeline_base: >-
+        {%- assign p = steps.resolve_package.output.package -%}
+        {%- if p == "dga" -%}ml_dga_ingest_pipeline
+        {%- elsif p == "problemchild" -%}problem_child_ingest_pipeline
+        {%- else -%}security_ai_ingest_pipeline
+        {%- endif -%}
+      field_name: >-
+        {%- assign p = steps.resolve_package.output.package -%}
+        {%- if p == "dga" -%}ml_is_dga
+        {%- elsif p == "problemchild" -%}problemchild
+        {%- else -%}security_ai
+        {%- endif -%}
+      field_property: >-
+        {%- assign p = steps.resolve_package.output.package -%}
+        {%- if p == "dga" -%}"ml_is_dga":{{ consts.dga_field | json }}
+        {%- elsif p == "problemchild" -%}"problemchild":{{ consts.problemchild_field | json }}
+        {%- else -%}"security_ai":{{ consts.security_ai_field | json }}
+        {%- endif -%}
+      datasets: >-
+        {%- assign p = steps.resolve_package.output.package -%}
+        {%- if p == "dga" -%}logs-endpoint.events.network
+        {%- elsif p == "problemchild" -%}logs-endpoint.events.process
+        {%- else -%}logs-aws_bedrock.invocation,logs-openai_chatgpt_enterprise.codex_log,logs-openai_chatgpt_enterprise.conversation_message,logs-openai_chatgpt_enterprise.custom_agents_log
+        {%- endif -%}
+      rule_tag: >-
+        {%- assign p = steps.resolve_package.output.package -%}
+        {%- if p == "dga" -%}Use Case: Domain Generation Algorithm Detection
+        {%- elsif p == "problemchild" -%}Use Case: Living off the Land Attack Detection
+        {%- else -%}Use Case: Security for AI
+        {%- endif -%}
+      models: >-
+        {%- assign item = steps.reread_fleet_package.output.item -%}
+        {%- assign info = item.installationInfo | default: item.installation_info -%}
+        {%- assign assets = info.installed_es | default: info.installed_elasticsearch -%}
+        {%- assign n = 0 -%}
+        {%- for a in assets -%}
+        {%- if a.type == "ml_model" -%}
+        {%- if n > 0 -%},{%- endif -%}{{ a.id }}
+        {%- assign n = n | plus: 1 -%}
+        {%- endif -%}
+        {%- endfor -%}
+
+  # The module saved object lists the jobs and datafeeds this package ships.
+  - name: get_module
+    type: kibana.request
+    if: 'steps.set_profile.output.fleet_ok: "yes" AND steps.set_profile.output.module_id: * AND not steps.set_profile.output.module_id: ""'
+    on-failure:
+      continue: true
+    with:
+      method: GET
+      path: "/api/saved_objects/ml-module/{{ steps.set_profile.output.module_id | url_encode }}"
+      headers:
+        kbn-xsrf: "true"
+        elastic-api-version: "2023-10-31"
+
+  - name: set_assets
+    type: data.parseJson
+    source: |
+      {%- assign raw_models = steps.set_profile.output.models | default: "" | split: "," -%}
+      {%- assign model_ids = "" | split: "" | slice: 0, 0 -%}
+      {%- for m in raw_models -%}
+      {%- assign id = m | strip -%}
+      {%- if id != "" -%}{%- assign model_ids = model_ids | push: id -%}{%- endif -%}
+      {%- endfor -%}
+      {%- assign attrs = steps.get_module.output.attributes | default: steps.get_module.output -%}
+      {%- assign job_ids = "" | split: "" | slice: 0, 0 -%}
+      {%- for j in attrs.jobs -%}
+      {%- assign id = j.id | default: "" | strip -%}
+      {%- if id != "" -%}{%- assign job_ids = job_ids | push: id -%}{%- endif -%}
+      {%- endfor -%}
+      {%- assign datafeed_ids = "" | split: "" | slice: 0, 0 -%}
+      {%- for d in attrs.datafeeds -%}
+      {%- assign id = d.id | default: "" | strip -%}
+      {%- if id != "" -%}{%- assign datafeed_ids = datafeed_ids | push: id -%}{%- endif -%}
+      {%- endfor -%}
+      {%- assign pipeline_ids = "" -%}
+      {%- assign count_pattern = "" -%}
+      {%- assign datasets = steps.set_profile.output.datasets | default: "" | split: "," -%}
+      {%- for d in datasets -%}
+      {%- assign name = d | strip -%}
+      {%- if name != "" -%}
+      {%- if pipeline_ids != "" -%}{%- assign pipeline_ids = pipeline_ids | append: "," -%}{%- assign count_pattern = count_pattern | append: "," -%}{%- endif -%}
+      {%- assign pipeline_ids = pipeline_ids | append: name | append: "@custom" -%}
+      {%- assign count_pattern = count_pattern | append: name | append: "-*" -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {"model_ids":{{ model_ids | json }},"job_ids":{{ job_ids | json }},"datafeed_ids":{{ datafeed_ids | json }},"pipeline_ids":{{ pipeline_ids | json }},"count_pattern":{{ count_pattern | json }},"has_model_ids":"{% if model_ids.size > 0 %}yes{% else %}no{% endif %}","has_job_ids":"{% if job_ids.size > 0 %}yes{% else %}no{% endif %}","has_datafeed_ids":"{% if datafeed_ids.size > 0 %}yes{% else %}no{% endif %}"}
+
+  - name: get_model_stats
+    type: elasticsearch.request
+    if: 'steps.set_profile.output.fleet_ok: "yes" AND steps.set_assets.output.has_model_ids: "yes"'
+    on-failure:
+      continue: true
+    with:
+      method: GET
+      path: "/_ml/trained_models/{{ steps.set_assets.output.model_ids | join: ',' }}/_stats"
+
+  - name: set_model_result
+    type: data.set
+    with:
+      ok: >-
+        {%- if steps.set_profile.output.fleet_ok != "yes" -%}no
+        {%- elsif steps.set_assets.output.model_ids.size == 0 or steps.get_model_stats.error -%}no
+        {%- else -%}
+        {%- assign bad = "" -%}
+        {%- for id in steps.set_assets.output.model_ids -%}
+        {%- assign found = "" -%}
+        {%- for row in steps.get_model_stats.output.trained_model_stats -%}
+        {%- if row.model_id == id -%}{%- assign found = "yes" -%}{%- endif -%}
+        {%- endfor -%}
+        {%- if found != "yes" -%}{%- assign bad = "yes" -%}{%- endif -%}
+        {%- endfor -%}
+        {%- if bad == "" -%}yes{%- else -%}no{%- endif -%}
+        {%- endif -%}
+      status: >-
+        {%- if steps.set_profile.output.fleet_ok != "yes" -%}skipped
+        {%- elsif steps.set_assets.output.model_ids.size == 0 or steps.get_model_stats.error -%}missing
+        {%- else -%}
+        {%- assign bad = "" -%}
+        {%- for id in steps.set_assets.output.model_ids -%}
+        {%- assign found = "" -%}
+        {%- for row in steps.get_model_stats.output.trained_model_stats -%}
+        {%- if row.model_id == id -%}{%- assign found = "yes" -%}{%- endif -%}
+        {%- endfor -%}
+        {%- if found != "yes" -%}{%- assign bad = "yes" -%}{%- endif -%}
+        {%- endfor -%}
+        {%- if bad == "" -%}present{%- else -%}missing{%- endif -%}
+        {%- endif -%}
+
+  # Replace a stale versioned package processor where it sits. Other processors
+  # and mappings stay. The read after the loop is the gate.
+  - name: update_streams
+    type: foreach
+    foreach: "${{ steps.set_profile.output.datasets | split: ',' }}"
+    if: 'steps.set_model_result.output.ok: "yes"'
+    on-failure:
+      continue: true
+    steps:
+      - name: get_custom_pipeline
+        type: elasticsearch.request
+        on-failure:
+          continue: true
+        with:
+          method: GET
+          path: "/_ingest/pipeline/{{ foreach.item }}@custom"
+
+      - name: build_pipeline
+        type: data.parseJson
+        on-failure:
+          continue: true
+        source: |
+          {%- assign msg = steps.get_custom_pipeline.error.message | default: "" | slice: 0, 9 -%}
+          {%- assign pid = foreach.item | append: "@custom" -%}
+          {%- assign pipe = steps.get_custom_pipeline.output[pid] -%}
+          {%- assign procs = pipe.processors | json -%}
+          {%- assign full = pipe | json -%}
+          {%- assign base = steps.set_profile.output.pipeline_base -%}
+          {%- assign version = steps.set_profile.output.version | default: "" | strip -%}
+          {%- assign wanted = version | append: "-" | append: base -%}
+          {%- assign processor = '{"pipeline":{"name":"' | append: wanted | append: '","ignore_missing_pipeline":true,"ignore_failure":true}}' -%}
+          {%- if version == "" -%}
+          {"action":"failed"}
+          {%- elsif steps.get_custom_pipeline.error and msg != "HTTP 404:" -%}
+          {"action":"failed"}
+          {%- elsif msg == "HTTP 404:" -%}
+          {"action":"create","json":{"processors":[{{ processor }}]}}
+          {%- else -%}
+          {%- assign exact = "" -%}
+          {%- assign stale = "" -%}
+          {%- assign suffix = "-" | append: base -%}
+          {%- for p in pipe.processors -%}
+          {%- assign pname = p.pipeline.name | default: "" -%}
+          {%- assign prefix = pname | split: suffix | first -%}
+          {%- assign joined = prefix | append: suffix -%}
+          {%- assign versioned = "" -%}
+          {%- if pname == joined and prefix != "" and prefix contains "." -%}
+          {%- assign rest = prefix | replace: "0", "" | replace: "1", "" | replace: "2", "" | replace: "3", "" | replace: "4", "" | replace: "5", "" | replace: "6", "" | replace: "7", "" | replace: "8", "" | replace: "9", "" | replace: ".", "" -%}
+          {%- if rest == "" -%}{%- assign versioned = "yes" -%}{%- endif -%}
+          {%- endif -%}
+          {%- if pname == wanted -%}
+          {%- assign exact = "yes" -%}
+          {%- elsif versioned == "yes" -%}
+          {%- assign stale = "yes" -%}
+          {%- endif -%}
+          {%- endfor -%}
+          {%- assign replaced = "" -%}
+          {%- assign kept = "" -%}
+          {%- for p in pipe.processors -%}
+          {%- assign pname = p.pipeline.name | default: "" -%}
+          {%- assign piece = p | json -%}
+          {%- assign prefix = pname | split: suffix | first -%}
+          {%- assign joined = prefix | append: suffix -%}
+          {%- assign versioned = "" -%}
+          {%- if pname == joined and prefix != "" and prefix contains "." -%}
+          {%- assign rest = prefix | replace: "0", "" | replace: "1", "" | replace: "2", "" | replace: "3", "" | replace: "4", "" | replace: "5", "" | replace: "6", "" | replace: "7", "" | replace: "8", "" | replace: "9", "" | replace: ".", "" -%}
+          {%- if rest == "" -%}{%- assign versioned = "yes" -%}{%- endif -%}
+          {%- endif -%}
+          {%- if pname == wanted -%}
+          {%- if kept != "" -%}{%- assign kept = kept | append: "," -%}{%- endif -%}
+          {%- assign kept = kept | append: piece -%}
+          {%- elsif versioned == "yes" -%}
+          {%- if exact != "yes" and replaced != "yes" -%}
+          {%- if kept != "" -%}{%- assign kept = kept | append: "," -%}{%- endif -%}
+          {%- assign kept = kept | append: processor -%}
+          {%- assign replaced = "yes" -%}
+          {%- endif -%}
+          {%- else -%}
+          {%- if kept != "" -%}{%- assign kept = kept | append: "," -%}{%- endif -%}
+          {%- assign kept = kept | append: piece -%}
+          {%- endif -%}
+          {%- endfor -%}
+          {%- if exact == "yes" and stale != "yes" -%}
+          {"action":"present"}
+          {%- else -%}
+          {%- if exact != "yes" and replaced != "yes" -%}
+          {%- if kept != "" -%}{%- assign kept = kept | append: "," -%}{%- endif -%}
+          {%- assign kept = kept | append: processor -%}
+          {%- endif -%}
+          {%- assign new_procs = "[" | append: kept | append: "]" -%}
+          {%- if procs != blank and procs != "null" -%}
+          {%- assign old_procs = '"processors":' | append: procs -%}
+          {%- assign new_field = '"processors":' | append: new_procs -%}
+          {"action":"append","json":{{ full | replace_first: old_procs, new_field }}}
+          {%- elsif full == blank or full == "null" or full == "{}" -%}
+          {"action":"append","json":{"processors":{{ new_procs }}}}
+          {%- else -%}
+          {"action":"append","json":{{ full | remove_last: "}" | append: ',"processors":' | append: new_procs | append: "}" }}}
+          {%- endif -%}
+          {%- endif -%}
+          {%- endif -%}
+
+      - name: put_custom_pipeline
+        type: elasticsearch.request
+        if: 'steps.build_pipeline.output.action: "create" OR steps.build_pipeline.output.action: "append"'
+        on-failure:
+          continue: true
+        with:
+          method: PUT
+          path: "/_ingest/pipeline/{{ foreach.item }}@custom"
+          body: ${{ steps.build_pipeline.output.json }}
+
+      - name: get_component_template
+        type: elasticsearch.request
+        on-failure:
+          continue: true
+        with:
+          method: GET
+          path: "/_component_template/{{ foreach.item }}@custom"
+
+      - name: build_mapping
+        type: data.parseJson
+        on-failure:
+          continue: true
+        source: |
+          {%- assign msg = steps.get_component_template.error.message | default: "" | slice: 0, 9 -%}
+          {%- assign component = steps.get_component_template.output.component_templates[0].component_template -%}
+          {%- assign field = steps.set_profile.output.field_name -%}
+          {%- assign field_prop = steps.set_profile.output.field_property | strip -%}
+          {%- assign props_obj = '{' | append: field_prop | append: '}' -%}
+          {%- if msg == "HTTP 404:" -%}
+          {%- assign built = '{"template":{"mappings":{"properties":' | append: props_obj | append: '}}}' -%}
+          {"action":"create","json":{{ built }}}
+          {%- elsif steps.get_component_template.error or component == blank -%}
+          {"action":"failed"}
+          {%- else -%}
+          {%- assign full = component | json -%}
+          {%- assign props = component.template.mappings.properties | json -%}
+          {%- assign key = '"' | append: field | append: '":' -%}
+          {%- if props contains key -%}
+          {"action":"present"}
+          {%- elsif props != blank and props != "null" and props != "{}" -%}
+          {%- assign rest = props | remove_first: "{" -%}
+          {%- assign new_props = "{" | append: field_prop | append: "," | append: rest -%}
+          {"action":"add","json":{{ full | replace_first: props, new_props }}}
+          {%- elsif full contains '"properties":{}' -%}
+          {%- assign repl = '"properties":' | append: props_obj -%}
+          {"action":"add","json":{{ full | replace_first: '"properties":{}', repl }}}
+          {%- else -%}
+          {%- assign mappings = component.template.mappings | json -%}
+          {%- if mappings != blank and mappings != "null" and mappings != "{}" -%}
+          {%- assign mappings_rest = mappings | remove_first: "{" -%}
+          {%- assign inserted = '{"properties":' | append: props_obj | append: ',' | append: mappings_rest -%}
+          {"action":"add","json":{{ full | replace_first: mappings, inserted }}}
+          {%- elsif full contains '"mappings":{}' -%}
+          {%- assign repl = '"mappings":{"properties":' | append: props_obj | append: '}' -%}
+          {"action":"add","json":{{ full | replace_first: '"mappings":{}', repl }}}
+          {%- else -%}
+          {%- assign template = component.template | json -%}
+          {%- if template == blank or template == "null" -%}
+          {%- if full == blank or full == "null" or full == "{}" -%}
+          {%- assign built = '{"template":{"mappings":{"properties":' | append: props_obj | append: '}}}' -%}
+          {%- else -%}
+          {%- assign built = full | remove_last: "}" | append: ',"template":{"mappings":{"properties":' | append: props_obj | append: '}}}' -%}
+          {%- endif -%}
+          {"action":"add","json":{{ built }}}
+          {%- elsif template == "{}" -%}
+          {%- assign repl = '"template":{"mappings":{"properties":' | append: props_obj | append: '}}' -%}
+          {"action":"add","json":{{ full | replace_first: '"template":{}', repl }}}
+          {%- else -%}
+          {%- assign new_template = template | remove_last: "}" | append: ',"mappings":{"properties":' | append: props_obj | append: '}}' -%}
+          {"action":"add","json":{{ full | replace_first: template, new_template }}}
+          {%- endif -%}
+          {%- endif -%}
+          {%- endif -%}
+          {%- endif -%}
+
+      - name: put_component_template
+        type: elasticsearch.request
+        if: 'steps.build_mapping.output.action: "create" OR steps.build_mapping.output.action: "add"'
+        on-failure:
+          continue: true
+        with:
+          method: PUT
+          path: "/_component_template/{{ foreach.item }}@custom"
+          body: ${{ steps.build_mapping.output.json }}
+
+      # Every namespace of this dataset. A missing stream is not a failure.
+      - name: get_data_streams
+        type: elasticsearch.request
+        on-failure:
+          continue: true
+        with:
+          method: GET
+          path: "/_data_stream/{{ foreach.item }}-*"
+
+      - name: plan_streams
+        type: data.parseJson
+        source: |
+          {%- assign streams = "" | split: "" | slice: 0, 0 -%}
+          {%- if steps.get_data_streams.error -%}
+          {%- else -%}
+          {%- for ds in steps.get_data_streams.output.data_streams -%}
+          {%- assign write = ds.indices | last -%}
+          {%- assign write_index = write.index_name | default: write -%}
+          {%- if ds.name != blank and write_index != blank -%}
+          {%- assign pair = ds.name | append: "|" | append: write_index -%}
+          {%- assign streams = streams | push: pair -%}
+          {%- endif -%}
+          {%- endfor -%}
+          {%- endif -%}
+          {"streams":{{ streams | json }},"has_streams":"{% if streams.size > 0 %}yes{% else %}no{% endif %}"}
+
+      # Roll over when the write index still lacks the field, including a retry after the template update.
+      - name: rollover_streams
+        type: foreach
+        foreach: "${{ steps.plan_streams.output.streams }}"
+        if: 'steps.plan_streams.output.has_streams: "yes" AND not steps.build_mapping.error: * AND not steps.build_mapping.output.action: "failed" AND not steps.put_component_template.error: *'
+        steps:
+          - name: get_write_mapping
+            type: elasticsearch.request
+            with:
+              method: GET
+              path: "/{{ foreach.item | split: '|' | last }}/_mapping"
+
+          - name: plan_one_rollover
+            type: data.set
+            with:
+              rollover: >-
+                {%- assign field = steps.set_profile.output.field_name -%}
+                {%- assign key = '"' | append: field | append: '":' -%}
+                {%- assign write_index = foreach.item | split: "|" | last -%}
+                {%- assign props = steps.get_write_mapping.output[write_index].mappings.properties | json -%}
+                {%- if props contains key -%}no{%- else -%}yes{%- endif -%}
+
+          - name: rollover_one_stream
+            type: elasticsearch.request
+            if: 'steps.plan_one_rollover.output.rollover: "yes"'
+            with:
+              method: POST
+              path: "/{{ foreach.item | split: '|' | first }}/_rollover"
+
+  - name: confirm_pipelines
+    type: elasticsearch.request
+    if: 'steps.set_model_result.output.ok: "yes"'
+    on-failure:
+      continue: true
+    with:
+      method: GET
+      path: "/_ingest/pipeline/{{ steps.set_assets.output.pipeline_ids }}"
+
+  # A comma-separated name is one template id on this cluster. Read one template at a time.
+  - name: confirm_templates
+    type: foreach
+    foreach: "${{ steps.set_assets.output.pipeline_ids | split: ',' }}"
+    if: 'steps.set_model_result.output.ok: "yes"'
+    on-failure:
+      continue: true
+    steps:
+      - name: read_one_template
+        type: elasticsearch.request
+        with:
+          method: GET
+          path: "/_component_template/{{ foreach.item }}"
+
+      - name: check_one_template
+        type: data.parseJson
+        source: |
+          {%- assign field = steps.set_profile.output.field_name -%}
+          {%- assign key = '"' | append: field | append: '":' -%}
+          {%- assign props = steps.read_one_template.output.component_templates[0].component_template.template.mappings.properties | json -%}
+          {%- if props contains key -%}{"ok":"yes"}{%- else -%}nope{%- endif -%}
+
+  - name: count_documents
+    type: elasticsearch.request
+    if: 'steps.set_model_result.output.ok: "yes"'
+    on-failure:
+      continue: true
+    with:
+      method: POST
+      path: "/{{ steps.set_assets.output.count_pattern }}/_count?ignore_unavailable=true"
+      body:
+        query:
+          match_all: {}
+
+  - name: set_pipeline_result
+    type: data.set
+    with:
+      ok: >-
+        {%- if steps.set_model_result.output.ok != "yes" -%}no
+        {%- elsif steps.update_streams.error or steps.confirm_pipelines.error or steps.confirm_templates.error -%}no
+        {%- else -%}
+        {%- assign base = steps.set_profile.output.pipeline_base -%}
+        {%- assign version = steps.set_profile.output.version | default: "" | strip -%}
+        {%- assign wanted = version | append: "-" | append: base -%}
+        {%- assign bad = "" -%}
+        {%- assign datasets = steps.set_profile.output.datasets | split: "," -%}
+        {%- for d in datasets -%}
+        {%- assign name = d | strip -%}
+        {%- assign pid = name | append: "@custom" -%}
+        {%- assign found = "" -%}
+        {%- for p in steps.confirm_pipelines.output[pid].processors -%}
+        {%- if p.pipeline.name == wanted -%}{%- assign found = "yes" -%}{%- endif -%}
+        {%- endfor -%}
+        {%- if found != "yes" -%}{%- assign bad = "pipeline" -%}{%- endif -%}
+        {%- endfor -%}
+        {%- if bad == "" -%}yes{%- else -%}no{%- endif -%}
+        {%- endif -%}
+      status: >-
+        {%- if steps.set_model_result.output.ok != "yes" -%}skipped
+        {%- elsif steps.confirm_pipelines.error -%}pipeline_error
+        {%- elsif steps.confirm_templates.error -%}mapping_error
+        {%- else -%}
+        {%- assign base = steps.set_profile.output.pipeline_base -%}
+        {%- assign version = steps.set_profile.output.version | default: "" | strip -%}
+        {%- assign wanted = version | append: "-" | append: base -%}
+        {%- assign bad = "" -%}
+        {%- assign datasets = steps.set_profile.output.datasets | split: "," -%}
+        {%- for d in datasets -%}
+        {%- assign name = d | strip -%}
+        {%- assign pid = name | append: "@custom" -%}
+        {%- assign found = "" -%}
+        {%- for p in steps.confirm_pipelines.output[pid].processors -%}
+        {%- if p.pipeline.name == wanted -%}{%- assign found = "yes" -%}{%- endif -%}
+        {%- endfor -%}
+        {%- if found != "yes" -%}{%- assign bad = "pipeline_error" -%}{%- endif -%}
+        {%- endfor -%}
+        {%- if steps.update_streams.error and bad == "" -%}rollover_error
+        {%- elsif bad == "" -%}ok
+        {%- else -%}{{ bad }}
+        {%- endif -%}
+        {%- endif -%}
+      data: >-
+        {%- assign n = steps.count_documents.output.count | default: 0 | plus: 0 -%}
+        {%- if steps.set_model_result.output.ok != "yes" -%}not_checked
+        {%- elsif steps.count_documents.error or n == 0 -%}no_data
+        {%- else -%}data_present
+        {%- endif -%}
+
+  - name: setup_module
+    type: kibana.request
+    if: 'steps.set_pipeline_result.output.ok: "yes" AND steps.set_profile.output.module_id: * AND not steps.set_profile.output.module_id: ""'
+    on-failure:
+      continue: true
+    with:
+      method: POST
+      path: "/internal/ml/modules/setup/{{ steps.set_profile.output.module_id | url_encode }}"
+      headers:
+        kbn-xsrf: "true"
+      body:
+        indexPatternName: "{{ steps.set_profile.output.index_pattern }}"
+        startDatafeed: true
+        useDedicatedIndex: false
+
+  - name: get_jobs
+    type: elasticsearch.request
+    if: 'steps.set_pipeline_result.output.ok: "yes" AND steps.set_assets.output.has_job_ids: "yes"'
+    on-failure:
+      continue: true
+    with:
+      method: GET
+      path: "/_ml/anomaly_detectors/_stats"
+
+  # One id per request. A comma-separated open is rejected as a single job id.
+  - name: plan_open_jobs
+    type: data.parseJson
+    if: 'steps.get_jobs.output.jobs: * AND not steps.get_jobs.error: *'
+    source: |
+      {%- assign ids = "" | split: "" | slice: 0, 0 -%}
+      {%- for id in steps.set_assets.output.job_ids -%}
+      {%- assign state = "" -%}
+      {%- for j in steps.get_jobs.output.jobs -%}
+      {%- if j.job_id == id -%}{%- assign state = j.state -%}{%- endif -%}
+      {%- endfor -%}
+      {%- if state != "opened" -%}{%- assign ids = ids | push: id -%}{%- endif -%}
+      {%- endfor -%}
+      {"ids":{{ ids | json }},"has_ids":"{% if ids.size > 0 %}yes{% else %}no{% endif %}"}
+
+  - name: open_jobs
+    type: foreach
+    foreach: "${{ steps.plan_open_jobs.output.ids }}"
+    if: 'steps.plan_open_jobs.output.has_ids: "yes"'
+    on-failure:
+      continue: true
+    steps:
+      - name: open_one_job
+        type: elasticsearch.request
+        on-failure:
+          continue: true
+        with:
+          method: POST
+          path: "/_ml/anomaly_detectors/{{ foreach.item }}/_open"
+
+  - name: get_datafeeds
+    type: elasticsearch.request
+    if: 'steps.get_jobs.output.jobs: * AND not steps.get_jobs.error: * AND steps.set_assets.output.has_datafeed_ids: "yes"'
+    on-failure:
+      continue: true
+    with:
+      method: GET
+      path: "/_ml/datafeeds/_stats"
+
+  - name: plan_start_datafeeds
+    type: data.parseJson
+    if: 'steps.get_datafeeds.output.datafeeds: * AND not steps.get_datafeeds.error: *'
+    source: |
+      {%- assign ids = "" | split: "" | slice: 0, 0 -%}
+      {%- for id in steps.set_assets.output.datafeed_ids -%}
+      {%- assign state = "" -%}
+      {%- for d in steps.get_datafeeds.output.datafeeds -%}
+      {%- if d.datafeed_id == id -%}{%- assign state = d.state -%}{%- endif -%}
+      {%- endfor -%}
+      {%- if state != "started" -%}{%- assign ids = ids | push: id -%}{%- endif -%}
+      {%- endfor -%}
+      {"ids":{{ ids | json }},"has_ids":"{% if ids.size > 0 %}yes{% else %}no{% endif %}"}
+
+  - name: start_datafeeds
+    type: foreach
+    foreach: "${{ steps.plan_start_datafeeds.output.ids }}"
+    if: 'steps.plan_start_datafeeds.output.has_ids: "yes"'
+    on-failure:
+      continue: true
+    steps:
+      - name: start_one_datafeed
+        type: elasticsearch.request
+        on-failure:
+          continue: true
+        with:
+          method: POST
+          path: "/_ml/datafeeds/{{ foreach.item }}/_start"
+
+  - name: confirm_jobs
+    type: elasticsearch.request
+    if: 'steps.get_jobs.output.jobs: * AND not steps.get_jobs.error: *'
+    on-failure:
+      continue: true
+    with:
+      method: GET
+      path: "/_ml/anomaly_detectors/_stats"
+
+  - name: confirm_datafeeds
+    type: elasticsearch.request
+    if: 'steps.get_datafeeds.output.datafeeds: * AND not steps.get_datafeeds.error: *'
+    on-failure:
+      continue: true
+    with:
+      method: GET
+      path: "/_ml/datafeeds/_stats"
+
+  - name: set_job_result
+    type: data.set
+    with:
+      ok: >-
+        {%- if steps.set_pipeline_result.output.ok != "yes" -%}no
+        {%- elsif steps.set_profile.output.module_id == blank or steps.set_assets.output.job_ids.size == 0 or steps.get_jobs.error or steps.confirm_jobs.error or steps.confirm_datafeeds.error -%}no
+        {%- else -%}
+        {%- assign bad = "" -%}
+        {%- for id in steps.set_assets.output.job_ids -%}
+        {%- assign state = "" -%}
+        {%- for j in steps.confirm_jobs.output.jobs -%}
+        {%- if j.job_id == id -%}{%- assign state = j.state -%}{%- endif -%}
+        {%- endfor -%}
+        {%- if state != "opened" -%}{%- assign bad = "yes" -%}{%- endif -%}
+        {%- endfor -%}
+        {%- for id in steps.set_assets.output.datafeed_ids -%}
+        {%- assign state = "" -%}
+        {%- for d in steps.confirm_datafeeds.output.datafeeds -%}
+        {%- if d.datafeed_id == id -%}{%- assign state = d.state -%}{%- endif -%}
+        {%- endfor -%}
+        {%- if state != "started" -%}{%- assign bad = "yes" -%}{%- endif -%}
+        {%- endfor -%}
+        {%- if bad == "" and steps.set_assets.output.datafeed_ids.size > 0 -%}yes{%- else -%}no{%- endif -%}
+        {%- endif -%}
+      status: >-
+        {%- if steps.set_pipeline_result.output.ok != "yes" -%}skipped
+        {%- elsif steps.set_profile.output.module_id == blank or steps.set_assets.output.job_ids.size == 0 or steps.get_jobs.error -%}missing
+        {%- elsif steps.confirm_jobs.error or steps.confirm_datafeeds.error -%}not_started
+        {%- else -%}
+        {%- assign bad = "" -%}
+        {%- for id in steps.set_assets.output.job_ids -%}
+        {%- assign state = "" -%}
+        {%- for j in steps.confirm_jobs.output.jobs -%}
+        {%- if j.job_id == id -%}{%- assign state = j.state -%}{%- endif -%}
+        {%- endfor -%}
+        {%- if state != "opened" -%}{%- assign bad = "not_started" -%}{%- endif -%}
+        {%- endfor -%}
+        {%- for id in steps.set_assets.output.datafeed_ids -%}
+        {%- assign state = "" -%}
+        {%- for d in steps.confirm_datafeeds.output.datafeeds -%}
+        {%- if d.datafeed_id == id -%}{%- assign state = d.state -%}{%- endif -%}
+        {%- endfor -%}
+        {%- if state != "started" -%}{%- assign bad = "not_started" -%}{%- endif -%}
+        {%- endfor -%}
+        {%- if steps.set_assets.output.datafeed_ids.size == 0 -%}missing
+        {%- elsif bad == "" -%}started
+        {%- else -%}{{ bad }}
+        {%- endif -%}
+        {%- endif -%}
+
+  # Rules stay disabled when the jobs did not start. A tag with no rules means
+  # the prebuilt rules are not installed.
+  - name: find_rules
+    type: kibana.request
+    if: 'steps.set_job_result.output.ok: "yes"'
+    on-failure:
+      continue: true
+    with:
+      method: GET
+      path: "/api/detection_engine/rules/_find"
+      headers:
+        kbn-xsrf: "true"
+        elastic-api-version: "2023-10-31"
+      query:
+        per_page: 100
+        filter: 'alert.attributes.tags: "{{ steps.set_profile.output.rule_tag }}"'
+
+  - name: build_enable_body
+    type: data.parseJson
+    if: 'steps.set_job_result.output.ok: "yes" AND not steps.find_rules.error: *'
+    on-failure:
+      continue: true
+    source: |
+      {%- assign rules = steps.find_rules.output.data -%}
+      {%- assign ids = "" | split: "" | slice: 0, 0 -%}
+      {%- assign page = 0 -%}
+      {%- assign non_external = 0 -%}
+      {%- if rules != blank -%}
+      {%- assign page = rules.size | plus: 0 -%}
+      {%- for r in rules -%}
+      {%- assign prebuilt = "" -%}
+      {%- if r.rule_source.type == "external" or r.immutable == true -%}
+      {%- assign prebuilt = "yes" -%}
+      {%- endif -%}
+      {%- if prebuilt == "yes" -%}
+      {%- assign ids = ids | push: r.id -%}
+      {%- else -%}
+      {%- assign non_external = non_external | plus: 1 -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {%- endif -%}
+      {%- assign n = ids.size | plus: 0 -%}
+      {%- assign api_total = steps.find_rules.output.total | default: page | plus: 0 -%}
+      {%- assign total = api_total | minus: non_external -%}
+      {"count":{{ n }},"total":{{ total }},"has_rules":"{% if n > 0 %}yes{% else %}no{% endif %}","complete":"{% if total > n %}no{% else %}yes{% endif %}","body":{"action":"enable","ids":[
+      {%- for id in ids -%}
+      {%- unless forloop.first -%},{%- endunless -%}
+      {{ id | json }}
+      {%- endfor -%}
+      ]}}
+
+  - name: enable_rules
+    type: kibana.request
+    if: 'steps.build_enable_body.output.has_rules: "yes" AND steps.build_enable_body.output.complete: "yes"'
+    on-failure:
+      continue: true
+    with:
+      method: POST
+      path: "/api/detection_engine/rules/_bulk_action"
+      headers:
+        kbn-xsrf: "true"
+        elastic-api-version: "2023-10-31"
+      body: ${{ steps.build_enable_body.output.body }}
+
+  - name: confirm_rules
+    type: kibana.request
+    if: 'steps.build_enable_body.output.has_rules: "yes" AND steps.build_enable_body.output.complete: "yes" AND not steps.enable_rules.error: *'
+    on-failure:
+      continue: true
+    with:
+      method: GET
+      path: "/api/detection_engine/rules/_find"
+      headers:
+        kbn-xsrf: "true"
+        elastic-api-version: "2023-10-31"
+      query:
+        per_page: 100
+        filter: 'alert.attributes.tags: "{{ steps.set_profile.output.rule_tag }}"'
+
+  - name: set_rule_result
+    type: data.set
+    with:
+      ok: >-
+        {%- if steps.set_job_result.output.ok != "yes" -%}no
+        {%- elsif steps.find_rules.error or steps.build_enable_body.error -%}no
+        {%- elsif steps.build_enable_body.output.complete != "yes" -%}no
+        {%- elsif steps.build_enable_body.output.has_rules != "yes" -%}no
+        {%- elsif steps.enable_rules.error or steps.confirm_rules.error -%}no
+        {%- else -%}
+        {%- assign bad = "" -%}
+        {%- assign seen = 0 -%}
+        {%- for r in steps.confirm_rules.output.data -%}
+        {%- if r.rule_source.type == "external" or r.immutable == true -%}
+        {%- assign seen = seen | plus: 1 -%}
+        {%- unless r.enabled == true or r.enabled == "true" -%}{%- assign bad = "yes" -%}{%- endunless -%}
+        {%- endif -%}
+        {%- endfor -%}
+        {%- if bad == "" and seen > 0 -%}yes{%- else -%}no{%- endif -%}
+        {%- endif -%}
+      status: >-
+        {%- if steps.set_job_result.output.ok != "yes" -%}skipped
+        {%- elsif steps.find_rules.error or steps.build_enable_body.error -%}rules_error
+        {%- elsif steps.build_enable_body.output.complete != "yes" -%}rules_incomplete
+        {%- elsif steps.build_enable_body.output.has_rules != "yes" -%}rules_missing
+        {%- elsif steps.enable_rules.error -%}rules_enable_error
+        {%- elsif steps.confirm_rules.error -%}rules_confirm_error
+        {%- else -%}
+        {%- assign bad = "" -%}
+        {%- assign seen = 0 -%}
+        {%- for r in steps.confirm_rules.output.data -%}
+        {%- if r.rule_source.type == "external" or r.immutable == true -%}
+        {%- assign seen = seen | plus: 1 -%}
+        {%- unless r.enabled == true or r.enabled == "true" -%}{%- assign bad = "yes" -%}{%- endunless -%}
+        {%- endif -%}
+        {%- endfor -%}
+        {%- if bad == "" and seen > 0 -%}enabled{%- else -%}disabled{%- endif -%}
+        {%- endif -%}
+
+  - name: set_summary
+    type: data.set
+    with:
+      ok: >-
+        {%- if steps.set_install_result.output.status == "not_in_registry" or steps.set_install_result.output.status == "fleet_error" -%}no
+        {%- elsif steps.set_model_result.output.ok != "yes" -%}no
+        {%- elsif steps.set_pipeline_result.output.ok != "yes" -%}no
+        {%- elsif steps.set_job_result.output.ok != "yes" -%}no
+        {%- elsif steps.set_rule_result.output.ok != "yes" -%}no
+        {%- else -%}yes
+        {%- endif -%}
+      line: >-
+        package={{ steps.resolve_package.output.package }}
+        fleet={{ steps.set_install_result.output.status }}
+        models={{ steps.set_model_result.output.status }}
+        pipelines={{ steps.set_pipeline_result.output.status }}
+        data={{ steps.set_pipeline_result.output.data | default: "not_checked" }}
+        jobs={{ steps.set_job_result.output.status }}
+        rules={{ steps.set_rule_result.output.status }}
+      failure: >-
+        {%- if steps.set_install_result.output.status == "not_in_registry" -%}{{ steps.resolve_package.output.package }} is not in the Fleet package registry.
+        {%- elsif steps.set_install_result.output.status == "fleet_error" -%}Fleet install failed for {{ steps.resolve_package.output.package }}: {{ steps.set_install_result.output.error }}
+        {%- elsif steps.set_profile.output.fleet_ok != "yes" -%}Fleet package details could not be read for {{ steps.resolve_package.output.package }}.
+        {%- elsif steps.set_model_result.output.ok != "yes" -%}A trained model is missing for {{ steps.resolve_package.output.package }}.
+        {%- elsif steps.set_pipeline_result.output.status == "mapping_error" or steps.set_pipeline_result.output.status == "rollover_error" -%}The component template mapping update failed for {{ steps.resolve_package.output.package }}.
+        {%- elsif steps.set_pipeline_result.output.ok != "yes" -%}The ingest pipeline update failed for {{ steps.resolve_package.output.package }}.
+        {%- elsif steps.set_job_result.output.ok != "yes" -%}An anomaly job or its datafeed is not started for {{ steps.resolve_package.output.package }}.
+        {%- elsif steps.set_rule_result.output.status == "rules_missing" -%}No prebuilt detection rules are installed with tag "{{ steps.set_profile.output.rule_tag }}".
+        {%- elsif steps.set_rule_result.output.status == "rules_error" -%}The detection rule lookup failed for {{ steps.resolve_package.output.package }}.
+        {%- elsif steps.set_rule_result.output.status == "rules_incomplete" -%}More detection rules match this tag than one page returns, so none were enabled for {{ steps.resolve_package.output.package }}.
+        {%- elsif steps.set_rule_result.output.status == "rules_enable_error" -%}Enabling the detection rules failed for {{ steps.resolve_package.output.package }}.
+        {%- elsif steps.set_rule_result.output.status == "rules_confirm_error" -%}The detection rule read-back failed for {{ steps.resolve_package.output.package }}.
+        {%- elsif steps.set_rule_result.output.ok != "yes" -%}A detection rule is still disabled for {{ steps.resolve_package.output.package }}.
+        {%- endif -%}
+
+  - name: log_summary
+    type: console
+    with:
+      message: "{{ steps.set_summary.output.line }}"
+
+  - name: fail_install
+    type: workflow.fail
+    if: 'steps.set_summary.output.ok: "no"'
+    with:
+      message: "{{ steps.set_summary.output.failure }}"
+
+  - name: output_result
+    type: workflow.output
+    if: 'steps.set_summary.output.ok: "yes"'
+    with:
+      package: "{{ steps.resolve_package.output.package }}"
+      fleet: "{{ steps.set_install_result.output.status }}"
+      models: "{{ steps.set_model_result.output.status }}"
+      pipelines: "{{ steps.set_pipeline_result.output.status }}"
+      data: "{{ steps.set_pipeline_result.output.data | default: 'not_checked' }}"
+      jobs: "{{ steps.set_job_result.output.status }}"
+      rules: "{{ steps.set_rule_result.output.status }}"
+      summary: "{{ steps.set_summary.output.line }}"
