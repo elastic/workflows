@@ -1,0 +1,1267 @@
+template-metadata:
+  slug: block-destination-cisco-secure-access-with-approval
+  version: "1.0.0"
+  availability: ">=9.7.0"
+  name: "Block a Malicious Destination on Cisco Secure Access with Approval"
+  description: "From a security alert or a destination typed by hand, check that the configured Cisco Secure Access destination list is a block list, save its contents (up to the first 2,000 entries) to a case and ask an analyst to approve, showing the list name and whether it is global. Only after approval, read the list and its type again, add the domain, URL or public IPv4 address and read the list once more to confirm it is there. These checks are best effort: another administrator can still change the list between the last check and the add. A declined or unanswered request adds nothing, and an entry already on the list is left as it is. A port, query string, fragment or user name in a reported URL is not part of the entry, so the block can be wider than the URL; the approval then says so. Choose a block list that an access rule uses: an entry blocks nothing otherwise. A domain entry can also block its subdomains, and an IPv4 entry blocks every site served from that address. A URL with a path on an IP address is refused; without a path, the whole address is blocked. Protected domains are not submitted. One destination is handled per run, and nothing is removed. An alert run that creates a case also attaches up to 50 of its alerts to it. Requires a Cisco Secure Access connector whose API key can read destination lists and read and write destinations, and permission to use Security cases."
+  solutions: [security]
+  categories: [response]
+  install:
+    form:
+      - name: cisco-secure-access-connector
+        label: "Cisco Secure Access connector"
+        inputType: connector
+        connectorType: ".cisco_secure_access"
+        required: true
+        description: "Connector used to check the list and to read and add destinations. Its API key needs the Destination Lists read scope and the Destinations read and write scopes."
+      - name: destination-list-id
+        label: "Block destination list ID"
+        inputType: number
+        required: true
+        description: "Numeric ID of the block destination list to add to; the connector action listDestinationLists shows it. Runs stop when the list is not a block list. Check that an access rule uses it, and whether it is a global list, which can affect the whole organisation."
+      - name: protected-domains
+        label: "Domains that are never blocked"
+        inputType: textarea
+        required: false
+        default: ""
+        description: "Domain names or single IPv4 addresses, separated by commas or new lines, that the workflow does not submit. For a domain this includes its subdomains and parent domains. Add your company, identity provider and SaaS domains. cisco.com, opendns.com and umbrella.com are always included."
+
+version: "1"
+name: "Cisco Secure Access block destination with approval"
+description: "From a security alert or a destination typed by hand, check that the configured Cisco Secure Access destination list is a block list, save its contents (up to the first 2,000 entries) to a case and ask an analyst to approve, showing the list name and whether it is global. Only after approval, read the list and its type again, add the domain, URL or public IPv4 address and read the list once more to confirm it is there. These checks are best effort: another administrator can still change the list between the last check and the add. A declined or unanswered request adds nothing, and an entry already on the list is left as it is. A port, query string, fragment or user name in a reported URL is not part of the entry, so the block can be wider than the URL; the approval then says so. Choose a block list that an access rule uses: an entry blocks nothing otherwise. A domain entry can also block its subdomains, and an IPv4 entry blocks every site served from that address. A URL with a path on an IP address is refused; without a path, the whole address is blocked. Protected domains are not submitted. One destination is handled per run, and nothing is removed. An alert run that creates a case also attaches up to 50 of its alerts to it. Requires a Cisco Secure Access connector whose API key can read destination lists and read and write destinations, and permission to use Security cases."
+tags:
+  - cisco-secure-access
+  - network-security
+  - containment
+  - hitl
+enabled: true
+settings:
+  timeout: "6h"
+triggers:
+  - type: manual
+    inputs:
+      - name: destination
+        type: string
+        required: false
+        default: ""
+        description: "Domain, URL or public IPv4 address to block, for a manual run. An alert run reads url.full, url.domain, destination.domain, dns.question.name or destination.ip from the alerts."
+      - name: case_id
+        type: string
+        required: false
+        default: ""
+        description: "Optional existing Security case for the evidence; empty uses the alert case or creates one."
+  - type: alert
+consts:
+  destination_list_id: __install__.destination-list-id
+  protected_domains: |-
+    __install__.protected-domains
+  builtin_protected_domains: "cisco.com,opendns.com,umbrella.com"
+  # At most this many pages of 100 entries are read; page_numbers must list at least as many numbers.
+  max_pages: 20
+  page_numbers: "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20"
+  verify_wait: "5s"
+  max_attached_alerts: 50
+steps:
+  - # Initialise every variable a later step reads, so a run that stops early or
+    # is declined still has a defined result.
+    name: init_state
+    type: data.set
+    with:
+      outcome: pending
+      case_id: ""
+      destination: ""
+      page_count: 1
+      capped: "no"
+      page_list: ""
+      listed_before: "no"
+      page_cap: 0
+      list_capture_capped: "no"
+      evidence_state: ok
+      listed_now: "no"
+      now_gaps: "no"
+      list_line: ""
+      listed_after: "no"
+      after_gaps: "no"
+      add_state: not_run
+      add_access: ""
+      list_access: ""
+      list_name: ""
+      list_global: ""
+      entries_before: 0
+      destination_is_ip: "no"
+      destination_has_path: "no"
+      case_lookup_failed: "no"
+      widened_from: ""
+      case_variant_after: "no"
+      alerts_attached: 0
+      attach_ran: "no"
+      at_cap: "no"
+  - name: read_input
+    type: data.set
+    with:
+      alert_count: "{{ event.alerts | size | default: 0 }}"
+      case_id: "{{ inputs.case_id | default: '' | strip }}"
+      alert_id: "{{ event.alerts[0]._id | default: '' }}"
+  - # Every value is checked here, before any step keeps it: a value that fails is
+    # kept only as !invalid with the reason. The typed value and every alert are
+    # read. The first field an alert has is used, narrowest first: url.full,
+    # url.domain, destination.domain, dns.question.name, destination.ip. A ! marks
+    # an alert with none of them. Before the value is kept, a user name and
+    # password are replaced and the query and fragment are removed; an address
+    # whose user part cannot be told apart is marked invalid. The character lists
+    # start from an empty slice of a variable so that the editor can check the
+    # loops.
+    name: collect_candidates
+    type: data.set
+    with:
+      candidates: |-
+        {%- capture reported -%}
+        {%- assign typed = inputs.destination | default: '' -%}
+        {%- assign typed_code = typed | url_encode -%}
+        {%- if typed_code contains '%C2%A0' or typed_code contains '%E1%9A%80' or typed_code contains '%E2%80' or typed_code contains '%E2%81%9F' or typed_code contains '%E3%80%80' or typed_code contains '%EF%BB%BF' -%}<{%- else -%}{%- assign trimmed = typed | strip -%}{%- assign trimmed_code = trimmed | url_encode -%}{%- if trimmed_code contains '+' or trimmed_code contains '%09' or trimmed_code contains '%0A' or trimmed_code contains '%0B' or trimmed_code contains '%0C' or trimmed_code contains '%0D' -%}>space{%- else -%}{{- trimmed -}}{%- endif -%}{%- endif -%}{% echo ' ' %}
+        {%- for a in event.alerts -%}
+        {%- assign seen_field = a.url.full | default: a['url.full'] -%}
+        {%- assign t = seen_field | join: '' -%}
+        {%- if t == '' -%}{%- assign seen_field = a.url.domain | default: a['url.domain'] -%}{%- assign t = seen_field | join: '' -%}{%- endif -%}
+        {%- if t == '' -%}{%- assign seen_field = a.destination.domain | default: a['destination.domain'] -%}{%- assign t = seen_field | join: '' -%}{%- endif -%}
+        {%- if t == '' -%}{%- assign seen_field = a.dns.question.name | default: a['dns.question.name'] -%}{%- assign t = seen_field | join: '' -%}{%- endif -%}
+        {%- if t == '' -%}{%- assign seen_field = a.destination.ip | default: a['destination.ip'] -%}{%- assign t = seen_field | join: '' -%}{%- endif -%}
+        {%- if t == '' -%}!{% echo ' ' %}{%- else -%}{%- assign no_values = '' | split: '' -%}{%- assign values = no_values | concat: seen_field -%}{%- for x in values -%}{%- assign x_code = x | url_encode -%}{%- if x_code contains '%C2%A0' or x_code contains '%E1%9A%80' or x_code contains '%E2%80' or x_code contains '%E2%81%9F' or x_code contains '%E3%80%80' or x_code contains '%EF%BB%BF' -%}{{- x | replace: ' ', '%20' -}}{%- else -%}{%- assign kept = x | strip | replace: ' ', '%20' -%}{%- if kept == '' -%}!{%- else -%}{{- kept -}}{%- endif -%}{%- endif -%}{% echo ' ' %}{%- endfor -%}{%- endif -%}
+        {%- endfor -%}
+        {%- endcapture -%}
+        {%- assign items = reported | split: ' ' -%}
+        {%- assign seen = ' ' -%}
+        {%- assign good = ' ' -%}
+        {%- assign good_count = 0 -%}
+        {%- assign host_chars = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.' -%}
+        {%- assign letters = 'abcdefghijklmnopqrstuvwxyz' -%}
+        {%- assign path_chars = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~/%+=:,@()' -%}
+        {%- for item in items -%}
+        {%- assign v = item | strip -%}
+        {%- assign refuse = '' -%}
+        {%- assign item_code = item | url_encode -%}
+        {%- assign lead_code = item | split: '#' | first | default: '' | split: '?' | first | default: '' | url_encode -%}
+        {%- assign first_char = v | slice: 0, 1 -%}
+        {%- if first_char == '<' or item_code contains '%C2%A0' or item_code contains '%E1%9A%80' or item_code contains '%E2%80' or item_code contains '%E2%81%9F' or item_code contains '%E3%80%80' or item_code contains '%EF%BB%BF' -%}{%- assign refuse = 'bad_characters' -%}{%- endif -%}
+        {%- if lead_code contains '%5C' -%}{%- assign refuse = 'backslash' -%}{%- endif -%}
+        {%- if v == '>space' -%}{%- assign refuse = 'white_space' -%}{%- endif -%}
+        {%- assign start7 = v | slice: 0, 7 | downcase -%}
+        {%- assign start8 = v | slice: 0, 8 | downcase -%}
+        {%- assign web = 'no' -%}{%- if start7 == 'http://' or start8 == 'https://' -%}{%- assign web = 'yes' -%}{%- endif -%}
+        {%- if refuse == '' and web == 'no' -%}
+        {%- assign lead_part = v | split: '#' | first | default: '' | split: '?' | first | default: '' | split: '/' | first | default: '' -%}
+        {%- if lead_part contains '@' -%}{%- assign refuse = 'email' -%}
+        {%- elsif lead_part contains ':' -%}
+        {%- assign sch_name = lead_part | split: ':' | first | default: '' -%}
+        {%- assign sch_low = sch_name | downcase -%}
+        {%- assign initial = sch_low | slice: 0, 1 -%}
+        {%- assign sch_rest = lead_part | remove_first: sch_name | remove_first: ':' -%}
+        {%- assign colon = sch_rest | slice: 0, 1 -%}
+        {%- assign number = sch_rest | plus: 0 | floor -%}
+        {%- assign digits = number | append: '' -%}
+        {%- if initial != '' and letters contains initial -%}{%- unless sch_name contains '.' or sch_low == 'http' or sch_low == 'https' or colon == ':' or digits == sch_rest -%}{%- assign refuse = 'bad_scheme' -%}{%- endunless -%}{%- endif -%}
+        {%- endif -%}
+        {%- endif -%}
+        {%- if refuse != '' -%}{%- assign v = '!invalid' -%}{%- endif -%}
+        {%- assign unit = v | prepend: ' ' | append: ' ' -%}
+        {%- if v != '!' and refuse == '' and seen contains unit -%}{%- continue -%}{%- endif -%}
+        {%- if v != '!' and refuse == '' -%}{%- assign seen = seen | append: v | append: ' ' -%}{%- endif -%}
+        {%- assign reason = 'user_info' -%}
+        {%- assign scheme = '' -%}
+        {%- if refuse != '' -%}{%- assign reason = refuse -%}{%- endif -%}
+        {%- assign rest = v -%}
+        {%- assign has_scheme = 'no' -%}
+        {%- if v contains '://' -%}
+        {%- assign lead = v | split: '://' | first | default: '' -%}
+        {%- unless lead contains '/' or lead contains '?' or lead contains '#' -%}{%- assign has_scheme = 'yes' -%}{%- endunless -%}
+        {%- endif -%}
+        {%- if has_scheme == 'yes' -%}
+        {%- assign head = v | split: '://' | first | default: '' | downcase -%}
+        {%- if head == 'http' or head == 'https' -%}{%- assign scheme = v | split: '://' | first | append: '://' -%}{%- assign rest = v | remove_first: scheme -%}{%- else -%}{%- assign v = '!invalid' -%}{%- assign reason = 'bad_scheme' -%}{%- assign rest = '' -%}{%- endif -%}
+        {%- endif -%}
+        {%- if rest contains '@' -%}
+        {%- assign authority = rest | split: '/' | first | default: '' | split: '?' | first | default: '' | split: '#' | first | default: '' -%}
+        {%- assign after = rest | remove_first: authority -%}
+        {%- assign path = after | split: '?' | first | default: '' | split: '#' | first | default: '' -%}
+        {%- if authority contains '@' -%}
+        {%- assign host = authority | split: '@' | last -%}
+        {%- assign user_info = authority | remove: host -%}
+        {%- assign tail = authority | slice: -1 -%}
+        {%- assign bare = host | split: ':' | first | default: '' -%}
+        {%- assign v = scheme | append: 'REDACTED@' | append: host | append: after -%}
+        {%- if tail == '@' -%}{%- assign v = '!invalid' -%}{%- endif -%}
+        {%- if user_info contains ':' -%}{%- if path contains '@' -%}{%- assign v = '!invalid' -%}{%- endif -%}{%- unless bare contains '.' -%}{%- assign v = '!invalid' -%}{%- endunless -%}{%- endif -%}
+        {%- elsif authority contains ':' -%}
+        {%- assign parts = authority | split: ':' -%}
+        {%- assign port = parts[1] | default: '' -%}
+        {%- assign digits = port | plus: 0 | append: '' -%}
+        {%- assign bare = parts[0] | default: '' -%}
+        {%- if digits != port or path contains '@' -%}{%- assign v = '!invalid' -%}{%- endif -%}
+        {%- unless bare contains '.' -%}{%- assign v = '!invalid' -%}{%- endunless -%}
+        {%- endif -%}
+        {%- endif -%}
+        {%- if v != '!invalid' and v != '!' -%}
+        {%- assign no_fragment = v | split: '#' | first | default: '' -%}
+        {%- assign no_query = no_fragment | split: '?' | first | default: '' -%}
+        {%- assign masked = no_query -%}
+        {%- if no_query != no_fragment -%}{%- assign masked = masked | append: '?[query-removed]' -%}{%- endif -%}
+        {%- if no_fragment != v -%}{%- assign masked = masked | append: '#[fragment-removed]' -%}{%- endif -%}
+        {%- assign v = masked -%}
+        {%- endif -%}
+        {%- if v != '!' and v != '' -%}
+        {%- assign why = '' -%}
+        {%- if v == '!invalid' -%}{%- assign why = reason -%}
+        {%- else -%}
+        {%- assign k = v | split: '#' | first | default: '' | split: '?' | first | default: '' -%}
+        {%- assign low = '' -%}
+        {%- assign rest = v -%}
+        {%- assign head = v | slice: 0, 8 | downcase -%}
+        {%- if head == 'https://' -%}{%- assign low = 'https://' -%}{%- assign k = k | remove_first: scheme -%}{%- assign rest = v | remove_first: scheme -%}{%- endif -%}
+        {%- assign head = v | slice: 0, 7 | downcase -%}
+        {%- if head == 'http://' -%}{%- assign low = 'http://' -%}{%- assign k = k | remove_first: scheme -%}{%- assign rest = v | remove_first: scheme -%}{%- endif -%}
+        {%- assign front = k | split: '/' | first | default: '' -%}
+        {%- assign p = k | remove_first: front -%}
+        {%- assign h = front | split: '@' | last | default: '' -%}
+        {%- assign parts = h | split: ':' -%}
+        {%- if parts.size == 2 -%}
+        {%- assign port = parts[1] -%}
+        {%- assign number = port | plus: 0 | floor -%}
+        {%- assign digits = number | append: '' -%}
+        {%- assign tail = h | slice: -1 -%}
+        {%- if digits == port and number >= 0 and number <= 65535 and tail != ':' -%}{%- assign h = parts[0] -%}{%- endif -%}
+        {%- endif -%}
+        {%- assign host = h | downcase -%}
+        {%- assign tail = host | slice: -1 -%}
+        {%- if tail == '.' -%}{%- assign keep = host | size | minus: 1 -%}{%- assign host = host | slice: 0, keep -%}{%- endif -%}
+        {%- assign key = host | append: p -%}
+        {%- assign tail = key | slice: -1 -%}
+        {%- if tail == '/' -%}{%- assign keep = key | size | minus: 1 -%}{%- assign key = key | slice: 0, keep -%}{%- endif -%}
+        {%- assign head = p | slice: 0, 2 -%}
+        {%- assign size = key | size -%}
+        {%- assign unit = key | prepend: ' ' | append: ' ' -%}
+        {%- assign known = 'no' -%}{%- if good contains unit -%}{%- assign known = 'yes' -%}{%- endif -%}
+        {%- if head == '//' -%}{%- assign why = 'empty_path_segment' -%}
+        {%- elsif size > 1024 -%}{%- assign why = 'too_long' -%}
+        {%- elsif host == '' -%}{%- assign why = 'not_a_host' -%}
+        {%- elsif good_count >= 20 and known == 'no' -%}{%- assign why = 'too_many' -%}
+        {%- else -%}
+        {%- assign chars = variables.destination | slice: 0, 0 | append: h | split: '' -%}
+        {%- for ch in chars -%}{%- unless host_chars contains ch -%}{%- assign why = 'bad_characters' -%}{%- break -%}{%- endunless -%}{%- endfor -%}
+        {%- assign chars = variables.destination | slice: 0, 0 | append: p | split: '' -%}
+        {%- for ch in chars -%}{%- unless path_chars contains ch -%}{%- assign why = 'bad_characters' -%}{%- break -%}{%- endunless -%}{%- endfor -%}
+        {%- if why == '' -%}{%- unless good contains unit -%}{%- assign good = good | append: key | append: ' ' -%}{%- assign good_count = good_count | plus: 1 -%}{%- endunless -%}{%- endif -%}
+        {%- endif -%}
+        {%- if why == '' -%}
+        {%- assign authority = rest | split: '/' | first | default: '' | split: '?' | first | default: '' | split: '#' | first | default: '' -%}
+        {%- assign after = rest | remove_first: authority -%}
+        {%- assign shown = authority | split: '@' | last | default: '' | downcase -%}
+        {%- assign tail = shown | slice: -1 -%}
+        {%- if tail == '.' -%}{%- assign keep = shown | size | minus: 1 -%}{%- assign shown = shown | slice: 0, keep -%}{%- endif -%}
+        {%- if authority contains '@' -%}{%- assign shown = 'REDACTED@' | append: shown -%}{%- endif -%}
+        {%- assign shown = shown | append: after -%}
+        {%- assign tail = shown | slice: -1 -%}
+        {%- if tail == '/' -%}{%- assign keep = shown | size | minus: 1 -%}{%- assign shown = shown | slice: 0, keep -%}{%- endif -%}
+        {%- if shown == key -%}{%- assign v = key -%}{%- else -%}{%- assign v = key | append: '|' | append: low | append: shown -%}{%- endif -%}
+        {%- endif -%}
+        {%- endif -%}
+        {%- if why != '' -%}{%- assign v = '!invalid:' | append: why -%}{%- endif -%}
+        {%- endif -%}
+        {{- v -}}{% echo ' ' %}
+        {%- endfor -%}
+  - # Each value arrives already normalised: the entry to submit, then after a |
+    # the reported form when the entry is wider. Equal entries count once.
+    name: normalise_candidates
+    type: data.set
+    with:
+      destinations_found: |-
+        {%- assign found = ' ' -%}
+        {%- assign items = variables.candidates | split: ' ' -%}
+        {%- for raw in items -%}
+        {%- assign v = raw | strip -%}
+        {%- if v != '' and v != '!' -%}
+        {%- assign t = v | split: '|' | first -%}
+        {%- assign unit = t | prepend: ' ' | append: ' ' -%}
+        {%- unless found contains unit -%}{%- assign found = found | append: t | append: ' ' -%}{%- endunless -%}
+        {%- endif -%}
+        {%- endfor -%}
+        {{- found | strip -}}
+      widened_from: |-
+        {%- assign found = ' ' -%}
+        {%- assign items = variables.candidates | split: ' ' -%}
+        {%- for raw in items -%}
+        {%- assign parts = raw | strip | split: '|' -%}
+        {%- if parts.size == 2 -%}
+        {%- assign t = parts[1] -%}
+        {%- assign unit = t | prepend: ' ' | append: ' ' -%}
+        {%- unless found contains unit -%}{%- assign found = found | append: t | append: ' ' -%}{%- endunless -%}
+        {%- endif -%}
+        {%- endfor -%}
+        {{- found | strip -}}
+      alerts_without_destination: |-
+        {%- assign items = variables.candidates | split: ' ' -%}
+        {%- assign missing = 0 -%}
+        {%- for x in items -%}{%- if x == '!' -%}{%- assign missing = missing | plus: 1 -%}{%- endif -%}{%- endfor -%}
+        {{- missing -}}
+  - name: select_destination
+    type: data.set
+    with:
+      destination: "{% assign items = variables.destinations_found | split: ' ' %}{% if items.size == 1 %}{{ variables.destinations_found }}{% endif %}"
+  - name: fail_on_no_destination
+    type: workflow.fail
+    if: "${{ variables.destinations_found == '' }}"
+    with:
+      message: "No destination to block. An alert run needs url.full, url.domain, destination.domain, dns.question.name or destination.ip on the alerts; a manual run needs the destination input. Nothing was changed."
+  - name: fail_on_several_destinations
+    type: workflow.fail
+    if: "${{ variables.destination == '' and variables.destinations_found != '' }}"
+    with:
+      message: "This run names more than one destination ({{ variables.destinations_found | replace: '!invalid:too_many', '(more values, not checked)' | replace: '!invalid:user_info', '(unusable value)' | replace: '!invalid:backslash', '(unusable value)' | replace: '!invalid:bad_scheme', '(unusable value)' | replace: '!invalid:bad_characters', '(unusable value)' | replace: '!invalid:email', '(unusable value)' | replace: '!invalid:white_space', '(unusable value)' | replace: '!invalid:empty_path_segment', '(unusable value)' | replace: '!invalid:too_long', '(unusable value)' | replace: '!invalid:not_a_host', '(unusable value)' | truncate: 500 }}). The workflow blocks one destination per run so each gets its own approval. Run it by hand once per destination with the destination input. Nothing was changed."
+  - # Only plain ASCII domain names, URLs and bare public IPv4 addresses pass:
+    # after an address, a path would be read by the service as an address range.
+    # The length is checked before the characters.
+    name: validate_destination
+    type: data.set
+    with:
+      destination_state: |-
+        {%- assign d = variables.destination -%}
+        {%- assign size = d | size -%}
+        {%- assign mark = d | slice: 0, 1 -%}
+        {%- if mark == '!' -%}{{- d | split: ':' | last -}}
+        {%- elsif size > 1024 -%}too_long
+        {%- else -%}
+        {%- assign host = d | split: '/' | first -%}
+        {%- assign path = d | remove_first: host -%}
+        {%- assign letters = 'abcdefghijklmnopqrstuvwxyz' -%}
+        {%- assign host_chars = 'abcdefghijklmnopqrstuvwxyz0123456789-_.' -%}
+        {%- assign path_chars = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~/%+=:,@()' -%}
+        {%- assign state = 'ok' -%}
+        {%- assign chars = host | split: '' -%}
+        {%- for ch in chars -%}{%- unless host_chars contains ch -%}{%- assign state = 'bad_characters' -%}{%- endunless -%}{%- endfor -%}
+        {%- assign chars = path | split: '' -%}
+        {%- for ch in chars -%}{%- unless path_chars contains ch -%}{%- assign state = 'bad_characters' -%}{%- endunless -%}{%- endfor -%}
+        {%- assign labels = host | split: '.' -%}
+        {%- assign host_size = host | size -%}
+        {%- assign first = host | slice: 0, 1 -%}
+        {%- assign tail = host | slice: -1 -%}
+        {%- if state == 'ok' -%}
+        {%- if labels.size < 2 or host_size > 253 or first == '.' or tail == '.' or host contains '..' -%}{%- assign state = 'not_a_host' -%}{%- endif -%}
+        {%- for label in labels -%}
+        {%- assign n = label | size -%}
+        {%- assign a = label | slice: 0, 1 -%}
+        {%- assign z = label | slice: -1 -%}
+        {%- if n > 63 or a == '-' or z == '-' -%}{%- assign state = 'not_a_host' -%}{%- endif -%}
+        {%- endfor -%}
+        {%- endif -%}
+        {%- if state == 'ok' -%}
+        {%- assign top = labels | last | slice: 0, 1 -%}
+        {%- unless letters contains top -%}
+        {%- if labels.size != 4 -%}{%- assign state = 'not_a_host' -%}
+        {%- else -%}
+        {%- for label in labels -%}
+        {%- assign num = label | plus: 0 -%}
+        {%- assign back = num | append: '' -%}
+        {%- if back != label or num > 255 -%}{%- assign state = 'not_a_host' -%}{%- endif -%}
+        {%- endfor -%}
+        {%- assign o1 = labels[0] | plus: 0 -%}
+        {%- assign o2 = labels[1] | plus: 0 -%}
+        {%- assign o3 = labels[2] | plus: 0 -%}
+        {%- if state == 'ok' -%}
+        {%- if o1 == 0 or o1 == 10 or o1 == 127 or o1 >= 224 -%}{%- assign state = 'non_public_ip' -%}
+        {%- elsif o1 == 169 and o2 == 254 -%}{%- assign state = 'non_public_ip' -%}
+        {%- elsif o1 == 192 and o2 == 168 -%}{%- assign state = 'non_public_ip' -%}
+        {%- elsif o1 == 172 and o2 >= 16 and o2 <= 31 -%}{%- assign state = 'non_public_ip' -%}
+        {%- elsif o1 == 100 and o2 >= 64 and o2 <= 127 -%}{%- assign state = 'non_public_ip' -%}
+        {%- elsif o1 == 192 and o2 == 0 and o3 == 0 -%}{%- assign state = 'non_public_ip' -%}
+        {%- elsif o1 == 192 and o2 == 0 and o3 == 2 -%}{%- assign state = 'non_public_ip' -%}
+        {%- elsif o1 == 198 and o2 == 51 and o3 == 100 -%}{%- assign state = 'non_public_ip' -%}
+        {%- elsif o1 == 203 and o2 == 0 and o3 == 113 -%}{%- assign state = 'non_public_ip' -%}
+        {%- elsif o1 == 198 and o2 >= 18 and o2 <= 19 -%}{%- assign state = 'non_public_ip' -%}
+        {%- endif -%}
+        {%- endif -%}
+        {%- if state == 'ok' and path != '' -%}{%- assign state = 'ip_with_path' -%}{%- endif -%}
+        {%- endif -%}
+        {%- endunless -%}
+        {%- endif -%}
+        {{- state -}}
+        {%- endif -%}
+  - name: fail_on_invalid_destination
+    type: workflow.fail
+    if: "${{ variables.destination_state != 'ok' }}"
+    with:
+      message: "The destination was rejected ({{ variables.destination_state }}).{% if variables.destination_state == 'ip_with_path' %} Address ranges and URLs with a path on an IP address are not supported: enter the bare address to block it.{% endif %}{% if variables.destination_state == 'backslash' %} The address has a backslash, which browsers read as /, so it is not clear which host is meant.{% endif %}{% if variables.destination_state == 'user_info' %} The part before the @ cannot be told apart from the host name. Remove the user name and password.{% endif %}{% if variables.destination_state == 'email' %} It looks like an email address. If the whole mail domain should be blocked, enter the domain alone.{% endif %}{% if variables.destination_state == 'white_space' %} It has a space or line break inside. Give one destination per run.{% endif %}{% if variables.destination_state == 'bad_scheme' %} Only http and https URLs, or a plain domain name or address, are accepted.{% endif %}{% if variables.destination_state == 'bad_characters' %} A character is not supported, or the port is not a number from 0 to 65535. A URL path may use only letters, digits and - . _ ~ / % + = : , @ ( ), so a path with & or ; is refused: to block the whole site, enter the domain alone.{% endif %} Give one domain name, URL or public IPv4 address in plain ASCII, up to 1024 characters. International domain names must be in their xn-- form. Nothing was changed."
+  - # A protected domain, a subdomain of one and a parent domain of one are never
+    # submitted: a domain entry can also cover its subdomains.
+    name: check_protected
+    type: data.set
+    with:
+      protected_check: |-
+        {%- capture joined -%}{{ consts.builtin_protected_domains }},{{ consts.protected_domains }}{%- endcapture -%}
+        {%- assign raw = joined | downcase -%}
+        {%- assign raw = raw | url_encode | replace: '%0D', ',' | replace: '%0A', ',' | replace: '%09', ',' | url_decode | replace: ';', ',' | replace: ' ', ',' -%}
+        {%- assign items = raw | split: ',' -%}
+        {%- assign allowed = 'abcdefghijklmnopqrstuvwxyz0123456789-_.' -%}
+        {%- assign letters = 'abcdefghijklmnopqrstuvwxyz' -%}
+        {%- assign host = variables.destination | split: '/' | first -%}
+        {%- assign dot_host = host | prepend: '.' -%}
+        {%- assign host_len = dot_host | size -%}
+        {%- assign result = 'no' -%}
+        {%- assign bad = '' -%}
+        {%- assign position = 0 | minus: 0 -%}
+        {%- assign builtin_items = consts.builtin_protected_domains | split: ',' -%}
+        {%- assign skipped = builtin_items.size -%}
+        {%- assign bad_at = 0 -%}
+        {%- for item in items -%}
+        {%- if item != '' -%}{%- assign position = position | plus: 1 -%}{%- endif -%}
+        {%- assign bare = item -%}
+        {%- if item contains '://' -%}{%- assign lead = item | split: '://' | first -%}{%- unless lead contains '/' or lead contains '?' or lead contains '#' -%}{%- assign bare = item | remove_first: lead | remove_first: '://' -%}{%- endunless -%}{%- endif -%}
+        {%- assign authority = bare | split: '/' | first | default: '' -%}
+        {%- assign after = bare | remove_first: authority -%}
+        {%- assign p = authority | split: ':' | first | default: '' -%}
+        {%- assign entry_code = item | split: '#' | first | default: '' | split: '?' | first | default: '' | url_encode -%}
+        {%- assign unclear = 'no' -%}
+        {%- if item != bare -%}{%- assign lead = item | split: '://' | first -%}{%- unless lead == 'http' or lead == 'https' -%}{%- assign unclear = 'yes' -%}{%- endunless -%}{%- endif -%}
+        {%- if entry_code contains '%5C' or authority contains '@' -%}{%- assign unclear = 'yes' -%}{%- endif -%}
+        {%- if authority contains ':' -%}
+        {%- assign parts = authority | split: ':' -%}
+        {%- assign port = parts[1] | default: '' -%}
+        {%- assign number = port | plus: 0 | floor -%}
+        {%- assign digits = number | append: '' -%}
+        {%- assign tail = authority | slice: -1 -%}
+        {%- if parts.size != 2 or digits != port or number < 0 or number > 65535 or tail == ':' -%}{%- assign unclear = 'yes' -%}{%- endif -%}
+        {%- endif -%}
+        {%- assign head = p | slice: 0, 2 -%}
+        {%- if head == '*.' -%}{%- assign p = p | slice: 2, 1000 -%}{%- endif -%}
+        {%- assign head = p | slice: 0, 1 -%}
+        {%- if head == '.' -%}{%- assign p = p | slice: 1, 1000 -%}{%- endif -%}
+        {%- assign tail = p | slice: -1 -%}
+        {%- if tail == '.' -%}{%- assign keep = p | size | minus: 1 -%}{%- assign p = p | slice: 0, keep -%}{%- endif -%}
+        {%- if item != '' and p == '' -%}{%- assign unclear = 'yes' -%}{%- endif -%}
+        {%- if unclear == 'yes' -%}{%- assign bad = item -%}{%- assign bad_at = position | minus: skipped -%}{%- endif -%}
+        {%- if p != '' -%}
+        {%- assign chars = p | split: '' -%}
+        {%- for ch in chars -%}{%- unless allowed contains ch -%}{%- assign bad = item -%}{%- assign bad_at = position | minus: skipped -%}{%- endunless -%}{%- endfor -%}
+        {%- unless p contains '.' -%}{%- assign bad = item -%}{%- assign bad_at = position | minus: skipped -%}{%- endunless -%}
+        {%- assign top = p | split: '.' | last | default: '' | slice: 0, 1 -%}
+        {%- if after != '' and after != '/' -%}{%- unless letters contains top -%}{%- assign bad = item -%}{%- assign bad_at = position | minus: skipped -%}{%- endunless -%}{%- endif -%}
+        {%- unless letters contains top -%}
+        {%- assign labels = p | split: '.' -%}
+        {%- assign o1 = labels[0] | plus: 0 -%}
+        {%- assign o2 = labels[1] | plus: 0 -%}
+        {%- assign o3 = labels[2] | plus: 0 -%}
+        {%- assign o4 = labels[3] | plus: 0 -%}
+        {%- assign plain = o1 | append: '.' | append: o2 | append: '.' | append: o3 | append: '.' | append: o4 -%}
+        {%- if plain != p or o1 > 255 or o2 > 255 or o3 > 255 or o4 > 255 -%}{%- assign bad = item -%}{%- assign bad_at = position | minus: skipped -%}{%- endif -%}
+        {%- endunless -%}
+        {%- assign dot_p = p | prepend: '.' -%}
+        {%- assign p_len = dot_p | size -%}
+        {%- assign start = host | size | minus: p_len -%}
+        {%- if host == p -%}{%- assign result = 'yes' -%}{%- elsif start >= 0 -%}{%- assign end_of_host = host | slice: start, p_len -%}{%- if end_of_host == dot_p -%}{%- assign result = 'yes' -%}{%- endif -%}{%- endif -%}
+        {%- assign p_start = p | size | minus: host_len -%}
+        {%- if result == 'no' and p_start >= 0 -%}{%- assign end_of_p = p | slice: p_start, host_len -%}{%- if end_of_p == dot_host -%}{%- assign result = 'parent' -%}{%- endif -%}{%- endif -%}
+        {%- endif -%}
+        {%- endfor -%}
+        {%- if bad == '' -%}{{- result -}}
+        {%- else -%}
+        {%- assign shown = bad -%}
+        {%- assign wrapped = raw | prepend: ',' | append: ',' -%}
+        {%- assign key = bad | prepend: ',' | append: ',' -%}
+        {%- assign before = wrapped | split: key | first | default: '' -%}
+        {%- assign later = wrapped | remove_first: before | remove_first: key -%}
+        {%- if later contains '@' or before contains '?' or before contains '#' -%}{%- unless bad contains '@' or bad contains '?' or bad contains '#' -%}{%- assign shown = '[hidden]' -%}{%- endunless -%}{%- endif -%}
+        {%- if shown contains '@' -%}{%- assign end_char = shown | slice: -1 -%}{%- assign after_at = shown | split: '@' | last | default: '' -%}{%- if end_char == '@' -%}{%- assign after_at = '' -%}{%- endif -%}{%- assign shown = 'REDACTED@' | append: after_at -%}{%- endif -%}
+        {%- assign shown = shown | split: '#' | first | default: '' | split: '?' | first | default: '' -%}
+        {%- assign prefix = '' -%}
+        {%- if shown contains '://' -%}{%- assign prefix = shown | split: '://' | first | default: '' | append: '://' -%}{%- assign shown = shown | remove_first: prefix -%}{%- endif -%}
+        {%- assign authority = shown | split: '/' | first | default: '' -%}
+        {%- if authority contains ':' -%}
+        {%- assign name = authority | split: ':' | first | default: '' -%}
+        {%- assign port = authority | remove_first: name | remove_first: ':' -%}
+        {%- assign number = port | plus: 0 | floor -%}
+        {%- assign digits = number | append: '' -%}
+        {%- if digits != port -%}{%- assign shown = name | append: ':[hidden]' -%}{%- endif -%}
+        {%- endif -%}
+        {%- assign shown = prefix | append: shown | truncate: 300 -%}
+        bad_entry|{% if bad_at > 0 %}entry {{ bad_at }}{% else %}a built-in entry{% endif %}: {{ shown | json }}
+        {%- endif -%}
+  - # A validated destination whose last label starts with a digit is an IPv4
+    # address; the approval names what such an entry can affect.
+    name: classify_destination
+    type: data.set
+    with:
+      destination_is_ip: |-
+        {%- assign top = variables.destination | split: '/' | first | split: '.' | last | slice: 0, 1 -%}
+        {%- if '0123456789' contains top -%}yes{%- else -%}no{%- endif -%}
+      destination_has_path: "{% if variables.destination contains '/' %}yes{% else %}no{% endif %}"
+  - name: read_protected_check
+    type: data.set
+    with:
+      protected_state: "{{ variables.protected_check | split: '|' | first }}"
+      protected_entry: "{{ variables.protected_check | remove_first: 'bad_entry|' }}"
+  - name: fail_on_bad_protected_entry
+    type: workflow.fail
+    if: "${{ variables.protected_state == 'bad_entry' }}"
+    with:
+      message: "The protected_domains const of this workflow has an entry that is not a domain name (an address range is not one): {{ variables.protected_entry }}. Edit that const to plain domain names such as corp.example.com, separated by commas or new lines. Nothing was changed."
+  - name: fail_on_protected_destination
+    type: workflow.fail
+    if: "${{ variables.protected_state != 'no' }}"
+    with:
+      message: "{{ variables.destination }} is on the protected list, or is a parent domain of a protected domain, so this workflow does not block it. Nothing was changed."
+  - # The list itself is read first: only a block list is written to.
+    name: read_target_list
+    type: cisco_secure_access.listDestinationLists
+    connector-id: __install__.cisco-secure-access-connector
+    with:
+      destinationListId: "${{ consts.destination_list_id }}"
+      page: 1
+      limit: 100
+    on-failure:
+      retry:
+        max-attempts: 2
+        delay: "3s"
+      continue: true
+  - name: check_target_list
+    type: data.set
+    with:
+      list_state: |-
+        {%- assign list = steps.read_target_list.output.data | first -%}
+        {%- if steps.read_target_list.error or list == nil -%}unreadable
+        {%- elsif list.access != 'block' -%}not_block
+        {%- else -%}ok
+        {%- endif -%}
+      list_access: "{% assign list = steps.read_target_list.output.data | first %}{{ list.access | default: '' }}"
+      list_name: "{% assign list = steps.read_target_list.output.data | first %}{{ list.name | default: '' }}"
+      list_global: "{% assign list = steps.read_target_list.output.data | first %}{{ list.isGlobal }}"
+  - name: fail_if_target_unreadable
+    type: workflow.fail
+    if: "${{ variables.list_state == 'unreadable' }}"
+    with:
+      message: "Cisco Secure Access destination list {{ consts.destination_list_id }} could not be read: {{ steps.read_target_list.error.message | default: 'no list returned' | truncate: 300 }}. Check the destination_list_id const of this workflow and the connector's API key. Nothing was changed."
+  - name: fail_if_target_not_block
+    type: workflow.fail
+    if: "${{ variables.list_state != 'ok' }}"
+    with:
+      message: "Destination list {{ consts.destination_list_id }} is not a block list (access: {{ variables.list_access | default: 'not reported' }}), so this workflow does not add to it. Set the destination_list_id const of this workflow to a block list. Nothing was changed."
+  - # One wording of the list for the approval and every case comment.
+    name: describe_target
+    type: data.set
+    with:
+      list_line: "Destination list: `{{ variables.list_name | replace: \"`\", \"\" | truncate: 100 | json }}`, ID {{ consts.destination_list_id }}, {% assign g = variables.list_global | append: '' %}{% if g == 'true' %}**global list: it can affect the whole organisation**{% elsif g == 'false' %}not a global list{% else %}global flag not reported{% endif %}."
+  - # The first page of entries gives the number of entries before any change.
+    name: read_list_first
+    type: cisco_secure_access.listDestinations
+    connector-id: __install__.cisco-secure-access-connector
+    with:
+      destinationListId: "${{ consts.destination_list_id }}"
+      page: 1
+      limit: 100
+    on-failure:
+      retry:
+        max-attempts: 2
+        delay: "3s"
+      continue: true
+  - name: check_first_read
+    type: data.set
+    with:
+      first_read: "{% assign total = steps.read_list_first.output.meta.total %}{% if steps.read_list_first.error or total == nil %}failed{% else %}ok{% endif %}"
+  - name: fail_if_list_unreadable
+    type: workflow.fail
+    if: "${{ variables.first_read == 'failed' }}"
+    with:
+      message: "The entries of Cisco Secure Access destination list {{ consts.destination_list_id }} could not be read: {{ steps.read_list_first.error.message | default: 'no total count returned' | truncate: 300 }}. Check the destination_list_id const of this workflow and the connector's API key. Nothing was changed."
+  - # The most pages a run reads: max_pages, and never more than page_numbers
+    # lists.
+    name: set_page_cap
+    type: data.set
+    with:
+      page_cap: |-
+        {%- assign cap = consts.max_pages | plus: 0 -%}
+        {%- assign have = consts.page_numbers | split: ' ' | size -%}
+        {%- if have < cap -%}{%- assign cap = have -%}{%- endif -%}
+        {{- cap -}}
+  - name: plan_before
+    type: data.set
+    with:
+      page_count: |-
+        {%- assign n = steps.read_list_first.output.meta.total | default: 0 | plus: 99 | divided_by: 100 | floor -%}
+        {%- if n < 1 -%}{%- assign n = 1 -%}{%- endif -%}
+        {%- assign cap = variables.page_cap | plus: 0 -%}
+        {%- if n > cap -%}{%- assign n = cap -%}{%- endif -%}
+        {{- n -}}
+      capped: |-
+        {%- assign total = steps.read_list_first.output.meta.total | default: 0 | plus: 0 -%}
+        {%- assign cap = variables.page_cap | plus: 0 -%}
+        {%- assign limit = cap | times: 100 -%}
+        {%- if total > limit -%}yes{%- else -%}no{%- endif -%}
+      at_cap: |-
+        {%- assign total = steps.read_list_first.output.meta.total | default: 0 | plus: 0 -%}
+        {%- assign cap = variables.page_cap | plus: 0 -%}
+        {%- assign limit = cap | times: 100 -%}
+        {%- if total == limit -%}yes{%- else -%}no{%- endif -%}
+  - name: keep_entries_before
+    type: data.set
+    with:
+      entries_before: "{{ steps.read_list_first.output.meta.total | default: 0 }}"
+      list_capture_capped: "{{ variables.capped }}"
+  - name: list_pages_before
+    type: data.set
+    with:
+      page_list: |-
+        {%- assign n = variables.page_count | plus: 0 -%}
+        {%- assign all = consts.page_numbers | split: ' ' -%}
+        {{- all | slice: 0, n | join: ' ' -}}
+  - name: look_for_alert_case
+    type: if
+    condition: "${{ variables.case_id == '' and variables.alert_id != '' }}"
+    steps:
+      - name: find_alert_case
+        type: cases.getCasesByAlertId
+        with:
+          alert_id: "{{ variables.alert_id }}"
+          owner: securitySolution
+        on-failure:
+          retry:
+            max-attempts: 2
+            delay: "3s"
+          continue: true
+      - # An open or in-progress case of the alert is reused; a closed one is not. A
+        # failed lookup is remembered and said in the case and the approval.
+        name: set_alert_case
+        type: data.set
+        with:
+          case_id: |-
+            {%- assign picked = '' -%}
+            {%- for k in steps.find_alert_case.output.cases -%}
+            {%- if picked == '' and k.status != 'closed' -%}{%- assign picked = k.id -%}{%- endif -%}
+            {%- endfor -%}
+            {{- picked -}}
+          case_lookup_failed: "{% if steps.find_alert_case.error %}yes{% else %}no{% endif %}"
+  - name: create_case_if_none
+    type: if
+    condition: "${{ variables.case_id == '' }}"
+    steps:
+      - name: create_case
+        type: cases.createCase
+        with:
+          title: "Block destination on Cisco Secure Access: {% assign shown = variables.destination | replace: '.', '[.]' %}{% assign n = shown | size %}{% if n > 118 %}{% assign shown = shown | slice: 0, 115 %}{% assign one = shown | slice: -1 %}{% assign two = shown | slice: -2, 2 %}{% if one == '[' %}{% assign shown = shown | slice: 0, 114 %}{% elsif two == '[.' %}{% assign shown = shown | slice: 0, 113 %}{% endif %}{{ shown }}...{% else %}{{ shown }}{% endif %}"
+          description: "Request to add `{{ variables.destination }}` to Cisco Secure Access destination list {{ consts.destination_list_id }}. This case holds the list contents read before any change, and the result of the run."
+          owner: securitySolution
+          severity: high
+          tags:
+            - cisco-secure-access
+            - containment
+          settings:
+            syncAlerts: false
+            extractObservables: false
+        on-failure:
+          continue: true
+      - # Without a case every case comment is skipped, and the run ends failed.
+        name: set_new_case
+        type: data.set
+        with:
+          case_id: "{{ steps.create_case.output.case.id | default: '' }}"
+          evidence_state: "{% if steps.create_case.error or steps.create_case.output.case.id == nil %}incomplete{% else %}{{ variables.evidence_state }}{% endif %}"
+      - name: attach_if_alert_run
+        type: if
+        condition: "${{ variables.alert_id != '' and variables.case_id != '' }}"
+        steps:
+          - # At most max_attached_alerts alerts are attached; the destinations of all
+            # alerts were already read.
+            name: list_alert_refs
+            type: data.set
+            with:
+              attach_ran: "yes"
+              alert_refs: "[{% for a in event.alerts limit: consts.max_attached_alerts %}{% unless forloop.first %},{% endunless %}{\"alertId\":{{ a._id | json }},\"index\":{{ a._index | json }}}{% endfor %}]"
+          - # One call for all alerts: either all are attached or none. A later run for
+            # the same alert then finds this case. Alert status is not synced.
+            name: attach_alerts
+            type: cases.addAlerts
+            with:
+              case_id: "{{ variables.case_id }}"
+              alerts: "${{ variables.alert_refs | json_parse }}"
+            on-failure:
+              continue: true
+          - name: count_attached
+            type: data.set
+            with:
+              alerts_attached: "{% if steps.attach_alerts.error %}0{% else %}{{ variables.alert_refs | json_parse | size }}{% endif %}"
+  - name: record_request
+    type: cases.addComment
+    if: "${{ variables.case_id != '' }}"
+    with:
+      case_id: "{{ variables.case_id }}"
+      comment: |-
+        **Request to block a destination on Cisco Secure Access**
+        Entry requested: `{{ variables.destination }}`
+        {{ variables.list_line }}
+        Entries on the list before any change: {{ variables.entries_before }}.
+        {% assign alerts = variables.alert_count | plus: 0 %}{% if alerts > 0 %}Alerts attached to the case by this run: {{ variables.alerts_attached }} of {{ variables.alert_count }}.{% if variables.attach_ran != 'yes' %} This run did not create the case, so it attaches none.{% endif %}{% assign most = consts.max_attached_alerts | plus: 0 %}{% if alerts > most %} At most {{ consts.max_attached_alerts }} alerts are attached; the destinations of all {{ variables.alert_count }} were read.{% endif %}{% endif %}{% if variables.case_lookup_failed == 'yes' %}
+
+        Existing cases for the alert could not be checked, so a second case may exist.{% endif %}
+        {% if variables.at_cap == 'yes' %}The list is at the most this workflow checks ({{ variables.page_cap }} pages of 100 entries). With one more entry the read back can miss it, and the run can then end as requested, not confirmed although the entry was saved.{% endif %}
+
+        {% if variables.widened_from != '' %}**The block is wider than the reported URL.** A port, query string, fragment or user name is not part of the entry. Reported, with query, fragment and user name hidden:
+
+        ~~~json
+        {% assign items = variables.widened_from | split: ' ' %}{% for v in items limit: 5 %}{{ v | replace: 'query-removed', 'query removed' | replace: 'fragment-removed', 'fragment removed' | truncate: 300 | json }}
+        {% endfor %}~~~{% assign total = items | size %}{% if total > 5 %}
+        Further reported values not shown: {{ total | minus: 5 }}.{% endif %}{% assign alerts = variables.alert_count | plus: 0 %}{% if alerts > 0 %}
+        The full reported URL is on the alert.{% endif %}{% endif %}
+    on-failure:
+      continue: true
+  - name: check_request_note
+    type: data.set
+    with:
+      evidence_state: "{% if steps.record_request.error %}incomplete{% else %}{{ variables.evidence_state }}{% endif %}"
+  - # Page 1 is the first read. The contents of the list go to the case before the
+    # approval, so they stay even if the request is declined. A failed read or
+    # write is remembered and fails the run at the end.
+    name: save_list_before
+    type: foreach
+    foreach: "{{ variables.page_list | split: ' ' | json }}"
+    steps:
+      - name: read_before_page_if_later
+        type: if
+        condition: "${{ foreach.item != '1' }}"
+        steps:
+          - name: read_before_page
+            type: cisco_secure_access.listDestinations
+            connector-id: __install__.cisco-secure-access-connector
+            with:
+              destinationListId: "${{ consts.destination_list_id }}"
+              page: "${{ foreach.item | plus: 0 }}"
+              limit: 100
+            on-failure:
+              retry:
+                max-attempts: 2
+                delay: "3s"
+              continue: true
+      - name: record_before_page
+        type: cases.addComment
+        if: "${{ variables.case_id != '' }}"
+        with:
+          case_id: "{{ variables.case_id }}"
+          comment: |-
+            **Cisco Secure Access destination list {{ consts.destination_list_id }} before any change**, page {{ foreach.item }} of {{ variables.page_count }}
+            Entries in the list: {{ variables.entries_before }}.{% if variables.capped == 'yes' %} Only the first {{ variables.page_cap }} pages of 100 entries are read and saved.{% endif %}
+            {% if foreach.item == '1' %}{% assign rows = steps.read_list_first.output.data %}{% else %}{% assign rows = steps.read_before_page.output.data %}{% endif %}{% if steps.read_before_page.error %}This page could not be read.{% else %}{% assign n = rows | size %}{% if n == 0 %}This page has no entries.{% endif %}{% endif %}
+
+            ~~~json
+            {% for e in rows %}{% assign d = e.destination | truncate: 180 | json %}{% assign n = d | size %}{% if n > 190 %}{% assign d = e.destination | truncate: 30 | json %}{% endif %}{"destination":{{ d }},"type":{{ e.type | truncate: 20 | json }},"createdAt":{{ e.createdAt | truncate: 30 | json }}}
+            {% endfor %}~~~
+        on-failure:
+          continue: true
+      - name: check_before_page
+        type: data.set
+        with:
+          listed_before: |-
+            {%- assign target = variables.destination -%}
+            {%- assign tail = target | slice: -1 -%}
+            {%- if tail == '/' -%}{%- assign keep = target | size | minus: 1 -%}{%- assign target = target | slice: 0, keep -%}{%- endif -%}
+            {%- assign hit = variables.listed_before -%}
+            {%- if foreach.item == '1' -%}{%- assign rows = steps.read_list_first.output.data -%}{%- else -%}{%- assign rows = steps.read_before_page.output.data -%}{%- endif -%}
+            {%- for e in rows -%}
+            {%- assign d = e.destination | default: '' | strip -%}
+            {%- assign head = d | slice: 0, 8 | downcase -%}
+            {%- if head == 'https://' -%}{%- assign d = d | slice: 8, 4000 -%}{%- endif -%}
+            {%- assign head = d | slice: 0, 7 | downcase -%}
+            {%- if head == 'http://' -%}{%- assign d = d | slice: 7, 4000 -%}{%- endif -%}
+            {%- assign h = d | split: '/' | first | default: '' -%}
+            {%- assign p = d | remove_first: h -%}
+            {%- assign h = h | downcase -%}
+            {%- assign tail = h | slice: -1 -%}
+            {%- if tail == '.' -%}{%- assign keep = h | size | minus: 1 -%}{%- assign h = h | slice: 0, keep -%}{%- endif -%}
+            {%- assign k = h | append: p -%}
+            {%- assign tail = k | slice: -1 -%}
+            {%- if tail == '/' -%}{%- assign keep = k | size | minus: 1 -%}{%- assign k = k | slice: 0, keep -%}{%- endif -%}
+            {%- if k == target -%}{%- assign hit = 'yes' -%}{%- endif -%}
+            {%- endfor -%}
+            {{- hit -}}
+          evidence_state: "{% if steps.read_before_page.error or steps.record_before_page.error %}incomplete{% else %}{{ variables.evidence_state }}{% endif %}"
+  - name: skip_if_already_listed
+    type: if
+    condition: "${{ variables.listed_before == 'yes' }}"
+    steps:
+      - # Nothing to change, so nobody is asked.
+        name: set_already_listed
+        type: data.set
+        with:
+          outcome: already_listed
+      - name: record_already_listed
+        type: cases.addComment
+        if: "${{ variables.case_id != '' }}"
+        with:
+          case_id: "{{ variables.case_id }}"
+          comment: |-
+            **Workflow result: already_listed**
+            `{{ variables.destination }}` is already on the list. Nothing was changed. The workflow does not check that an access rule uses the list.
+            {{ variables.list_line }}
+        on-failure:
+          continue: true
+    else:
+      - # An unanswered request ends the step with an error; the run goes on only to
+        # record that and fail.
+        name: ask_approval
+        type: waitForApproval
+        timeout: "4h"
+        with:
+          message: |-
+            Add this destination to a Cisco Secure Access block list?
+
+            ~~~text
+            {{ variables.destination }}
+            ~~~
+
+            - {{ variables.list_line }}
+            - Entries on the list: {{ variables.entries_before }}. Cisco reports it as a block list.
+            - Case: {% if variables.case_id == '' %}none, no case could be created{% else %}`{{ variables.case_id | strip_newlines | replace: '`', '' | truncate: 100 }}`{% endif %}
+            - Alerts in this run: {{ variables.alert_count }}{% assign missing = variables.alerts_without_destination | plus: 0 %}{% assign alerts = variables.alert_count | plus: 0 %}{% if missing > 0 and alerts > 0 %}, alerts without a destination: {{ missing }}{% endif %}{% if alerts > 0 %}
+            - Alerts attached to the case by this run: {{ variables.alerts_attached }} of {{ variables.alert_count }}.{% if variables.attach_ran != 'yes' %} This run did not create the case, so it attaches none.{% endif %}{% assign most = consts.max_attached_alerts | plus: 0 %}{% if alerts > most %} At most {{ consts.max_attached_alerts }} alerts are attached; the destinations of all {{ variables.alert_count }} were read.{% endif %}{% endif %}{% if variables.case_lookup_failed == 'yes' %}
+            - Existing cases for the alert could not be checked, so a second case may exist.{% endif %}{% if variables.at_cap == 'yes' %}
+            - The list is at the most this workflow checks ({{ variables.page_cap }} pages of 100 entries). With one more entry the read back can miss it, and the run can then end as requested, not confirmed although the entry was saved.{% endif %}{% if variables.evidence_state != 'ok' %}
+            - **The list contents were not fully read or saved to the case.** If you approve, the destination is added if the checks after approval still pass, and the run ends failed.{% endif %}{% if variables.capped == 'yes' %}
+            - The list is larger than what is checked: only the first {{ variables.page_cap }} pages of 100 entries. The entry may already be there, and the result may end as not confirmed.{% endif %}{% if variables.widened_from != '' %}
+
+            **The block is wider than the reported URL.** A port, query string, fragment or user name is not part of the entry. Reported, with query, fragment and user name hidden:
+
+            ~~~json
+            {% assign items = variables.widened_from | split: ' ' %}{% for v in items limit: 5 %}{{ v | replace: 'query-removed', 'query removed' | replace: 'fragment-removed', 'fragment removed' | truncate: 300 | json }}
+            {% endfor %}~~~{% assign total = items | size %}{% if total > 5 %}
+            Further reported values not shown: {{ total | minus: 5 }}.{% endif %}{% assign alerts = variables.alert_count | plus: 0 %}{% if alerts > 0 %}
+            The full reported URL is on the alert.{% endif %}{% endif %}
+
+            If you approve, the list and its type are read again and, if the destination is still not on it, it is added. Every user covered by an access rule that uses this list can then lose access to it. {% if variables.destination_is_ip == 'yes' %}An IPv4 entry blocks every site served from that address, including unrelated sites on shared hosting or a CDN.{% elsif variables.destination_has_path == 'yes' %}The entry covers the URL path shown above.{% else %}A domain entry can also block its subdomains and other services hosted on them.{% endif %} If no access rule uses the list, nothing is blocked. The workflow does not remove entries.
+            If you decline, or nobody answers within 4 hours, this run adds nothing. No further approval follows.
+          approveLabel: "Add to block list"
+          rejectLabel: "Do not block"
+        on-failure:
+          continue: true
+      - name: act_if_approved
+        type: if
+        condition: "${{ steps.ask_approval.output.response.approved == true }}"
+        steps:
+          - # The approval can wait for hours: the list itself is checked again first,
+            # then its entries.
+            name: reread_target_list
+            type: cisco_secure_access.listDestinationLists
+            connector-id: __install__.cisco-secure-access-connector
+            with:
+              destinationListId: "${{ consts.destination_list_id }}"
+              page: 1
+              limit: 100
+            on-failure:
+              retry:
+                max-attempts: 2
+                delay: "3s"
+              continue: true
+          - name: check_target_again
+            type: data.set
+            with:
+              now_list_state: |-
+                {%- assign list = steps.reread_target_list.output.data | first -%}
+                {%- if steps.reread_target_list.error or list == nil -%}unreadable
+                {%- elsif list.access != 'block' -%}not_block
+                {%- else -%}ok
+                {%- endif -%}
+              now_list_access: "{% assign list = steps.reread_target_list.output.data | first %}{{ list.access | default: '' }}"
+              now_list_name: "{% assign list = steps.reread_target_list.output.data | first %}{{ list.name | default: '' }}"
+              now_list_global: "{% assign list = steps.reread_target_list.output.data | first %}{{ list.isGlobal }}"
+          - name: compare_target
+            type: data.set
+            with:
+              now_list_changed: "{% if variables.now_list_state != 'ok' or variables.now_list_name != variables.list_name or variables.now_list_global != variables.list_global %}yes{% else %}no{% endif %}"
+          - # The reason goes to the case before the run fails. If this write fails, the
+            # run goes on to the same failure.
+            name: record_target_unreadable_now
+            type: cases.addComment
+            if: "${{ variables.case_id != '' and variables.now_list_state == 'unreadable' }}"
+            with:
+              case_id: "{{ variables.case_id }}"
+              comment: |-
+                **Workflow result: failed after approval, nothing added**
+                The destination list could not be read again after the approval.
+                Destination: `{{ variables.destination }}`
+                {{ variables.list_line }}
+            on-failure:
+              continue: true
+          - name: fail_if_target_unreadable_now
+            type: workflow.fail
+            if: "${{ variables.now_list_state == 'unreadable' }}"
+            with:
+              message: "The request was approved, but destination list {{ consts.destination_list_id }} could not be read again: {{ steps.reread_target_list.error.message | default: 'no list returned' | truncate: 300 }}. Nothing was changed. Run the workflow again."
+          - # The reason goes to the case before the run fails. If this write fails, the
+            # run goes on to the same failure.
+            name: record_target_changed
+            type: cases.addComment
+            if: "${{ variables.case_id != '' and variables.now_list_changed == 'yes' }}"
+            with:
+              case_id: "{{ variables.case_id }}"
+              comment: |-
+                **Workflow result: failed after approval, nothing added**
+                The destination list changed while the request was waiting (type, name or global setting).
+                Destination: `{{ variables.destination }}`
+                {{ variables.list_line }}
+            on-failure:
+              continue: true
+          - name: fail_if_target_changed
+            type: workflow.fail
+            if: "${{ variables.now_list_changed == 'yes' }}"
+            with:
+              message: "The request was approved, but destination list {{ consts.destination_list_id }} changed while it waited (access now {{ variables.now_list_access | default: 'not reported' }}, name or global setting may differ). Nothing was changed. Run the workflow again to review the current list."
+          - # The entries are read again before the change.
+            name: reread_first
+            type: cisco_secure_access.listDestinations
+            connector-id: __install__.cisco-secure-access-connector
+            with:
+              destinationListId: "${{ consts.destination_list_id }}"
+              page: 1
+              limit: 100
+            on-failure:
+              retry:
+                max-attempts: 2
+                delay: "3s"
+              continue: true
+          - name: check_reread_first
+            type: data.set
+            with:
+              reread_state: "{% assign total = steps.reread_first.output.meta.total %}{% if steps.reread_first.error or total == nil %}failed{% else %}ok{% endif %}"
+          - # The reason goes to the case before the run fails. If this write fails, the
+            # run goes on to the same failure.
+            name: record_reread_failed
+            type: cases.addComment
+            if: "${{ variables.case_id != '' and variables.reread_state == 'failed' }}"
+            with:
+              case_id: "{{ variables.case_id }}"
+              comment: |-
+                **Workflow result: failed after approval, nothing added**
+                The entries of the destination list could not be read again after the approval.
+                Destination: `{{ variables.destination }}`
+                {{ variables.list_line }}
+            on-failure:
+              continue: true
+          - name: fail_if_reread_failed
+            type: workflow.fail
+            if: "${{ variables.reread_state == 'failed' }}"
+            with:
+              message: "The request was approved, but the destination list could not be read again: {{ steps.reread_first.error.message | default: 'no total count returned' | truncate: 300 }}. Nothing was added. Run the workflow again."
+          - name: plan_now
+            type: data.set
+            with:
+              page_count: |-
+                {%- assign n = steps.reread_first.output.meta.total | default: 0 | plus: 99 | divided_by: 100 | floor -%}
+                {%- if n < 1 -%}{%- assign n = 1 -%}{%- endif -%}
+                {%- assign cap = variables.page_cap | plus: 0 -%}
+                {%- if n > cap -%}{%- assign n = cap -%}{%- endif -%}
+                {{- n -}}
+          - name: list_pages_now
+            type: data.set
+            with:
+              page_list: |-
+                {%- assign n = variables.page_count | plus: 0 -%}
+                {%- assign all = consts.page_numbers | split: ' ' -%}
+                {{- all | slice: 0, n | join: ' ' -}}
+          - name: recheck_pages
+            type: foreach
+            foreach: "{{ variables.page_list | split: ' ' | json }}"
+            steps:
+              - name: reread_page_if_later
+                type: if
+                condition: "${{ foreach.item != '1' }}"
+                steps:
+                  - name: reread_page
+                    type: cisco_secure_access.listDestinations
+                    connector-id: __install__.cisco-secure-access-connector
+                    with:
+                      destinationListId: "${{ consts.destination_list_id }}"
+                      page: "${{ foreach.item | plus: 0 }}"
+                      limit: 100
+                    on-failure:
+                      retry:
+                        max-attempts: 2
+                        delay: "3s"
+                      continue: true
+              - name: check_now_page
+                type: data.set
+                with:
+                  listed_now: |-
+                    {%- assign target = variables.destination -%}
+                    {%- assign tail = target | slice: -1 -%}
+                    {%- if tail == '/' -%}{%- assign keep = target | size | minus: 1 -%}{%- assign target = target | slice: 0, keep -%}{%- endif -%}
+                    {%- assign hit = variables.listed_now -%}
+                    {%- if foreach.item == '1' -%}{%- assign rows = steps.reread_first.output.data -%}{%- else -%}{%- assign rows = steps.reread_page.output.data -%}{%- endif -%}
+                    {%- for e in rows -%}
+                    {%- assign d = e.destination | default: '' | strip -%}
+                    {%- assign head = d | slice: 0, 8 | downcase -%}
+                    {%- if head == 'https://' -%}{%- assign d = d | slice: 8, 4000 -%}{%- endif -%}
+                    {%- assign head = d | slice: 0, 7 | downcase -%}
+                    {%- if head == 'http://' -%}{%- assign d = d | slice: 7, 4000 -%}{%- endif -%}
+                    {%- assign h = d | split: '/' | first | default: '' -%}
+                    {%- assign p = d | remove_first: h -%}
+                    {%- assign h = h | downcase -%}
+                    {%- assign tail = h | slice: -1 -%}
+                    {%- if tail == '.' -%}{%- assign keep = h | size | minus: 1 -%}{%- assign h = h | slice: 0, keep -%}{%- endif -%}
+                    {%- assign k = h | append: p -%}
+                    {%- assign tail = k | slice: -1 -%}
+                    {%- if tail == '/' -%}{%- assign keep = k | size | minus: 1 -%}{%- assign k = k | slice: 0, keep -%}{%- endif -%}
+                    {%- if k == target -%}{%- assign hit = 'yes' -%}{%- endif -%}
+                    {%- endfor -%}
+                    {{- hit -}}
+                  now_gaps: "{% if steps.reread_page.error %}yes{% else %}{{ variables.now_gaps }}{% endif %}"
+          - # The reason goes to the case before the run fails. If this write fails, the
+            # run goes on to the same failure.
+            name: record_recheck_incomplete
+            type: cases.addComment
+            if: "${{ variables.case_id != '' and variables.listed_now == 'no' and variables.now_gaps == 'yes' }}"
+            with:
+              case_id: "{{ variables.case_id }}"
+              comment: |-
+                **Workflow result: failed after approval, nothing added**
+                Part of the destination list could not be read again after the approval.
+                Destination: `{{ variables.destination }}`
+                {{ variables.list_line }}
+            on-failure:
+              continue: true
+          - name: fail_if_recheck_incomplete
+            type: workflow.fail
+            if: "${{ variables.listed_now == 'no' and variables.now_gaps == 'yes' }}"
+            with:
+              message: "The request was approved, but part of the destination list could not be read again, so the workflow cannot tell whether the entry is already there. Nothing was added. Run the workflow again."
+          - name: add_if_still_absent
+            type: if
+            condition: "${{ variables.listed_now == 'no' }}"
+            steps:
+              - # The only change to Cisco Secure Access. It is never retried. After an error
+                # the list is still read, because the entry may have been saved.
+                name: add_destination
+                type: cisco_secure_access.addDestination
+                connector-id: __install__.cisco-secure-access-connector
+                with:
+                  destinationListId: "${{ consts.destination_list_id }}"
+                  destinations:
+                    - "{{ variables.destination }}"
+                  comment: "Added by a Kibana workflow after approval.{% if variables.case_id != '' %} Case {{ variables.case_id | truncate: 100 }},{% endif %} execution {{ execution.id }}."
+                on-failure:
+                  continue: true
+              - name: record_add_result
+                type: data.set
+                with:
+                  add_state: "{% if steps.add_destination.error %}failed{% else %}accepted{% endif %}"
+                  add_access: "{{ steps.add_destination.output.data.access | default: '' }}"
+              - name: wait_before_verify
+                type: wait
+                with:
+                  duration: "{{ consts.verify_wait }}"
+              - name: read_after_first
+                type: cisco_secure_access.listDestinations
+                connector-id: __install__.cisco-secure-access-connector
+                with:
+                  destinationListId: "${{ consts.destination_list_id }}"
+                  page: 1
+                  limit: 100
+                on-failure:
+                  retry:
+                    max-attempts: 2
+                    delay: "3s"
+                  continue: true
+              - name: plan_after
+                type: data.set
+                with:
+                  page_count: |-
+                    {%- assign n = steps.read_after_first.output.meta.total | default: 0 | plus: 99 | divided_by: 100 | floor -%}
+                    {%- if n < 1 -%}{%- assign n = 1 -%}{%- endif -%}
+                    {%- assign cap = variables.page_cap | plus: 0 -%}
+                    {%- if n > cap -%}{%- assign n = cap -%}{%- endif -%}
+                    {{- n -}}
+                  capped: |-
+                    {%- assign total = steps.read_after_first.output.meta.total | default: 0 | plus: 0 -%}
+                    {%- assign cap = variables.page_cap | plus: 0 -%}
+                    {%- assign limit = cap | times: 100 -%}
+                    {%- if total > limit -%}yes{%- else -%}no{%- endif -%}
+              - name: list_pages_after
+                type: data.set
+                with:
+                  page_list: |-
+                    {%- assign n = variables.page_count | plus: 0 -%}
+                    {%- assign all = consts.page_numbers | split: ' ' -%}
+                    {{- all | slice: 0, n | join: ' ' -}}
+              - name: note_after_first
+                type: data.set
+                with:
+                  after_gaps: "{% assign total = steps.read_after_first.output.meta.total %}{% if steps.read_after_first.error or total == nil %}yes{% else %}{{ variables.after_gaps }}{% endif %}"
+              - # Read the list again: the entry counts as added only when the read shows it.
+                name: verify_pages
+                type: foreach
+                foreach: "{{ variables.page_list | split: ' ' | json }}"
+                steps:
+                  - name: read_after_page_if_later
+                    type: if
+                    condition: "${{ foreach.item != '1' }}"
+                    steps:
+                      - name: read_after_page
+                        type: cisco_secure_access.listDestinations
+                        connector-id: __install__.cisco-secure-access-connector
+                        with:
+                          destinationListId: "${{ consts.destination_list_id }}"
+                          page: "${{ foreach.item | plus: 0 }}"
+                          limit: 100
+                        on-failure:
+                          retry:
+                            max-attempts: 2
+                            delay: "3s"
+                          continue: true
+                  - name: check_after_page
+                    type: data.set
+                    with:
+                      listed_after: |-
+                        {%- assign target = variables.destination -%}
+                        {%- assign tail = target | slice: -1 -%}
+                        {%- if tail == '/' -%}{%- assign keep = target | size | minus: 1 -%}{%- assign target = target | slice: 0, keep -%}{%- endif -%}
+                        {%- assign hit = variables.listed_after -%}
+                        {%- if foreach.item == '1' -%}{%- assign rows = steps.read_after_first.output.data -%}{%- else -%}{%- assign rows = steps.read_after_page.output.data -%}{%- endif -%}
+                        {%- for e in rows -%}
+                        {%- assign d = e.destination | default: '' | strip -%}
+                        {%- assign head = d | slice: 0, 8 | downcase -%}
+                        {%- if head == 'https://' -%}{%- assign d = d | slice: 8, 4000 -%}{%- endif -%}
+                        {%- assign head = d | slice: 0, 7 | downcase -%}
+                        {%- if head == 'http://' -%}{%- assign d = d | slice: 7, 4000 -%}{%- endif -%}
+                        {%- assign h = d | split: '/' | first | default: '' -%}
+                        {%- assign p = d | remove_first: h -%}
+                        {%- assign h = h | downcase -%}
+                        {%- assign tail = h | slice: -1 -%}
+                        {%- if tail == '.' -%}{%- assign keep = h | size | minus: 1 -%}{%- assign h = h | slice: 0, keep -%}{%- endif -%}
+                        {%- assign k = h | append: p -%}
+                        {%- assign tail = k | slice: -1 -%}
+                        {%- if tail == '/' -%}{%- assign keep = k | size | minus: 1 -%}{%- assign k = k | slice: 0, keep -%}{%- endif -%}
+                        {%- if k == target -%}{%- assign hit = 'yes' -%}{%- endif -%}
+                        {%- endfor -%}
+                        {{- hit -}}
+                      case_variant_after: |-
+                        {%- assign target = variables.destination -%}
+                        {%- assign tail = target | slice: -1 -%}
+                        {%- if tail == '/' -%}{%- assign keep = target | size | minus: 1 -%}{%- assign target = target | slice: 0, keep -%}{%- endif -%}
+                        {%- assign target_low = target | downcase -%}
+                        {%- assign hit = variables.case_variant_after -%}
+                        {%- if foreach.item == '1' -%}{%- assign rows = steps.read_after_first.output.data -%}{%- else -%}{%- assign rows = steps.read_after_page.output.data -%}{%- endif -%}
+                        {%- for e in rows -%}
+                        {%- assign d = e.destination | default: '' | strip -%}
+                        {%- assign head = d | slice: 0, 8 | downcase -%}
+                        {%- if head == 'https://' -%}{%- assign d = d | slice: 8, 4000 -%}{%- endif -%}
+                        {%- assign head = d | slice: 0, 7 | downcase -%}
+                        {%- if head == 'http://' -%}{%- assign d = d | slice: 7, 4000 -%}{%- endif -%}
+                        {%- assign h = d | split: '/' | first | default: '' -%}
+                        {%- assign p = d | remove_first: h -%}
+                        {%- assign h = h | downcase -%}
+                        {%- assign tail = h | slice: -1 -%}
+                        {%- if tail == '.' -%}{%- assign keep = h | size | minus: 1 -%}{%- assign h = h | slice: 0, keep -%}{%- endif -%}
+                        {%- assign k = h | append: p -%}
+                        {%- assign tail = k | slice: -1 -%}
+                        {%- if tail == '/' -%}{%- assign keep = k | size | minus: 1 -%}{%- assign k = k | slice: 0, keep -%}{%- endif -%}
+                        {%- assign k_low = k | downcase -%}
+                        {%- if k != target and k_low == target_low -%}{%- assign hit = 'yes' -%}{%- endif -%}
+                        {%- endfor -%}
+                        {{- hit -}}
+                      after_gaps: "{% if steps.read_after_page.error %}yes{% else %}{{ variables.after_gaps }}{% endif %}"
+              - name: set_outcome
+                type: data.set
+                with:
+                  outcome: |-
+                    {%- if variables.add_access != '' and variables.add_access != 'block' -%}not_a_block_list
+                    {%- elsif variables.listed_after == 'yes' and variables.add_access == 'block' -%}added_to_block_list
+                    {%- elsif variables.listed_after == 'yes' and variables.add_state == 'failed' -%}listed_but_add_reported_error
+                    {%- elsif variables.add_state == 'failed' and variables.after_gaps == 'no' and variables.capped == 'no' -%}add_failed
+                    {%- else -%}requested_not_confirmed
+                    {%- endif -%}
+              - name: record_result
+                type: cases.addComment
+                if: "${{ variables.case_id != '' }}"
+                with:
+                  case_id: "{{ variables.case_id }}"
+                  comment: |-
+                    **Workflow result: {{ variables.outcome }}**
+                    Destination: `{{ variables.destination }}`
+                    {{ variables.list_line }}
+                    Add request: {{ variables.add_state }}.{% if variables.add_state == 'failed' %} Cisco Secure Access reported: `{{ steps.add_destination.error.message | default: 'no detail' | replace: '`', '' | truncate: 300 }}`.{% endif %} Found on the list when read again: {% if variables.listed_after == 'yes' %}yes{% elsif variables.after_gaps == 'yes' or variables.capped == 'yes' %}could not be checked, the list was not fully read{% else %}not found{% endif %}.
+                    {% if variables.listed_after != 'yes' and variables.case_variant_after == 'yes' %}An entry that differs only in the letter case of the path is on the list; it is not counted as this destination.{% endif %}
+                    {% if variables.outcome == 'not_a_block_list' %}This list is not a block list. Check it and remove the entry in Cisco Secure Access.{% endif %}
+                on-failure:
+                  continue: true
+              - name: fail_if_not_a_block_list
+                type: workflow.fail
+                if: "${{ variables.outcome == 'not_a_block_list' }}"
+                with:
+                  message: "Destination list {{ consts.destination_list_id }} is not a block list (Cisco reports access {{ variables.add_access }} after the add), so {{ variables.destination }} is NOT blocked by it and an allow list would permit it. Remove the entry in Cisco Secure Access, then check the destination_list_id const of this workflow."
+              - name: fail_if_add_failed
+                type: workflow.fail
+                if: "${{ variables.outcome == 'add_failed' }}"
+                with:
+                  message: "Cisco Secure Access returned an error for the add of {{ variables.destination }} and the list did not show the entry when it was read again: {{ steps.add_destination.error.message | default: 'no detail' | truncate: 300 }}. Cisco rejects some URLs of high-volume domains.{% if variables.case_id == '' %} No case could be created.{% elsif steps.record_result.error %} This result could not be written to case {{ variables.case_id }}.{% else %} See case {{ variables.case_id }}.{% endif %}"
+              - name: fail_if_not_confirmed
+                type: workflow.fail
+                if: "${{ variables.outcome != 'added_to_block_list' }}"
+                with:
+                  message: "Requested, not confirmed ({{ variables.outcome }}). Add request: {{ variables.add_state }}.{% if variables.add_state == 'failed' %} Cisco Secure Access reported: {{ steps.add_destination.error.message | default: 'no detail' | truncate: 300 }}.{% endif %}{% if variables.case_variant_after == 'yes' %} The list has an entry that differs only in the letter case of the path.{% endif %} Check destination list {{ consts.destination_list_id }} in Cisco Secure Access for {{ variables.destination }} before relying on the block.{% if variables.case_id == '' %} No case could be created.{% elsif steps.record_result.error %} This result could not be written to case {{ variables.case_id }}.{% else %} See case {{ variables.case_id }}.{% endif %}"
+            else:
+              - name: set_listed_meanwhile
+                type: data.set
+                with:
+                  outcome: listed_during_approval
+              - name: record_listed_meanwhile
+                type: cases.addComment
+                if: "${{ variables.case_id != '' }}"
+                with:
+                  case_id: "{{ variables.case_id }}"
+                  comment: |-
+                    **Workflow result: listed_during_approval**
+                    `{{ variables.destination }}` is on the list.{% if variables.evidence_state == 'ok' and variables.list_capture_capped != 'yes' %} It appeared while the request was waiting.{% else %} The check before the request was incomplete, so it may have been there before.{% endif %} This run changed nothing.
+                    {{ variables.list_line }}
+                on-failure:
+                  continue: true
+        else:
+          - name: set_declined
+            type: data.set
+            with:
+              outcome: "{% if steps.ask_approval.error %}approval_unanswered{% else %}declined{% endif %}"
+          - name: record_declined
+            type: cases.addComment
+            if: "${{ variables.case_id != '' }}"
+            with:
+              case_id: "{{ variables.case_id }}"
+              comment: |-
+                **Workflow result: {{ variables.outcome }}**
+                {% if variables.outcome == 'declined' %}The analyst declined.{% else %}The approval ended without an answer.{% endif %} `{{ variables.destination }}` was not added by this run.
+                {{ variables.list_line }}
+            on-failure:
+              continue: true
+          - name: fail_if_unanswered
+            type: workflow.fail
+            if: "${{ variables.outcome == 'approval_unanswered' }}"
+            with:
+              message: "The approval ended without an answer (timed out or the step failed). Nothing was changed in Cisco Secure Access.{% if variables.case_id == '' %} No case could be created.{% elsif steps.record_declined.error %} This result could not be written to case {{ variables.case_id }}.{% else %} See case {{ variables.case_id }}.{% endif %}"
+  - # Only one of these comments is written per run. Without it the case does not
+    # show how the run ended.
+    name: check_result_note
+    type: data.set
+    with:
+      result_note: "{% if steps.record_result.error or steps.record_listed_meanwhile.error or steps.record_declined.error or steps.record_already_listed.error %}failed{% else %}saved{% endif %}"
+  - name: fail_if_evidence_incomplete
+    type: workflow.fail
+    if: "${{ variables.evidence_state != 'ok' }}"
+    with:
+      message: "The run finished with result {{ variables.outcome }} for {{ variables.destination }} on destination list {{ consts.destination_list_id }}, but {% if variables.add_state == 'not_run' %}the saved evidence is incomplete: a list read or a case write failed. This run changed nothing.{% else %}the evidence from before the change is incomplete: a list read or a case write failed.{% endif %} Check the list in Cisco Secure Access.{% if variables.case_id == '' %} No case could be created.{% elsif variables.result_note == 'failed' %} This result could not be written to case {{ variables.case_id }}.{% else %} See case {{ variables.case_id }}.{% endif %}"
+  - name: fail_if_result_not_recorded
+    type: workflow.fail
+    if: "${{ variables.result_note == 'failed' }}"
+    with:
+      message: "The run finished with result {{ variables.outcome }} for {{ variables.destination }} on destination list {{ consts.destination_list_id }}, but this result could not be written to case {{ variables.case_id }}. {% if variables.add_state == 'not_run' %}This run changed nothing.{% else %}The entry was added by this run. Record it in a case by hand.{% endif %}"
+  - name: report
+    type: workflow.output
+    with:
+      outcome: "{{ variables.outcome }}"
+      destination: "{{ variables.destination }}"
+      destination_list_id: "{{ consts.destination_list_id }}"
+      list_name: "{{ variables.list_name }}"
+      list_access: "{{ variables.list_access }}"
+      list_global: "{{ variables.list_global }}"
+      case_id: "{{ variables.case_id }}"
+      entries_before: "{{ variables.entries_before }}"
+      list_capture_capped: "{{ variables.list_capture_capped }}"
