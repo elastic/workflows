@@ -3,7 +3,7 @@ template-metadata:
   version: "1.0.0"
   availability: ">=9.7.0"
   name: "Quarantine an Endpoint on Cisco ISE with Approval"
-  description: "From a security alert or an address typed by hand, look up the endpoint in Cisco ISE, save its active session and quarantine state to a case and ask an analyst to approve. Only after approval, read the state again, stop if the session ended or its network device or port changed, apply the configured Adaptive Network Control (ANC) policy to the endpoint MAC address and read the quarantine records back. These checks are best effort: another administrator can still change ISE between the last check and the change, and the workflow confirms that ISE records the policy, not that network access changed, which depends on your authorization rules. Depending on the policy, the device is quarantined or its switch port is bounced or shut down. If Cisco ISE reports an error while applying the policy, the run fails even when ISE records it. A declined or unanswered request changes nothing in ISE, and an endpoint that already carries the policy is left as it is; one that carries another ANC policy stops the run. Only the first 100 quarantine records ISE lists are read: on a node with more, an existing policy on the endpoint may not be seen, the approval then says the state was not fully checked and the run can end failed. When the protected endpoints list holds IP addresses, an endpoint whose IP address cannot be determined is not quarantined. One endpoint is handled per run and nothing is removed. Alert runs use source.ip, or host.ip when there is no source.ip, and need an active ISE session for it; a session ISE reports as stopped does not count. An alert run that creates a case also attaches up to 50 of its alerts to it. Requires a Cisco ISE connector whose account can read and write through the ERS API and read sessions through the Monitoring API, and permission to use Security cases."
+  description: "From a security alert or an address typed by hand, look up the endpoint in Cisco ISE, save its active session and quarantine state to a case and ask an analyst to approve. Only after approval, read the state again, stop if the session ended or its network device or port changed, apply the configured Adaptive Network Control (ANC) policy to the endpoint MAC address and read the quarantine records back. These checks are best effort: another administrator can still change ISE between the last check and the change, and the workflow confirms that ISE records the policy, not that network access changed, which depends on your authorization rules. Depending on the policy, the device is quarantined or its switch port is bounced or shut down. If Cisco ISE reports an error while applying the policy, the run fails even when ISE records it. A declined or unanswered request changes nothing in ISE, and an endpoint that already carries the policy is left as it is; one that carries another ANC policy stops the run. Only the first 100 quarantine records ISE lists are read: on a node with 100 or more, an existing policy on the endpoint may not be seen, the approval then says the state was not fully checked, the policy can still be applied and the run can end failed. A quarantine record read that fails between the approval and the change stops the run with nothing changed. When the protected endpoints list holds IP addresses, an endpoint whose IP address cannot be determined is not quarantined. One endpoint is handled per run and nothing is removed. Alert runs use source.ip, or host.ip when there is no source.ip, and need an active ISE session for it; a session ISE reports as stopped does not count. An alert run that creates a case also attaches up to 50 of its alerts to it. Requires a Cisco ISE connector whose account can read and write through the ERS API and read sessions through the Monitoring API, and permission to use Security cases."
   solutions: [security]
   categories: [response]
   install:
@@ -28,7 +28,7 @@ template-metadata:
 
 version: "1"
 name: "Cisco ISE quarantine endpoint with approval"
-description: "From a security alert or an address typed by hand, look up the endpoint in Cisco ISE, save its active session and quarantine state to a case and ask an analyst to approve. Only after approval, read the state again, stop if the session ended or its network device or port changed, apply the configured Adaptive Network Control (ANC) policy to the endpoint MAC address and read the quarantine records back. These checks are best effort: another administrator can still change ISE between the last check and the change, and the workflow confirms that ISE records the policy, not that network access changed, which depends on your authorization rules. Depending on the policy, the device is quarantined or its switch port is bounced or shut down. If Cisco ISE reports an error while applying the policy, the run fails even when ISE records it. A declined or unanswered request changes nothing in ISE, and an endpoint that already carries the policy is left as it is; one that carries another ANC policy stops the run. Only the first 100 quarantine records ISE lists are read: on a node with more, an existing policy on the endpoint may not be seen, the approval then says the state was not fully checked and the run can end failed. When the protected endpoints list holds IP addresses, an endpoint whose IP address cannot be determined is not quarantined. One endpoint is handled per run and nothing is removed. Alert runs use source.ip, or host.ip when there is no source.ip, and need an active ISE session for it; a session ISE reports as stopped does not count. An alert run that creates a case also attaches up to 50 of its alerts to it. Requires a Cisco ISE connector whose account can read and write through the ERS API and read sessions through the Monitoring API, and permission to use Security cases."
+description: "From a security alert or an address typed by hand, look up the endpoint in Cisco ISE, save its active session and quarantine state to a case and ask an analyst to approve. Only after approval, read the state again, stop if the session ended or its network device or port changed, apply the configured Adaptive Network Control (ANC) policy to the endpoint MAC address and read the quarantine records back. These checks are best effort: another administrator can still change ISE between the last check and the change, and the workflow confirms that ISE records the policy, not that network access changed, which depends on your authorization rules. Depending on the policy, the device is quarantined or its switch port is bounced or shut down. If Cisco ISE reports an error while applying the policy, the run fails even when ISE records it. A declined or unanswered request changes nothing in ISE, and an endpoint that already carries the policy is left as it is; one that carries another ANC policy stops the run. Only the first 100 quarantine records ISE lists are read: on a node with 100 or more, an existing policy on the endpoint may not be seen, the approval then says the state was not fully checked, the policy can still be applied and the run can end failed. A quarantine record read that fails between the approval and the change stops the run with nothing changed. When the protected endpoints list holds IP addresses, an endpoint whose IP address cannot be determined is not quarantined. One endpoint is handled per run and nothing is removed. Alert runs use source.ip, or host.ip when there is no source.ip, and need an active ISE session for it; a session ISE reports as stopped does not count. An alert run that creates a case also attaches up to 50 of its alerts to it. Requires a Cisco ISE connector whose account can read and write through the ERS API and read sessions through the Monitoring API, and permission to use Security cases."
 tags:
   - cisco-ise
   - network-security
@@ -309,7 +309,9 @@ steps:
         {%- assign chars = hex | split: '' -%}
         {%- assign digits = '0123456789ABCDEF' -%}
         {%- for ch in chars -%}{%- unless digits contains ch -%}{%- assign ok = 'no' -%}{%- endunless -%}{%- endfor -%}
-        {%- if ok == 'yes' and len == 12 -%}
+        {%- assign v = s.calling_station_id | default: '' | strip -%}
+        {%- if v contains '.' -%}{%- assign g = v | split: '.' -%}{%- if v.size != 14 or g.size != 3 or g[0].size != 4 or g[1].size != 4 or g[2].size != 4 -%}{%- assign ok = 'no' -%}{%- endif -%}{%- endif -%}
+        {%- if ok == 'yes' and len == 12 and hex != '000000000000' and hex != 'FFFFFFFFFFFF' -%}
         {%- assign a = hex | slice: 0, 2 -%}{%- assign b = hex | slice: 2, 2 -%}{%- assign c = hex | slice: 4, 2 -%}
         {%- assign d = hex | slice: 6, 2 -%}{%- assign e = hex | slice: 8, 2 -%}{%- assign f = hex | slice: 10, 2 -%}
         {{- a -}}:{{- b -}}:{{- c -}}:{{- d -}}:{{- e -}}:{{- f -}}
@@ -468,7 +470,11 @@ steps:
       anc_gaps: |-
         {%- assign total = steps.list_quarantined_before.output.SearchResult.total | default: -1 | plus: 0 -%}
         {%- assign listed = steps.list_quarantined_before.output.SearchResult.resources | size | default: 0 -%}
-        {%- if steps.list_quarantined_before.error or total < 0 or total > listed -%}yes{%- else -%}no{%- endif -%}
+        {%- assign cap = consts.max_anc_records | plus: 0 -%}
+        {%- if steps.list_quarantined_before.error or total < 0 or total > listed or listed >= cap -%}yes{%- else -%}no{%- endif -%}
+      anc_failed: |-
+        {%- assign total = steps.list_quarantined_before.output.SearchResult.total | default: -1 | plus: 0 -%}
+        {%- if steps.list_quarantined_before.error or total < 0 -%}yes{%- else -%}no{%- endif -%}
   - name: scan_quarantined_before
     type: foreach
     foreach: "{{ variables.anc_ids | strip | split: ' ' | json }}"
@@ -498,6 +504,7 @@ steps:
               anc_gaps: |-
                 {%- assign mac = steps.get_quarantined_before.output.ErsAncEndpoint.macAddress | default: '' | strip | upcase | remove: ':' | remove: '-' | remove: '.' -%}
                 {%- if steps.get_quarantined_before.error or mac == '' -%}yes{%- else -%}{{- variables.anc_gaps -}}{%- endif -%}
+              anc_failed: "{%- if steps.get_quarantined_before.error -%}yes{%- else -%}{{- variables.anc_failed -}}{%- endif -%}"
   - name: classify_before
     type: data.set
     with:
@@ -607,7 +614,7 @@ steps:
           "authorization_profiles": {{ variables.s_authz | json }}
         }
         ~~~
-        {% case variables.anc_state_before %}{% when 'none' %}Quarantine record before any change: none.{% when 'same' %}Quarantine record before any change: already carries `{{ variables.anc_policy_before }}`.{% when 'other' %}Quarantine record before any change: carries another policy, `{{ variables.anc_policy_before | replace: '`', '' }}`.{% else %}**Whether the endpoint already carries an ANC policy could not be fully checked** (a read failed, or ISE has more than {{ consts.max_anc_records }} quarantined endpoints).{% endcase %}
+        {% case variables.anc_state_before %}{% when 'none' %}Quarantine record before any change: none.{% when 'same' %}Quarantine record before any change: already carries `{{ variables.anc_policy_before }}`.{% when 'other' %}Quarantine record before any change: carries another policy, `{{ variables.anc_policy_before | replace: '`', '' }}`.{% else %}**Whether the endpoint already carries an ANC policy could not be fully checked** (a read failed, or ISE has {{ consts.max_anc_records }} or more quarantined endpoints).{% endcase %}
         {% assign alerts = variables.alert_count | plus: 0 %}{% if alerts > 0 %}Alerts in this run: {{ variables.alert_count }}; attached to the case by this run: {{ variables.alerts_attached }}.{% endif %}{% if variables.case_lookup_failed == 'yes' %}
 
         Existing cases for the alert could not be checked, so a second case may exist.{% endif %}
@@ -634,7 +641,7 @@ steps:
         type: workflow.fail
         if: "${{ variables.anc_state_before == 'other' }}"
         with:
-          message: "Endpoint {{ variables.endpoint_mac }} already carries another ANC policy ({{ variables.anc_policy_before | truncate: 100 }}). The workflow does not replace it. Nothing was changed.{% if variables.case_id != '' %} See case {{ variables.case_id }}.{% else %} No case could be created.{% endif %}"
+          message: "Endpoint {{ variables.endpoint_mac }} already carries another ANC policy ({{ variables.anc_policy_before | truncate: 100 }}). The workflow does not replace it. Nothing was changed.{% if steps.record_other_policy.error %} The result could not be written to the case.{% endif %}{% if variables.case_id != '' %} See case {{ variables.case_id }}.{% else %} No case could be created.{% endif %}"
   - name: already_or_ask
     type: if
     condition: "${{ variables.anc_state_before == 'same' }}"
@@ -687,14 +694,14 @@ steps:
             { "policy": {{ variables.policy_name | json }}, "actions": {{ variables.policy_effects }} }
             ~~~
 
-            - {% case variables.anc_state_before %}{% when 'none' %}Quarantine record before any change: none.{% when 'same' %}Quarantine record before any change: already carries `{{ variables.anc_policy_before }}`.{% when 'other' %}Quarantine record before any change: carries another policy, `{{ variables.anc_policy_before | replace: '`', '' }}`.{% else %}**Whether the endpoint already carries an ANC policy could not be fully checked** (a read failed, or ISE has more than {{ consts.max_anc_records }} quarantined endpoints).{% endcase %}
+            - {% case variables.anc_state_before %}{% when 'none' %}Quarantine record before any change: none.{% when 'same' %}Quarantine record before any change: already carries `{{ variables.anc_policy_before }}`.{% when 'other' %}Quarantine record before any change: carries another policy, `{{ variables.anc_policy_before | replace: '`', '' }}`.{% else %}**Whether the endpoint already carries an ANC policy could not be fully checked** (a read failed, or ISE has {{ consts.max_anc_records }} or more quarantined endpoints).{% endcase %}
             - Address given: {{ variables.target }}{% if variables.typed_mac == '' and variables.typed_ip == '' %}, taken from the alert (source.ip, or host.ip when there is no source.ip){% endif %}
             - Case: {% if variables.case_id == '' %}none, no case could be created{% else %}`{{ variables.case_id | strip_newlines | replace: '`', '' | truncate: 100 }}`{% endif %}
             - Alerts in this run: {{ variables.alert_count }}{% if variables.session_state != 'found' %}
             - ISE has no active session for this MAC address. The policy takes effect when the device next connects.{% endif %}{% if variables.evidence_state != 'ok' %}
             - **The state before the change was not fully read or saved to the case.** If you approve, the policy is applied if the checks after approval pass, and the run ends failed.{% endif %}
 
-            If you approve, the policy, the quarantine record and the session are read again. If something relevant changed (including the session ending, a different network device, device address or port where ISE reports it in both reads, or a session appearing for a device that had none), nothing is changed; otherwise the policy is applied to the MAC address above. The device can lose network access. A policy with a port shutdown or port bounce action also affects anything else connected through the same switch port, and a shut port may stay down until a network administrator re-enables it. Whether access actually changes depends on your ISE authorization rules; the workflow confirms only that ISE records the policy for the endpoint. These checks are best effort: another administrator can still change ISE between the last check and the change. The workflow does not remove the policy.
+            If you approve, the policy, the quarantine record and the session are read again. If the quarantine records cannot be read or something relevant changed (including the session ending, a different network device, device address or port where ISE reports it in both reads, or a session appearing for a device that had none), nothing is changed; otherwise the policy is applied to the MAC address above. The device can lose network access. A policy with a port shutdown or port bounce action also affects anything else connected through the same switch port, and a shut port may stay down until a network administrator re-enables it. Whether access actually changes depends on your ISE authorization rules; the workflow confirms only that ISE records the policy for the endpoint. These checks are best effort: another administrator can still change ISE between the last check and the change. The workflow does not remove the policy.
             If you decline, or nobody answers within {{ consts.approval_timeout }}, this run changes nothing in Cisco ISE. No further approval follows.
           approveLabel: "Quarantine endpoint"
           rejectLabel: "Do not quarantine"
@@ -808,7 +815,11 @@ steps:
               anc_gaps: |-
                 {%- assign total = steps.list_quarantined_now.output.SearchResult.total | default: -1 | plus: 0 -%}
                 {%- assign listed = steps.list_quarantined_now.output.SearchResult.resources | size | default: 0 -%}
-                {%- if steps.list_quarantined_now.error or total < 0 or total > listed -%}yes{%- else -%}no{%- endif -%}
+                {%- assign cap = consts.max_anc_records | plus: 0 -%}
+                {%- if steps.list_quarantined_now.error or total < 0 or total > listed or listed >= cap -%}yes{%- else -%}no{%- endif -%}
+              anc_failed: |-
+                {%- assign total = steps.list_quarantined_now.output.SearchResult.total | default: -1 | plus: 0 -%}
+                {%- if steps.list_quarantined_now.error or total < 0 -%}yes{%- else -%}no{%- endif -%}
           - name: scan_quarantined_now
             type: foreach
             foreach: "{{ variables.anc_ids | strip | split: ' ' | json }}"
@@ -838,6 +849,7 @@ steps:
                       anc_gaps: |-
                         {%- assign mac = steps.get_quarantined_now.output.ErsAncEndpoint.macAddress | default: '' | strip | upcase | remove: ':' | remove: '-' | remove: '.' -%}
                         {%- if steps.get_quarantined_now.error or mac == '' -%}yes{%- else -%}{{- variables.anc_gaps -}}{%- endif -%}
+                      anc_failed: "{%- if steps.get_quarantined_now.error -%}yes{%- else -%}{{- variables.anc_failed -}}{%- endif -%}"
           - name: classify_now
             type: data.set
             with:
@@ -847,6 +859,11 @@ steps:
                 {%- elsif variables.anc_gaps == 'yes' -%}unknown
                 {%- else -%}none{%- endif -%}
               anc_policy_now: "{{ variables.anc_found }}"
+              anc_stop_now: |-
+                {%- if variables.anc_found != '' -%}no
+                {%- elsif variables.anc_failed == 'yes' -%}yes
+                {%- elsif variables.anc_gaps == 'yes' and variables.anc_state_before != 'unknown' -%}yes
+                {%- else -%}no{%- endif -%}
           - name: stop_if_policy_appeared
             type: if
             condition: "${{ variables.anc_state_now == 'other' }}"
@@ -867,7 +884,7 @@ steps:
                   message: "The request was approved, but endpoint {{ variables.endpoint_mac }} now carries another ANC policy. Nothing was changed.{% if steps.record_other_policy_now.error %} The result could not be written to the case.{% endif %}{% if variables.case_id != '' %} See case {{ variables.case_id }}.{% else %} No case could be created.{% endif %}"
           - name: stop_on_unknown_state
             type: if
-            condition: "${{ variables.anc_state_now == 'unknown' and variables.anc_state_before != 'unknown' }}"
+            condition: "${{ variables.anc_stop_now == 'yes' }}"
             steps:
               - name: record_unknown_state
                 type: cases.addComment
@@ -880,7 +897,7 @@ steps:
                   continue: true
               - name: fail_on_unknown_state_now
                 type: workflow.fail
-                if: "${{ variables.anc_state_now == 'unknown' and variables.anc_state_before != 'unknown' }}"
+                if: "${{ variables.anc_stop_now == 'yes' }}"
                 with:
                   message: "The request was approved, but the quarantine records could not be fully read again. Nothing was changed. Run the workflow again.{% if steps.record_unknown_state.error %} The result could not be written to the case.{% endif %}{% if variables.case_id != '' %} See case {{ variables.case_id }}.{% else %} No case could be created.{% endif %}"
           - name: apply_unless_present
@@ -1021,7 +1038,11 @@ steps:
                   anc_gaps: |-
                     {%- assign total = steps.list_quarantined_after.output.SearchResult.total | default: -1 | plus: 0 -%}
                     {%- assign listed = steps.list_quarantined_after.output.SearchResult.resources | size | default: 0 -%}
-                    {%- if steps.list_quarantined_after.error or total < 0 or total > listed -%}yes{%- else -%}no{%- endif -%}
+                    {%- assign cap = consts.max_anc_records | plus: 0 -%}
+                    {%- if steps.list_quarantined_after.error or total < 0 or total > listed or listed >= cap -%}yes{%- else -%}no{%- endif -%}
+                  anc_failed: |-
+                    {%- assign total = steps.list_quarantined_after.output.SearchResult.total | default: -1 | plus: 0 -%}
+                    {%- if steps.list_quarantined_after.error or total < 0 -%}yes{%- else -%}no{%- endif -%}
               - name: scan_quarantined_after
                 type: foreach
                 foreach: "{{ variables.anc_ids | strip | split: ' ' | json }}"
@@ -1051,6 +1072,7 @@ steps:
                           anc_gaps: |-
                             {%- assign mac = steps.get_quarantined_after.output.ErsAncEndpoint.macAddress | default: '' | strip | upcase | remove: ':' | remove: '-' | remove: '.' -%}
                             {%- if steps.get_quarantined_after.error or mac == '' -%}yes{%- else -%}{{- variables.anc_gaps -}}{%- endif -%}
+                          anc_failed: "{%- if steps.get_quarantined_after.error -%}yes{%- else -%}{{- variables.anc_failed -}}{%- endif -%}"
               - name: classify_after
                 type: data.set
                 with:
